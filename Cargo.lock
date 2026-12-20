@@ -212,7 +212,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pinax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ring",
  "rusqlite",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "pinax-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pinax",
  "serde_json",
