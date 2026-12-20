@@ -18,13 +18,30 @@ The [gh wrapper](/gh-wrapper) does not use these rules: there `gh` chooses the a
 
 ## Configuration file
 
-The file is optional: `${XDG_CONFIG_HOME:-~/.config}/pinax/config.toml`, on Windows `%APPDATA%\pinax\config.toml`. It names the account per host or owner. A `<host>/<owner>` key wins over a `<host>` key:
+The file is optional: `${XDG_CONFIG_HOME:-~/.config}/pinax/config.toml`, on Windows `%APPDATA%\pinax\config.toml`. It names the account per host or owner, where a `<host>/<owner>` key wins over a `<host>` key, and the default of `--max-age`:
 
 ```toml
+max-age = 60
+
 [accounts]
 "github.com/GravionLabs" = "GravionLabs"
 "ghe.example.com" = "jdoe"
 ```
+
+`pinax config` reads and writes the file, so nobody has to edit it by hand:
+
+```sh
+pinax config list
+pinax config set max-age 60
+pinax config set accounts.github.com/GravionLabs GravionLabs
+pinax config get max-age
+pinax config unset max-age
+pinax config path
+```
+
+The keys are `max-age` (seconds), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
+
+The age a query accepts is `--max-age`, else `max-age` of the file, else 30 seconds. This also applies to the queries of the [MCP server](/mcp).
 
 ## Repository
 

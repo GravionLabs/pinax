@@ -25,8 +25,10 @@ cargo install --git https://github.com/GravionLabs/pinax --locked pinax-cli
 In a clone of a repository, signed in with the [GitHub CLI](https://cli.github.com):
 
 ```sh
+pinax init            # first sync; offers the gh wrapper and the MCP server
 pinax ready           # open PBIs and Bugs that nothing holds back
 pinax show 12 --json  # one issue as JSON
+pinax config set max-age 60  # settings, without editing config.toml
 ```
 
 ## Documentation

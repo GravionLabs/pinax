@@ -7,7 +7,7 @@ description: Serve the queries over the Model Context Protocol, with the setup p
 
 ## Setup
 
-First [install pinax](/install), so that the harness finds `pinax` on its `PATH`.
+First [install pinax](/install), so that the harness finds `pinax` on its `PATH`. [`pinax init`](/commands#init) registers the server in Claude Code and Codex; by hand:
 
 ### Claude Code
 
@@ -52,4 +52,4 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | | as the command with `--json`, plus `as_of` |
 
-The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than 30 seconds. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.
+The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.

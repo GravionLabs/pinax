@@ -13,9 +13,9 @@ use pinax::{
 };
 use serde::Serialize;
 
-use crate::mcp;
+use crate::{config, init, mcp};
 
-const COMMANDS: [&str; 8] = [
+const COMMANDS: [&str; 10] = [
     "ready",
     "blocked",
     "show",
@@ -24,6 +24,8 @@ const COMMANDS: [&str; 8] = [
     "refresh",
     "status",
     "mcp",
+    "init",
+    "config",
 ];
 
 #[derive(Parser)]
@@ -77,6 +79,24 @@ enum Verb {
         #[command(flatten)]
         account: Account,
     },
+    /// Set up pinax for a repository: first sync, gh wrapper, MCP server
+    Init {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        account: Account,
+        /// Install the gh wrapper without asking
+        #[arg(long)]
+        wrapper: bool,
+        /// Register the MCP server without asking
+        #[arg(long)]
+        mcp: bool,
+    },
+    /// Read and change the configuration file
+    Config {
+        #[command(subcommand)]
+        action: config::Action,
+    },
 }
 
 #[derive(Args)]
@@ -102,9 +122,10 @@ struct Query {
     target: Target,
     #[command(flatten)]
     account: Account,
-    /// Refresh first when the copy is older, in seconds
-    #[arg(long, value_name = "S", default_value_t = 30)]
-    max_age: u64,
+    /// Refresh first when the copy is older, in seconds [default: `max-age`
+    /// of the configuration file, else 30]
+    #[arg(long, value_name = "S")]
+    max_age: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +207,22 @@ impl Repository {
     }
 }
 
+#[cfg(test)]
+impl std::str::FromStr for Repository {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Self::parse(text)
+    }
+}
+
+/// `host/owner/repo`.
+impl std::fmt::Display for Repository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}/{}", self.host, self.owner, self.name)
+    }
+}
+
 /// Why a command fails.
 pub(crate) enum Failure {
     /// The command line does not say what to do: exit 2.
@@ -201,7 +238,7 @@ impl From<pinax::Error> for Failure {
 }
 
 /// [`System`], in a debug build with a fake server for the tests.
-struct Process;
+pub(crate) struct Process;
 
 impl Environment for Process {
     fn var(&self, name: &str) -> Option<String> {
@@ -284,12 +321,19 @@ pub(crate) fn refresh(
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
+/// N of the ADR, when nobody names another one.
+const DEFAULT_MAX_AGE: u64 = 30;
+
 /// The store, refreshed first when it is older than `--max-age`.
 pub(crate) fn current(
     mut mirror: Mirror,
     account: Option<String>,
-    max_age: u64,
+    max_age: Option<u64>,
 ) -> Result<Mirror, Failure> {
+    let max_age = match max_age {
+        Some(seconds) => seconds,
+        None => config::max_age()?.unwrap_or(DEFAULT_MAX_AGE),
+    };
     let options = RefreshOptions {
         account,
         min_age: Duration::from_secs(max_age),
@@ -370,12 +414,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             };
             let done = refresh(&mut open(target.repo.as_ref())?, &options)?;
             let done = Refreshed::from(done);
-            render(target.json, &done, || {
-                format!(
-                    "{}: REST calls {}, GraphQL points {}\n",
-                    done.outcome, done.rest_calls, done.graphql_points
-                )
-            })
+            render(target.json, &done, || done.summary() + "\n")
         }
         Verb::Status(target) => {
             let status = open(target.repo.as_ref())?.status()?;
@@ -385,6 +424,27 @@ fn answer(command: Verb) -> Result<String, Failure> {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
         }
+        Verb::Init {
+            target,
+            account,
+            wrapper,
+            mcp,
+        } => {
+            let options = init::Options {
+                repository: match target.repo {
+                    Some(repository) => repository,
+                    None => Repository::of_origin()
+                        .map_err(|reason| Failure::Usage(reason.to_owned()))?,
+                },
+                account: account.account,
+                wrapper,
+                mcp,
+                json: target.json,
+            };
+            let done = init::run(&options)?;
+            render(target.json, &done, || done.to_string())
+        }
+        Verb::Config { action } => config::run(action),
     }
 }
 
@@ -394,6 +454,15 @@ pub(crate) struct Refreshed {
     outcome: &'static str,
     rest_calls: u64,
     graphql_points: u64,
+}
+
+impl Refreshed {
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "{}: REST calls {}, GraphQL points {}",
+            self.outcome, self.rest_calls, self.graphql_points
+        )
+    }
 }
 
 impl From<pinax::Refresh> for Refreshed {
@@ -424,7 +493,7 @@ pub(crate) fn found<T>(
     }
 }
 
-fn render(
+pub(crate) fn render(
     json: bool,
     value: &impl Serialize,
     table: impl FnOnce() -> String,
@@ -439,7 +508,7 @@ fn render(
 }
 
 /// Appends one line. Text from GitHub must not steer the terminal.
-fn line(text: &mut String, content: &str) {
+pub(crate) fn line(text: &mut String, content: &str) {
     text.extend(
         content
             .chars()

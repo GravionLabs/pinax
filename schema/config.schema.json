@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/config.schema.json",
+  "title": "pinax config --json",
+  "description": "The configuration file and the settings the command read or wrote.",
+  "type": "object",
+  "required": ["path"],
+  "additionalProperties": false,
+  "properties": {
+    "path": { "type": "string" },
+    "settings": {
+      "description": "Missing for `path`.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["key", "value"],
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "max-age, accounts.<host> or accounts.<host>/<owner>"
+          },
+          "value": {
+            "description": "Seconds for max-age, else an account name; null after `unset`.",
+            "type": ["integer", "string", "null"],
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}

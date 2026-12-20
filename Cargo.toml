@@ -16,6 +16,7 @@ rusqlite ={ version = "0.44",default-features = false, features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [workspace.lints.clippy]

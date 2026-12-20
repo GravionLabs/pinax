@@ -6,6 +6,7 @@ description: The first queries against a repository.
 [Install pinax](/install) and sign in with `gh auth login` (or set `GH_TOKEN`). Then, in a clone of a repository:
 
 ```sh
+pinax init           # first sync; offers the gh wrapper and the MCP server
 pinax ready          # open PBIs and Bugs that nothing holds back
 pinax show 12        # one issue with its links and comments
 pinax status         # where the copy is, how old it is, what it cost

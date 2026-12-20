@@ -43,6 +43,12 @@ fn owner(target: &Path) -> Option<Kind> {
     Some(if same { Kind::Pinax } else { Kind::Foreign })
 }
 
+/// Whether the wrapper of pinax is in `directory`.
+#[must_use]
+pub fn is_installed(directory: &Path) -> bool {
+    owner(&directory.join(GH)) == Some(Kind::Pinax)
+}
+
 fn record(bytes: &[u8]) -> String {
     format!("{} {}", bytes.len(), sha256(bytes))
 }

@@ -1,3 +1,5 @@
+mod config;
+mod init;
 mod mcp;
 mod mirror;
 
@@ -14,6 +16,13 @@ const USAGE: &str = "usage: pinax --version
        pinax refresh [--full] [--repo [host/]owner/repo] [--account <name>] [--json]
        pinax status [--repo [host/]owner/repo] [--json]
        pinax mcp [--repo [host/]owner/repo] [--account <name>]
+       pinax init [--repo [host/]owner/repo] [--account <name>]
+             [--wrapper] [--mcp] [--json]
+       pinax config list [--json]
+       pinax config get <key> [--json]
+       pinax config set <key> <value> [--json]
+       pinax config unset <key> [--json]
+       pinax config path [--json]
        pinax gh [<gh argument>...]
        pinax report [--day <YYYY-MM-DD>] [--json]
        pinax setup-wrapper|remove-wrapper|wrapper-status [--dir <dir>]";
