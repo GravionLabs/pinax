@@ -53,11 +53,16 @@ pub(super) fn write_of(args: &[OsString]) -> Option<Write> {
         (&"api", rest) => api_write(&args, rest),
         (&"issue", rest) => issue_write(rest),
         (&"pr", rest) => {
-            let parsed = parse(
-                rest,
-                &["admin", "auto", "disable-auto", "delete-branch", "merge"],
-                &['d', 'm', 'r', 's'],
-            );
+            let booleans = [
+                "admin",
+                "auto",
+                "disable-auto",
+                "delete-branch",
+                "merge",
+                "rebase",
+                "squash",
+            ];
+            let parsed = parse(rest, &booleans, &['d', 'm', 'r', 's']);
             let (&command, pulls) = parsed.words.split_first()?;
             (command == "merge" && !parsed.help).then(|| Write::Merge {
                 repo: parsed.last(&["repo", "R"]),

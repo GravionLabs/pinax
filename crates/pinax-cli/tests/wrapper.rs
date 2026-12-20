@@ -536,6 +536,14 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
         (&["issue", "close", "a-branch", "-R", "o/r"], None),
         (&["pr", "merge", "12", "-sd", "-R", "github.com/o/r"], None),
         (&["pr", "merge", "https://github.com/O/R/pull/12"], None),
+        (
+            &["pr", "merge", "--squash", "https://github.com/o/r/pull/12"],
+            None,
+        ),
+        (
+            &["pr", "merge", "--rebase", "https://github.com/o/r/pull/12"],
+            None,
+        ),
         (&["api", "-X", "PATCH", "repos/o/r/issues/9"], Some(vec![9])),
         (
             &["api", "-XDELETE", "/repos/o/r/issues/10/labels/a"],
