@@ -1,6 +1,6 @@
 //! The SQLite store of one repository, shared by all checkouts and worktrees.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -89,6 +89,14 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE refresh_state ADD COLUMN comments_since TEXT;
     -- The next refresh is a full resync, which reads the comments.
     UPDATE sync_state SET last_full_resync = NULL;
+",
+    "
+    -- Issues written through `gh` since they were read; number 0 is all of them.
+    -- Ids are never reused, so a refresh removes only the marks it has seen.
+    CREATE TABLE stale (
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,
+        number INTEGER NOT NULL
+    );
 ",
 ];
 
@@ -231,6 +239,23 @@ pub(crate) struct RefreshState {
     pub(crate) comments_since: Option<String>,
 }
 
+/// The issues marked as changed since they were last read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stale {
+    /// The whole repository is marked.
+    pub all: bool,
+    pub numbers: BTreeSet<u64>,
+    /// The newest mark this holds; 0 without one.
+    up_to: i64,
+}
+
+impl Stale {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.numbers.is_empty()
+    }
+}
+
 /// What a refresh writes, all or nothing.
 #[derive(Debug)]
 pub(crate) struct Update {
@@ -240,6 +265,8 @@ pub(crate) struct Update {
     pub(crate) replace_all: bool,
     pub(crate) state: SyncState,
     pub(crate) refresh: RefreshState,
+    /// The marks read before the requests, which this update answers.
+    pub(crate) stale: Stale,
 }
 
 /// Every issue of a store as one point in time.
@@ -272,6 +299,19 @@ impl Mirror {
     /// newer schema and when the file or database cannot be used.
     pub fn open(host: &str, owner: &str, repo: &str) -> Result<Self> {
         Self::open_in(&state_directory()?, host, owner, repo)
+    }
+
+    /// Whether the repository has a store below `root`.
+    pub(crate) fn exists_in(root: &Path, host: &str, owner: &str, repo: &str) -> bool {
+        let names = (path_segment(host), path_segment(owner), path_segment(repo));
+        let (Ok(host), Ok(owner), Ok(repo)) = names else {
+            return false;
+        };
+        root.join(host)
+            .join(owner)
+            .join(repo)
+            .join(DATABASE_FILE)
+            .is_file()
     }
 
     /// Like [`Mirror::open`], with `root` instead of the `pinax` state directory.
@@ -427,6 +467,55 @@ impl Mirror {
         })
     }
 
+    /// Marks the issues `numbers` as changed on GitHub: the next refresh reads
+    /// them again, however young the copy is.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be written.
+    pub fn mark_stale(&mut self, numbers: &[u64]) -> Result<()> {
+        let transaction = self.write_transaction()?;
+        for number in numbers {
+            transaction.execute(
+                "INSERT INTO stale (number) VALUES (?1)",
+                [sql_number(*number)?],
+            )?;
+        }
+        Ok(transaction.commit()?)
+    }
+
+    /// Marks the whole repository: the next refresh reads all issues.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be written.
+    pub fn mark_all_stale(&mut self) -> Result<()> {
+        self.mark_stale(&[0])
+    }
+
+    /// The marks no refresh has answered yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn stale(&self) -> Result<Stale> {
+        let mut stale = Stale::default();
+        let mut statement = self.connection.prepare("SELECT id, number FROM stale")?;
+        let marks = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?.unsigned_abs()))
+        })?;
+        for mark in marks {
+            let (id, number) = mark?;
+            stale.up_to = stale.up_to.max(id);
+            if number == 0 {
+                stale.all = true;
+            } else {
+                stale.numbers.insert(number);
+            }
+        }
+        Ok(stale)
+    }
+
     /// The state directory, and the names of the repository in lower case.
     pub(crate) fn root(&self) -> &Path {
         &self.root
@@ -508,6 +597,7 @@ impl Mirror {
                 update.refresh.comments_since,
             ],
         )?;
+        transaction.execute("DELETE FROM stale WHERE id <= ?1", [update.stale.up_to])?;
         Ok(transaction.commit()?)
     }
 

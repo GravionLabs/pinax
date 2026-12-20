@@ -13,5 +13,5 @@ pub use query::{
     Answer, Blocked, Blocker, IssueDetail, IssueSummary, Milestone, ReadyFilter, TreeNode,
 };
 pub use status::{LoggedCost, Status};
-pub use store::{Comment, Error, Issue, IssueRef, Mirror, Result, State, SyncState};
+pub use store::{Comment, Error, Issue, IssueRef, Mirror, Result, Stale, State, SyncState};
 pub use sync::{Cost, Outcome, Refresh, RefreshOptions};

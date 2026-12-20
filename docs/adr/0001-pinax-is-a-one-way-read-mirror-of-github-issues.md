@@ -32,6 +32,8 @@ pinax uses no webhooks: they need a reachable endpoint or a running process.
 
 A read checks GitHub when the last check is older than N = 30 s (configurable); otherwise it answers from the copy. Without a reader nothing happens: nothing is scheduled and there is no daemon. The daily full resync therefore runs with the first read after it is due.
 
+A write through the `gh` wrapper (`gh issue create|edit|close|reopen`, `gh pr merge`, `gh api -X POST|PATCH|DELETE` on an issue route) marks the written issues stale in the store, or the whole repository when the call does not name them. The next read checks GitHub although the copy is younger than N, and reads the marked issues again; a marked repository gets a full resync.
+
 A read that decides a write (a claim, a milestone assignment, a ready mark) reads GitHub live, not the copy.
 
 ### Implementation

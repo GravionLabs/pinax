@@ -22,7 +22,7 @@ use serde_json::Value;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
-use crate::store::{self, Comment, Mirror, RefreshState, SyncState, Update};
+use crate::store::{self, Comment, Mirror, RefreshState, Stale, SyncState, Update};
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
@@ -181,7 +181,13 @@ impl Mirror {
     ) -> Result<Refresh> {
         let now = environment.now();
         let refresh = self.refresh_state()?;
-        if !options.force && !options.full && is_recent(&refresh, now, options.min_age) {
+        // Read before the requests: a mark set while they run stays.
+        let stale = self.stale()?;
+        if !options.force
+            && !options.full
+            && stale.is_empty()
+            && is_recent(&refresh, now, options.min_age)
+        {
             return Ok(Refresh {
                 outcome: Outcome::Skipped,
                 cost: Cost::default(),
@@ -192,7 +198,7 @@ impl Mirror {
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
         let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
         let mut client = Client::new(environment.api(&host), token, &owner, &repo);
-        let fetched = self.fetch(&mut client, options.full, now);
+        let fetched = self.fetch(&mut client, options.full, stale, now);
         // A failed refresh used quota too; its own error matters more.
         let logged = self.log_cost(client.cost, now);
         let (outcome, mut update) = fetched?;
@@ -212,11 +218,12 @@ impl Mirror {
         &self,
         client: &mut Client<'_>,
         full: bool,
+        marks: Stale,
         now: SystemTime,
     ) -> Result<(Outcome, Update)> {
         let state = self.sync_state()?;
         let mut refresh = self.refresh_state()?;
-        let full = full || is_full_resync_due(state.last_full_resync.as_deref(), now);
+        let full = full || marks.all || is_full_resync_due(state.last_full_resync.as_deref(), now);
         let mut etags = BTreeMap::new();
 
         // Before the issues, so that a change in between is seen next time.
@@ -237,12 +244,15 @@ impl Mirror {
                     last_full_resync: Some(rfc3339(now)),
                 },
                 refresh,
+                stale: marks,
             };
             return Ok((Outcome::Full, update));
         }
 
         let mut numbers = events.numbers;
         let since = self.read_changed(client, &state, &mut numbers, &mut etags)?;
+        // A marked issue is read even when neither request names it.
+        numbers.extend(&marks.numbers);
         let numbers: Vec<u64> = numbers.into_iter().collect();
         let issues = client.issues(&numbers)?;
         let comments = read_changed_comments(client, &state, &mut refresh, &mut etags)?;
@@ -256,6 +266,7 @@ impl Mirror {
                 last_full_resync: state.last_full_resync,
             },
             refresh,
+            stale: marks,
         };
         Ok((Outcome::Incremental, update))
     }

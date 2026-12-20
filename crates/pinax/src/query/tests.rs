@@ -9,7 +9,7 @@ use std::{env, fs, process};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::store::{RefreshState, SyncState, Update};
+use crate::store::{RefreshState, Stale, SyncState, Update};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -49,6 +49,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
             last_refresh: refreshed,
             ..RefreshState::default()
         },
+        stale: Stale::default(),
     })?;
     Ok(mirror)
 }

@@ -110,7 +110,7 @@ pub(super) fn prune_in(directory: &Path, now: SystemTime) {
 
 /// The method of an `api` call (else `-`) and the call: at most two command
 /// words, or `api <route>` without its query string.
-fn method_and_call(args: &[&str]) -> (String, String) {
+pub(super) fn method_and_call(args: &[&str]) -> (String, String) {
     let Some((&"api", rest)) = args.split_first() else {
         let call = match args {
             [first @ ("--version" | "--help" | "-h"), ..] => (*first).to_owned(),
