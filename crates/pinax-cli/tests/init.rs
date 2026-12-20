@@ -41,9 +41,11 @@ esac
 : > "$0.added"
 "#;
 
+// `cmd` loses its place at a label in a file with LF endings or with characters
+// outside ASCII: it is written with CRLF, and the bullet of `mcp list` is in a
+// file of its own.
 #[cfg(windows)]
 const HARNESS: &str = r#"@echo off
-chcp 65001 >nul
 echo %*>>"%~f0.calls"
 if "%3"=="--help" goto help
 if "%2"=="list" goto list
@@ -60,7 +62,7 @@ exit /b 0
 echo --url --env
 exit /b 0
 :list
-if exist "%~f0.added" echo • pinax connected
+if exist "%~f0.added" type "%~f0.listing"
 exit /b 0
 :get
 if exist "%~f0.added" exit /b 0
@@ -97,10 +99,15 @@ impl Machine {
     /// Puts the fake harness `name` on `PATH`.
     fn harness(&self, name: &str) -> TestResult {
         let file = self.harness_file(name);
-        fs::write(&file, HARNESS)?;
+        #[cfg(windows)]
+        {
+            fs::write(&file, HARNESS.replace('\n', "\r\n"))?;
+            fs::write(self.beside(name, ".listing"), "• pinax connected\r\n")?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            fs::write(&file, HARNESS)?;
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
         }
         Ok(())
