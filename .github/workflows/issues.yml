@@ -1,0 +1,25 @@
+# Issue and pull request events, handled by the reusable workflow issues.yml of GravionLabs/ci: adds new issues and
+# pull requests to the GravionLabs project 17, applies the title conventions and keeps the project field Needs current.
+# pull_request, not pull_request_target: GitHub blocks the latter in public repositories by default.
+name: Issues
+
+on:
+  issues:
+    types: [opened, reopened, transferred, edited, labeled, unlabeled, closed, milestoned, demilestoned]
+  pull_request:
+    types: [opened, reopened, closed, ready_for_review]
+
+permissions: {}
+
+jobs:
+  issues:
+    permissions:
+      issues: write
+    uses: GravionLabs/ci/.github/workflows/issues.yml@v1
+    with:
+      project-url: https://github.com/users/GravionLabs/projects/17
+      needs: true
+    # only the secrets issues.yml needs, not secrets: inherit
+    secrets:
+      GH_PAT: ${{ secrets.GH_PAT }}
+      PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}

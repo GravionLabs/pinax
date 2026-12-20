@@ -1,0 +1,74 @@
+# pinax-<target>.tar.gz (Windows: .zip) with a SHA-256 file each.
+# workflow_call from release.yml: builds the tag and attaches the archives to its release.
+# workflow_dispatch: dry run of the current ref; the archives stay run artifacts.
+name: Release binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (v<version>) to build and upload to
+        required: true
+        type: string
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the tag on release, the dispatched ref on a dry run
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Determine version
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          RUN: ${{ github.run_number }}
+        run: |
+          version="${TAG#v}"
+          echo "version=${version:-0.0.$RUN}" >> "$GITHUB_OUTPUT"
+
+      - uses: GravionLabs/ci/rust/release-binary@v1
+        with:
+          version: ${{ steps.version.outputs.version }}
+          package: pinax-cli
+          binary: pinax
+          target: ${{ matrix.target }}
+          extra-files: README.md LICENSE-MIT LICENSE-APACHE
+          checkout: "false"
+
+  upload:
+    name: Upload
+    needs: build
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # gh release upload
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$REPO"

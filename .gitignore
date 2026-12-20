@@ -1,0 +1,11 @@
+/target
+# Default output of git-cliff-action in the release job; versioning/gh-release stages with `git add -A`.
+/git-cliff/
+/.worktrees/
+
+# local agent state: only the installed skills and the project config are tracked
+/.agents/*
+!/.agents/skills/
+!/.agents/config.json
+!/.agents/lessons/
+/.claude/worktrees/

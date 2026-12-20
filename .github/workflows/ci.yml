@@ -1,0 +1,33 @@
+# fmt, clippy and tests on the three supported systems. The rulesets require the checks ubuntu-latest,
+# macos-latest and windows-latest; keep the job name. Pushes to main run these through release.yml (workflow_call).
+name: CI
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    branches: [main, "release/**"]
+  push:
+    branches: ["release/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # never cancel the checks of a release run (workflow_call from release.yml on main)
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: GravionLabs/ci/rust/ci@v1
