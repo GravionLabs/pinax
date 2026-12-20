@@ -983,3 +983,85 @@ fn an_account_without_access_changes_nothing() -> TestResult {
     assert!(stored.is_some());
     Ok(())
 }
+
+#[test]
+fn a_marked_issue_is_read_again_although_the_copy_is_young() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    // A blocker does not move `updatedAt`, and no event is added here.
+    fixture
+        .server
+        .data()
+        .issues
+        .get_mut(&2)
+        .ok_or("no 2")?
+        .title = "[PBI] written".to_owned();
+    mirror.mark_stale(&[2])?;
+
+    let refresh = mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(mirror.issue(2)?.ok_or("no 2")?.title, "[PBI] written");
+    assert!(mirror.stale()?.is_empty());
+    let again = mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    assert_eq!(again.outcome, Outcome::Skipped);
+    Ok(())
+}
+
+#[test]
+fn a_marked_repository_is_read_in_full() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    fixture.server.data().issues.remove(&3);
+    mirror.mark_all_stale()?;
+
+    let refresh = mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    assert!(mirror.issue(3)?.is_none());
+    assert!(mirror.stale()?.is_empty());
+    Ok(())
+}
+
+/// Marks an issue while the refresh talks to GitHub.
+struct WriteMeanwhile<'a>(&'a Fixture);
+
+impl Environment for WriteMeanwhile<'_> {
+    fn var(&self, name: &str) -> Option<String> {
+        self.0.environment.var(name)
+    }
+
+    fn gh_token(&self, host: &str, user: Option<&str>) -> Result<Token, String> {
+        self.0.environment.gh_token(host, user)
+    }
+
+    fn config_file(&self) -> Option<PathBuf> {
+        self.0.environment.config_file()
+    }
+
+    fn api(&self, host: &str) -> Api {
+        let marked = self
+            .0
+            .mirror()
+            .and_then(|mut mirror| mirror.mark_stale(&[1]));
+        assert!(marked.is_ok());
+        self.0.environment.api(host)
+    }
+
+    fn now(&self) -> SystemTime {
+        self.0.environment.now()
+    }
+}
+
+#[test]
+fn a_mark_set_during_a_refresh_stays() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+
+    mirror.refresh_in(&WriteMeanwhile(&fixture), &RefreshOptions::default())?;
+
+    assert_eq!(mirror.stale()?.numbers.into_iter().collect::<Vec<_>>(), [1]);
+    Ok(())
+}

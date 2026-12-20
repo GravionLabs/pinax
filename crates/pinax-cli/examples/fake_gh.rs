@@ -23,6 +23,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     {
         ["--version"] => writeln!(stdout, "gh version 9.9.9")?,
         ["auth", "token", ..] => writeln!(stdout, "gho_login1")?,
+        _ if std::env::var_os("FAKE_GH_FAIL").is_some() => {
+            eprintln!("boom");
+            return Ok(ExitCode::from(7));
+        }
+        ["issue", "create", ..] => writeln!(stdout, "https://github.com/o/r/issues/42")?,
         ["fail"] => {
             eprintln!("boom");
             return Ok(ExitCode::from(7));

@@ -12,6 +12,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pinax::Mirror;
+
 type Outcome = Result<(), Box<dyn Error>>;
 type Routes = Arc<Mutex<HashMap<String, (String, String)>>>;
 
@@ -120,6 +122,8 @@ impl Sandbox {
             "GITHUB_QUOTA_CACHE",
             "PINAX_GH_PID",
             "PINAX_GH_SKIP",
+            "GH_REPO",
+            "FAKE_GH_FAIL",
         ] {
             command.env_remove(name);
         }
@@ -127,6 +131,8 @@ impl Sandbox {
             .current_dir(&self.root)
             .env("HOME", &self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
+            // Where the store is on Windows: the same directory.
+            .env("LOCALAPPDATA", self.root.join("state"))
             .env("FAKE_GH_CALLS", self.root.join("calls"))
             .env("FAKE_GH_SERVER", &self.server)
             .env("PATH", self.path(&["fake"]));
@@ -488,6 +494,155 @@ fn no_gh_on_path_is_127() -> Outcome {
         .output()?;
     assert_eq!(output.status.code(), Some(127));
     assert!(printed(&output).1.contains("no gh on PATH"));
+    Ok(())
+}
+
+/// A store of `github.com/o/<repo>`, as a refresh would have made it.
+fn store(sandbox: &Sandbox, repo: &str) -> pinax::Result<Mirror> {
+    Mirror::open_in(
+        &sandbox.root.join("state").join("pinax"),
+        "github.com",
+        "o",
+        repo,
+    )
+}
+
+/// The numbers marked, `None` for the whole repository.
+fn marked(mirror: &Mirror) -> pinax::Result<Option<Vec<u64>>> {
+    let stale = mirror.stale()?;
+    Ok((!stale.all).then(|| stale.numbers.into_iter().collect()))
+}
+
+#[test]
+fn each_write_marks_the_issues_it_names() -> Outcome {
+    for (args, expected) in [
+        (
+            &["issue", "edit", "3", "4", "--title", "9", "-R", "o/r"][..],
+            Some(vec![3, 4]),
+        ),
+        (
+            &["issue", "edit", "3", "--add-blocked-by", "5,#6", "-Ro/r"],
+            Some(vec![3, 5, 6]),
+        ),
+        (
+            &["issue", "close", "#7", "-r", "completed", "--repo=o/r"],
+            Some(vec![7]),
+        ),
+        (
+            &["issue", "reopen", "https://github.com/o/r/issues/8"],
+            Some(vec![8]),
+        ),
+        (&["issue", "create", "-t", "x", "-R", "o/r"], Some(vec![42])),
+        (&["issue", "close", "a-branch", "-R", "o/r"], None),
+        (&["pr", "merge", "12", "-sd", "-R", "github.com/o/r"], None),
+        (&["pr", "merge", "https://github.com/O/R/pull/12"], None),
+        (&["api", "-X", "PATCH", "repos/o/r/issues/9"], Some(vec![9])),
+        (
+            &["api", "-XDELETE", "/repos/o/r/issues/10/labels/a"],
+            Some(vec![10]),
+        ),
+        (
+            &["api", "repos/o/r/issues/11/comments", "-f", "body=x"],
+            Some(vec![11]),
+        ),
+        (&["api", "--method=POST", "repos/o/r/issues"], None),
+        (
+            &["api", "-X", "DELETE", "repos/o/r/issues/comments/5"],
+            None,
+        ),
+    ] {
+        let sandbox = Sandbox::new()?;
+        let mirror = store(&sandbox, "r")?;
+        let output = sandbox.gh(args, &[])?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(marked(&mirror)?, expected, "{args:?}");
+        assert_eq!(sandbox.calls(), [args], "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_repository_comes_from_the_environment_or_the_git_remote() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let (named, remote) = (store(&sandbox, "named")?, store(&sandbox, "remote")?);
+    let git = which(if cfg!(windows) { "git.exe" } else { "git" }).ok_or("no git")?;
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "git@github.com:o/remote.git"],
+    ] {
+        let status = sandbox.command(&git).args(args).status()?;
+        assert!(status.success());
+    }
+    let path = std::env::join_paths([
+        sandbox.root.join("fake"),
+        git.parent().ok_or("git has no directory")?.to_owned(),
+    ])?;
+    let path = path.to_str().ok_or("PATH is not UTF-8")?;
+
+    sandbox.gh(&["issue", "close", "1"], &[("PATH", path)])?;
+    let placeholders = ["api", "-X", "PATCH", "repos/{owner}/{repo}/issues/2"];
+    sandbox.gh(&placeholders, &[("PATH", path)])?;
+    sandbox.gh(&["issue", "close", "3"], &[("GH_REPO", "o/named")])?;
+    let elsewhere = ["api", "-XPATCH", "repos/o/named/issues/4", "--hostname"];
+    sandbox.gh(&[&elsewhere[..], &["ghe.example.com"]].concat(), &[])?;
+    sandbox.gh(&["issue", "close", "5"], &[("GH_HOST", "ghe.example.com")])?;
+
+    assert_eq!(marked(&remote)?, Some(vec![1, 2]));
+    assert_eq!(marked(&named)?, Some(vec![3]));
+    // A repository without a store gets none.
+    assert!(
+        !sandbox
+            .root
+            .join("state")
+            .join("pinax")
+            .join("ghe.example.com")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_write_marks_nothing() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let mirror = store(&sandbox, "r")?;
+    for args in [
+        &["issue", "close", "1", "-R", "o/r"][..],
+        &["issue", "create", "-R", "o/r"],
+    ] {
+        let output = sandbox.gh(args, &[("FAKE_GH_FAIL", "1")])?;
+        assert_eq!(
+            printed(&output),
+            (String::new(), "boom\n".to_owned(), Some(7))
+        );
+    }
+    assert!(mirror.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let path = store(&sandbox, "r")?.path().to_owned();
+    for file in ["store.db-wal", "store.db-shm"] {
+        let _ = fs::remove_file(path.with_file_name(file));
+    }
+    fs::write(
+        &path,
+        "not a database, but long enough to be read as a header",
+    )?;
+
+    for (args, stdout) in [
+        (&["issue", "close", "1", "-R", "o/r"][..], "write ok\n"),
+        (
+            &["issue", "create", "-R", "o/r"],
+            "https://github.com/o/r/issues/42\n",
+        ),
+    ] {
+        assert_eq!(printed(&sandbox.gh(args, &[])?), ok(stdout));
+    }
+    let errors = fs::read_to_string(sandbox.root.join("state/gh-calls/errors.log"))?;
+    assert_eq!(errors.lines().count(), 2, "{errors}");
+    assert!(errors.contains("github.com/o/r"), "{errors}");
     Ok(())
 }
 

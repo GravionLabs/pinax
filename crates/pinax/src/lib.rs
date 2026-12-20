@@ -8,5 +8,5 @@ pub mod sync;
 pub mod wrapper;
 
 pub use query::{Answer, Blocked, Blocker, IssueSummary, Milestone, ReadyFilter, TreeNode};
-pub use store::{Error, Issue, IssueRef, Mirror, Result, State, SyncState};
+pub use store::{Error, Issue, IssueRef, Mirror, Result, Stale, State, SyncState};
 pub use sync::{Cost, Outcome, Refresh, RefreshOptions};

@@ -8,6 +8,7 @@
 mod cache;
 mod log;
 mod setup;
+mod stale;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -36,8 +37,9 @@ const SKIP: &str = "PINAX_GH_SKIP";
 
 const GH: &str = if cfg!(windows) { "gh.exe" } else { "gh" };
 
-/// Runs one `gh` call and returns its exit code. On Unix a call that is not
-/// answered from the cache replaces this process with the real `gh`.
+/// Runs one `gh` call and returns its exit code. A write of issues is awaited,
+/// and marks them stale in the store when it succeeded. On Unix any other call
+/// that is not answered from the cache replaces this process with the real `gh`.
 #[must_use]
 pub fn run(args: &[OsString]) -> i32 {
     let path = env::var_os("PATH").unwrap_or_default();
@@ -79,7 +81,11 @@ pub fn run(args: &[OsString]) -> i32 {
     if let Some(line) = &line {
         log::append(line, "pass");
     }
-    gh.pass(args)
+    // A wrapper behind this one leaves the marking to the first.
+    match logged.then(|| stale::write_of(args)).flatten() {
+        Some(write) => write.run(&gh, args),
+        None => gh.pass(args),
+    }
 }
 
 #[cfg(unix)]
