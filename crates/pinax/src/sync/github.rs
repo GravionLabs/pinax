@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::account::{Api, Token};
 use super::{Cost, Error, Result};
-use crate::store::{BlockerState, Comment, Issue, IssueRef, State};
+use crate::store::{BlockerState, Comment, Issue, IssueRef, MilestoneInfo, State};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
@@ -401,6 +401,31 @@ impl<'a> Client<'a> {
             })
             .collect()
     }
+}
+
+/// A milestone of the REST list of a repository.
+pub(super) fn milestone(item: &Value) -> Result<MilestoneInfo> {
+    let incomplete = || Error::Response("an incomplete milestone was listed".to_owned());
+    let text = |field: &str| {
+        item[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(incomplete)
+    };
+    let number = |field: &str| item[field].as_u64().ok_or_else(incomplete);
+    Ok(MilestoneInfo {
+        number: number("number")?,
+        title: text("title")?,
+        description: item["description"].as_str().map(str::to_owned),
+        state: match text("state")?.as_str() {
+            "open" => State::Open,
+            _ => State::Closed,
+        },
+        due_on: item["due_on"].as_str().map(str::to_owned),
+        html_url: text("html_url")?,
+        open_issues: number("open_issues")?,
+        closed_issues: number("closed_issues")?,
+    })
 }
 
 /// A comment of the REST list of a repository; `None` for one of a pull request.

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/milestone.schema.json",
   "title": "pinax milestone <title> --json",
-  "description": "A milestone and its issues, open and closed.",
+  "description": "A milestone and its issues, open and closed. The fields of the milestone are null while only its issues name it.",
   "type": "object",
   "required": [
     "as_of",
@@ -21,12 +21,66 @@
       "type": "object",
       "required": [
         "title",
+        "number",
+        "description",
+        "state",
+        "due_on",
+        "html_url",
+        "open_issues",
+        "closed_issues",
         "issues"
       ],
       "additionalProperties": false,
       "properties": {
         "title": {
           "type": "string"
+        },
+        "number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "enum": [
+            "open",
+            "closed",
+            null
+          ]
+        },
+        "due_on": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "html_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open_issues": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "As GitHub counts them, with pull requests."
+        },
+        "closed_issues": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         },
         "issues": {
           "type": "array",

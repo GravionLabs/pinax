@@ -15,5 +15,7 @@ pub use query::{
     ReadyFilter, StateFilter, TreeNode,
 };
 pub use status::{LoggedCost, Status};
-pub use store::{Comment, Error, Issue, IssueRef, Mirror, Result, Stale, State, SyncState};
+pub use store::{
+    Comment, Error, Issue, IssueRef, MilestoneInfo, Mirror, Result, Stale, State, SyncState,
+};
 pub use sync::{Cost, Outcome, Refresh, RefreshOptions};

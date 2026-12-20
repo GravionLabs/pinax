@@ -43,6 +43,7 @@ impl Drop for TempDir {
 fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) -> Result<Mirror> {
     let mut mirror = Mirror::open_in(root, "github.com", "GravionLabs", repo)?;
     mirror.apply(&Update {
+        milestones: None,
         issues,
         comments: Vec::new(),
         blockers: BTreeMap::new(),
@@ -272,6 +273,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
         etag: None,
     };
     mirror.apply(&Update {
+        milestones: None,
         issues: Vec::new(),
         comments: Vec::new(),
         blockers: BTreeMap::from([

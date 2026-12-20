@@ -266,6 +266,32 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
 }
 
 #[test]
+fn milestone_without_a_title_lists_all_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "milestone")
+        .ok_or("no milestone")?;
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+
+    let result = server.call("milestone", &json!({}))?;
+    check(&result["structuredContent"], &tool["outputSchema"])?;
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["milestone", "--repo", "o/r", "--json"])
+        .output()?;
+    assert_eq!(
+        result["structuredContent"],
+        serde_json::from_slice::<Value>(&out.stdout)?
+    );
+    Ok(())
+}
+
+#[test]
 fn closing_stdin_ends_the_process_within_one_second() -> TestResult {
     let fixture = Fixture::new()?;
     let mut idle = Server::start(&fixture, &REPOSITORY, None)?;

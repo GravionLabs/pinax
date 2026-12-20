@@ -33,6 +33,8 @@ struct Tool {
     arguments: &'static [(&'static str, &'static str, bool)],
     /// The file of `schema/` its answer follows.
     schema: &'static str,
+    /// The schema of its other form, when its `result` may also be that.
+    other: Option<&'static str>,
 }
 
 const TOOLS: [Tool; 8] = [
@@ -44,42 +46,50 @@ const TOOLS: [Tool; 8] = [
             ("milestone", "string", false),
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
+        other: None,
     },
     Tool {
         name: "blocked",
         description: "Open issues with an open or unknown blocker",
         arguments: &[],
         schema: include_str!("../../../schema/blocked.schema.json"),
+        other: None,
     },
     Tool {
         name: "show",
         description: "One issue with body, links and comments",
         arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/show.schema.json"),
+        other: None,
     },
     Tool {
         name: "tree",
         description: "An issue and its sub-issues",
         arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/tree.schema.json"),
+        other: None,
     },
     Tool {
         name: "milestone",
-        description: "The issues of a milestone, found by title, M<n> or version",
-        arguments: &[("title", "string", true)],
+        description: "The fields and issues of a milestone, found by title, M<n> or version; \
+                      all milestones without a title",
+        arguments: &[("title", "string", false)],
         schema: include_str!("../../../schema/milestone.schema.json"),
+        other: Some(include_str!("../../../schema/milestones.schema.json")),
     },
     Tool {
         name: "refresh",
         description: "Bring the local copy up to date now; full reads all issues again",
         arguments: &[("full", "boolean", false)],
         schema: include_str!("../../../schema/refresh.schema.json"),
+        other: None,
     },
     Tool {
         name: "status",
         description: "Store path, age, last full resync and last quota cost",
         arguments: &[],
         schema: include_str!("../../../schema/status.schema.json"),
+        other: None,
     },
     Tool {
         name: "list",
@@ -87,6 +97,7 @@ const TOOLS: [Tool; 8] = [
                       state is open unless named",
         arguments: &[("state", "string", false), ("limit", "integer", false)],
         schema: include_str!("../../../schema/list.schema.json"),
+        other: None,
     },
 ];
 
@@ -109,6 +120,11 @@ impl Tool {
             }
         }
         let mut output: Value = serde_json::from_str(self.schema)?;
+        if let Some(other) = self.other {
+            let other: Value = serde_json::from_str(other)?;
+            let result = &mut output["properties"]["result"];
+            *result = json!({ "anyOf": [result.take(), other["properties"]["result"]] });
+        }
         if let Some(schema) = output.as_object_mut() {
             // Some clients reject a dialect or an id they do not know.
             schema.remove("$schema");
@@ -168,7 +184,7 @@ struct ListArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Title {
-    title: String,
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -226,9 +242,13 @@ impl Server {
                 })?)
             }),
             "milestone" => arguments_of(arguments).and_then(|Title { title }| {
-                value(&found(self.current()?.milestone(&title)?, || {
-                    format!("no milestone {title:?}")
-                })?)
+                let mirror = self.current()?;
+                match title {
+                    Some(title) => value(&found(mirror.milestone(&title)?, || {
+                        format!("no milestone {title:?}")
+                    })?),
+                    None => value(&mirror.milestones()?),
+                }
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(full)),
             "status" => arguments_of(arguments).and_then(|NoArguments {}| {

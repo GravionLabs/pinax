@@ -4,8 +4,10 @@
 //! and for the issue events, each with its `ETag`: a `304` costs no quota. The
 //! events name the changes that do not bump `updatedAt` (sub-issues, blockers).
 //! Once a day all issues and comments are read again, which also covers what
-//! these requests do not report (deletions, transfers, renamed labels and
-//! milestones).
+//! these requests do not report (deletions, transfers and renamed labels).
+//!
+//! The milestones are a short list, asked for in full by every refresh, with
+//! the `ETag` of each page.
 //!
 //! An event of a blocker is one of its own repository, so every refresh asks for
 //! the state of each blocker an open issue has in another repository.
@@ -26,13 +28,15 @@ pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, Mirror, RefreshState, Stale, State, SyncState, Update,
+    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, RefreshState, Stale, State,
+    SyncState, Update,
 };
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
 /// More new events than this many pages of 100 are caught up by a full resync.
 const EVENT_PAGES: usize = 10;
+const MILESTONE_PAGE: usize = 100;
 
 /// How [`Mirror::refresh`] behaves.
 #[derive(Debug, Clone)]
@@ -207,6 +211,11 @@ impl Mirror {
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
                     update.blockers = self.read_blockers(&mut client, &update)?;
+                    update.milestones = self.read_milestones(
+                        &mut client,
+                        update.replace_all,
+                        &mut update.state.etags,
+                    )?;
                     Ok((outcome, update))
                 });
         // A failed refresh used quota too; its own error matters more.
@@ -247,6 +256,7 @@ impl Mirror {
             let update = Update {
                 issues,
                 comments,
+                milestones: None,
                 blockers: BTreeMap::new(),
                 replace_all: true,
                 state: SyncState {
@@ -270,6 +280,7 @@ impl Mirror {
         let update = Update {
             issues,
             comments,
+            milestones: None,
             blockers: BTreeMap::new(),
             replace_all: false,
             state: SyncState {
@@ -312,6 +323,59 @@ impl Mirror {
             states.extend(state.map(|state| (blocker, state)));
         }
         Ok(states)
+    }
+
+    /// All milestones, or `None` when every page of the stored ones is
+    /// unchanged; with `full` they are read without `ETag`s.
+    fn read_milestones(
+        &self,
+        client: &mut Client<'_>,
+        full: bool,
+        etags: &mut BTreeMap<String, String>,
+    ) -> Result<Option<Vec<MilestoneInfo>>> {
+        let stored = self.sync_state()?.etags;
+        // A full page is followed by another one, so that one added after it is
+        // seen although no earlier page changes.
+        let pages = self.stored_milestones()?.len() / MILESTONE_PAGE + 1;
+        let mut conditional = !full;
+        let mut items = Vec::new();
+        let mut page = 1;
+        loop {
+            let url = client.repository_url(&format!(
+                "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
+            ));
+            let etag = stored.get(&url).filter(|_| conditional);
+            match client.get(&url, etag.map(String::as_str))? {
+                Page::NotModified => {
+                    let Some(etag) = etag else {
+                        return Err(Error::Response(format!("{url} answered 304 unasked")));
+                    };
+                    etags.insert(url, etag.clone());
+                    if page >= pages {
+                        return Ok(None);
+                    }
+                }
+                // The unchanged pages before this one are needed too.
+                Page::Modified { .. } if conditional && page > 1 => {
+                    conditional = false;
+                    page = 1;
+                    continue;
+                }
+                Page::Modified {
+                    items: more, etag, ..
+                } => {
+                    conditional = false;
+                    etags.extend(etag.map(|etag| (url, etag)));
+                    let last = more.len() < MILESTONE_PAGE;
+                    items.extend(more);
+                    if last {
+                        let milestones = items.iter().map(github::milestone).collect::<Result<_>>();
+                        return milestones.map(Some);
+                    }
+                }
+            }
+            page += 1;
+        }
     }
 
     /// Adds the issues listed since the watermark that differ from their copy,

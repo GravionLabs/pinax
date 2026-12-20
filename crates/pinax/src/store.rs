@@ -122,6 +122,19 @@ const MIGRATIONS: &[&str] = &[
     -- The next refresh is a full resync, which reads the parents.
     UPDATE sync_state SET last_full_resync = NULL;
 ",
+    "
+    -- Every refresh asks for the milestones; a new table has no ETag yet.
+    CREATE TABLE milestone (
+        number        INTEGER PRIMARY KEY,
+        title         TEXT NOT NULL,
+        description   TEXT,
+        state         TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+        due_on        TEXT,
+        html_url      TEXT NOT NULL,
+        open_issues   INTEGER NOT NULL,
+        closed_issues INTEGER NOT NULL
+    );
+",
 ];
 
 /// Why the store could not be opened, read or written.
@@ -229,6 +242,21 @@ impl Issue {
     }
 }
 
+/// A milestone of the repository, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MilestoneInfo {
+    pub number: u64,
+    pub title: String,
+    pub description: Option<String>,
+    pub state: State,
+    /// RFC 3339; `None` without a due date.
+    pub due_on: Option<String>,
+    pub html_url: String,
+    /// As GitHub counts them, with pull requests.
+    pub open_issues: u64,
+    pub closed_issues: u64,
+}
+
 /// A comment of an issue. Timestamps are kept as GitHub sends them (RFC 3339).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Comment {
@@ -297,6 +325,8 @@ pub(crate) struct BlockerState {
 pub(crate) struct Update {
     pub(crate) issues: Vec<Issue>,
     pub(crate) comments: Vec<Comment>,
+    /// All there are, or `None` when they did not change.
+    pub(crate) milestones: Option<Vec<MilestoneInfo>>,
     /// All there are: every other one is removed.
     pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
     /// `issues` and `comments` are all there are: every other copy is removed.
@@ -312,6 +342,8 @@ pub(crate) struct Update {
 pub(crate) struct Snapshot {
     pub(crate) issues: BTreeMap<u64, Issue>,
     pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
+    /// By number.
+    pub(crate) milestones: Vec<MilestoneInfo>,
     /// Seconds since the Unix epoch.
     pub(crate) last_refresh: Option<u64>,
 }
@@ -457,8 +489,18 @@ impl Mirror {
         Ok(Snapshot {
             issues,
             blockers: read_blocker_states(&transaction)?,
+            milestones: read_milestones(&transaction)?,
             last_refresh: last_refresh.map(i64::unsigned_abs),
         })
+    }
+
+    /// The stored milestones, by number.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub(crate) fn stored_milestones(&self) -> Result<Vec<MilestoneInfo>> {
+        read_milestones(&self.connection)
     }
 
     /// Replaces the sync state.
@@ -635,6 +677,10 @@ impl Mirror {
             transaction.execute("DELETE FROM comment", [])?;
             transaction.execute("DELETE FROM sub_issue WHERE parent_repo = ?1", [&repo])?;
             transaction.execute("DELETE FROM blocked_by WHERE repo = ?1", [&repo])?;
+        }
+        // Before the issues: those just read name the current titles.
+        if let Some(milestones) = &update.milestones {
+            replace_milestones(&transaction, milestones)?;
         }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
@@ -864,6 +910,83 @@ fn replace_blocker_states(
                 blocker.state_reason,
                 blocker.updated_at,
                 blocker.etag,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_milestones(connection: &Connection) -> Result<Vec<MilestoneInfo>> {
+    let milestones = connection
+        .prepare(
+            "SELECT number, title, description, state, due_on, html_url, open_issues,
+                 closed_issues
+             FROM milestone ORDER BY number",
+        )?
+        .query_map([], |row| {
+            Ok(MilestoneInfo {
+                number: row.get::<_, i64>(0)?.unsigned_abs(),
+                title: row.get(1)?,
+                description: row.get(2)?,
+                state: if row.get::<_, String>(3)? == "open" {
+                    State::Open
+                } else {
+                    State::Closed
+                },
+                due_on: row.get(4)?,
+                html_url: row.get(5)?,
+                open_issues: row.get::<_, i64>(6)?.unsigned_abs(),
+                closed_issues: row.get::<_, i64>(7)?.unsigned_abs(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(milestones)
+}
+
+/// Stores `milestones` in place of all others. The stored issues name their
+/// milestone by title, so a renamed or deleted one is changed in them too: a
+/// rename does not change the issues themselves.
+fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo]) -> Result<()> {
+    let titles: BTreeMap<u64, &str> = milestones
+        .iter()
+        .map(|milestone| (milestone.number, milestone.title.as_str()))
+        .collect();
+    // All issues are looked up before any is changed: titles may be swapped.
+    let mut changes = Vec::new();
+    for old in read_milestones(transaction)? {
+        let title = titles.get(&old.number).copied();
+        if title == Some(old.title.as_str()) {
+            continue;
+        }
+        let numbers = transaction
+            .prepare("SELECT number FROM issue WHERE milestone = ?1")?
+            .query_map([&old.title], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        changes.push((numbers, title));
+    }
+    for (numbers, title) in changes {
+        for number in numbers {
+            transaction.execute(
+                "UPDATE issue SET milestone = ?1 WHERE number = ?2",
+                params![title, number],
+            )?;
+        }
+    }
+    transaction.execute("DELETE FROM milestone", [])?;
+    for milestone in milestones {
+        transaction.execute(
+            "INSERT OR REPLACE INTO milestone (number, title, description, state, due_on,
+                 html_url, open_issues, closed_issues)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                sql_number(milestone.number)?,
+                milestone.title,
+                milestone.description,
+                state_name(milestone.state),
+                milestone.due_on,
+                milestone.html_url,
+                sql_number(milestone.open_issues)?,
+                sql_number(milestone.closed_issues)?,
             ],
         )?;
     }
@@ -1145,6 +1268,36 @@ mod tests {
         let state = mirror.sync_state()?;
         assert_eq!(state.since.as_deref(), Some("2026-12-01T00:00:00Z"));
         assert_eq!(state.last_full_resync, None);
+        drop(mirror);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_of_version_6_keeps_its_issues_and_has_no_milestones_yet()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("pinax-migration-6-{}", std::process::id()));
+        let directory = root.join("github.com/o/r");
+        fs::create_dir_all(&directory)?;
+        let old = Connection::open(directory.join(DATABASE_FILE))?;
+        for migration in &MIGRATIONS[..6] {
+            old.execute_batch(migration)?;
+        }
+        old.execute_batch(
+            "INSERT INTO issue (number, title, body, state, milestone, created_at, updated_at)
+             VALUES (7, 'kept', 'text', 'open', 'M1', '2026-12-01T00:00:00Z',
+                 '2026-12-01T00:00:00Z');
+             PRAGMA user_version = 6;",
+        )?;
+        drop(old);
+
+        let mirror = Mirror::open_in(&root, "github.com", "o", "r")?;
+
+        assert_eq!(
+            mirror.issue(7)?.and_then(|issue| issue.milestone),
+            Some("M1".to_owned())
+        );
+        assert_eq!(mirror.stored_milestones()?, []);
         drop(mirror);
         fs::remove_dir_all(&root)?;
         Ok(())

@@ -161,7 +161,7 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
 
     let first = fixture.json("refresh", &["refresh"])?;
     assert_eq!(first["outcome"], "full");
-    assert_eq!(first["rest_calls"], 2);
+    assert_eq!(first["rest_calls"], 3);
     assert_eq!(first["graphql_points"], 1);
 
     let status = fixture.json("status", &["status"])?;
@@ -173,7 +173,7 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     );
     assert!(status["age_seconds"].as_u64().is_some_and(|age| age < 60));
     assert!(status["last_full_resync"].is_string());
-    assert_eq!(status["last_cost"]["rest_calls"], 2);
+    assert_eq!(status["last_cost"]["rest_calls"], 3);
     assert_eq!(status["last_cost"]["graphql_points"], 1);
 
     // Forced although the copy is new.
@@ -299,6 +299,45 @@ fn wrong_arguments_exit_2() -> TestResult {
     ] {
         assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn milestone_answers_one_with_its_fields_or_lists_all() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let empty = fixture.json("milestone", &["milestone", "M3"])?;
+    assert_eq!(empty["result"]["title"], "M003 empty");
+    assert_eq!(empty["result"]["number"], 3);
+    assert_eq!(empty["result"]["state"], "open");
+    assert_eq!(empty["result"]["issues"], json!([]));
+    // Only the issues name it: its fields are unknown.
+    let named = fixture.json("milestone", &["milestone", "M2"])?;
+    assert_eq!(named["result"]["number"], Value::Null);
+
+    let all = fixture.json("milestones", &["milestone"])?;
+    assert_eq!(
+        all["result"][1],
+        json!({
+            "number": 3,
+            "title": "M003 empty",
+            "description": null,
+            "state": "open",
+            "due_on": null,
+            "html_url": "https://github.com/o/r/milestone/3",
+            "open_issues": 0,
+            "closed_issues": 0,
+        })
+    );
+    assert_eq!(
+        fixture.text(&["milestone", "--repo", "o/r"])?,
+        "1  open  M001 first  (open 3, closed 0)\n3  open  M003 empty  (open 0, closed 0)\n"
+    );
+    assert_eq!(
+        fixture.text(&["milestone", "M3", "--repo", "o/r"])?,
+        "M003 empty\nnumber: 3\nstate: open\n\
+         url: https://github.com/o/r/milestone/3\nopen: 0\nclosed: 0\n"
+    );
     Ok(())
 }
 

@@ -50,7 +50,7 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 | `ready` | `labeled_ready` (boolean, optional), `milestone` (optional) | as the command with `--json` and the same options |
 | `blocked` | | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
-| `milestone` | `title` | as the command with `--json` |
+| `milestone` | `title` (optional) | as the command with `--json`; all milestones without `title` |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | | as the command with `--json`, plus `as_of` |
 
