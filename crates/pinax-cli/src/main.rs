@@ -1,3 +1,4 @@
+mod mcp;
 mod mirror;
 
 use std::ffi::{OsStr, OsString};
@@ -12,6 +13,7 @@ const USAGE: &str = "usage: pinax --version
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax refresh [--full] [--repo [host/]owner/repo] [--account <name>] [--json]
        pinax status [--repo [host/]owner/repo] [--json]
+       pinax mcp [--repo [host/]owner/repo] [--account <name>]
        pinax gh [<gh argument>...]
        pinax report [--day <YYYY-MM-DD>] [--json]
        pinax setup-wrapper|remove-wrapper|wrapper-status [--dir <dir>]";

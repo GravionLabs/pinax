@@ -1,0 +1,358 @@
+//! `pinax mcp`: the queries of the mirror over the Model Context Protocol.
+//!
+//! The stdio transport is one JSON-RPC message per line. No tool writes to
+//! GitHub. The server ends when stdin closes.
+
+use std::io::{BufRead as _, ErrorKind, Write as _};
+use std::sync::mpsc;
+use std::time::Duration;
+use std::{io, process, thread};
+
+use pinax::{Mirror, ReadyFilter, RefreshOptions};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::mirror::{Failure, Refreshed, Repository, current, found, open, refresh};
+
+/// The protocol revisions this server speaks, the newest first.
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// A query refreshes first when the copy is older, as on the command line.
+const MAX_AGE: u64 = 30;
+
+/// How long a call in progress may still run after stdin has closed.
+const GRACE: Duration = Duration::from_millis(500);
+
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+const METHOD_NOT_FOUND: i32 = -32601;
+const INVALID_PARAMS: i32 = -32602;
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// Its one argument with type, when it has one, and whether it is required.
+    argument: Option<(&'static str, &'static str, bool)>,
+    /// The file of `schema/` its answer follows.
+    schema: &'static str,
+}
+
+const TOOLS: [Tool; 7] = [
+    Tool {
+        name: "ready",
+        description: "Open PBIs and Bugs that nothing holds back",
+        argument: None,
+        schema: include_str!("../../../schema/ready.schema.json"),
+    },
+    Tool {
+        name: "blocked",
+        description: "Open issues with an open or unknown blocker",
+        argument: None,
+        schema: include_str!("../../../schema/blocked.schema.json"),
+    },
+    Tool {
+        name: "show",
+        description: "One issue with body, links and comments",
+        argument: Some(("nr", "integer", true)),
+        schema: include_str!("../../../schema/show.schema.json"),
+    },
+    Tool {
+        name: "tree",
+        description: "An issue and its sub-issues",
+        argument: Some(("nr", "integer", true)),
+        schema: include_str!("../../../schema/tree.schema.json"),
+    },
+    Tool {
+        name: "milestone",
+        description: "The issues of a milestone, found by title, M<n> or version",
+        argument: Some(("title", "string", true)),
+        schema: include_str!("../../../schema/milestone.schema.json"),
+    },
+    Tool {
+        name: "refresh",
+        description: "Bring the local copy up to date now; full reads all issues again",
+        argument: Some(("full", "boolean", false)),
+        schema: include_str!("../../../schema/refresh.schema.json"),
+    },
+    Tool {
+        name: "status",
+        description: "Store path, age, last full resync and last quota cost",
+        argument: None,
+        schema: include_str!("../../../schema/status.schema.json"),
+    },
+];
+
+impl Tool {
+    /// The entry of `tools/list`.
+    fn definition(&self) -> Result<Value, serde_json::Error> {
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        if let Some((name, kind, needed)) = self.argument {
+            let mut property = json!({ "type": kind });
+            if kind == "integer" {
+                property["minimum"] = json!(0);
+            }
+            properties.insert(name.to_owned(), property);
+            if needed {
+                required.push(name);
+            }
+        }
+        let mut output: Value = serde_json::from_str(self.schema)?;
+        if let Some(schema) = output.as_object_mut() {
+            // Some clients reject a dialect or an id they do not know.
+            schema.remove("$schema");
+            schema.remove("$id");
+        }
+        // The queries have `as_of`; the answers of the other two get it here.
+        if output["properties"]["as_of"].is_null() {
+            output["properties"]["as_of"] = json!({
+                "type": ["string", "null"],
+                "description": "When the store was last refreshed, RFC 3339.",
+            });
+            if let Some(required) = output["required"].as_array_mut() {
+                required.push("as_of".into());
+            }
+        }
+        Ok(json!({
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            },
+            "outputSchema": output,
+            "annotations": { "readOnlyHint": true },
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Number {
+    nr: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Title {
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Full {
+    #[serde(default)]
+    full: bool,
+}
+
+/// The repository and account every call of this server reads.
+struct Server {
+    repository: Repository,
+    account: Option<String>,
+}
+
+impl Server {
+    /// The answer of one tool; `None` for a tool this server does not have.
+    fn call(&self, name: &str, arguments: Value) -> Option<Result<Value, Failure>> {
+        Some(match name {
+            "ready" => arguments_of(arguments)
+                .and_then(|NoArguments {}| value(&self.current()?.ready(&ReadyFilter::default())?)),
+            "blocked" => arguments_of(arguments)
+                .and_then(|NoArguments {}| value(&self.current()?.blocked()?)),
+            "show" => arguments_of(arguments).and_then(|Number { nr }| {
+                value(&found(self.current()?.show(nr)?, || {
+                    format!("no issue #{nr}")
+                })?)
+            }),
+            "tree" => arguments_of(arguments).and_then(|Number { nr }| {
+                value(&found(self.current()?.tree(nr)?, || {
+                    format!("no issue #{nr}")
+                })?)
+            }),
+            "milestone" => arguments_of(arguments).and_then(|Title { title }| {
+                value(&found(self.current()?.milestone(&title)?, || {
+                    format!("no milestone {title:?}")
+                })?)
+            }),
+            "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(full)),
+            "status" => arguments_of(arguments).and_then(|NoArguments {}| {
+                let status = self.open()?.status()?;
+                let mut answer = value(&status)?;
+                answer["as_of"] = json!(status.last_refresh);
+                Ok(answer)
+            }),
+            _ => return None,
+        })
+    }
+
+    fn open(&self) -> Result<Mirror, Failure> {
+        open(Some(&self.repository))
+    }
+
+    fn current(&self) -> Result<Mirror, Failure> {
+        current(self.open()?, self.account.clone(), MAX_AGE)
+    }
+
+    fn refresh(&self, full: bool) -> Result<Value, Failure> {
+        let mut mirror = self.open()?;
+        let options = RefreshOptions {
+            account: self.account.clone(),
+            full,
+            force: true,
+            ..RefreshOptions::default()
+        };
+        let done = Refreshed::from(refresh(&mut mirror, &options)?);
+        let mut answer = value(&done)?;
+        answer["as_of"] = json!(mirror.status()?.last_refresh);
+        Ok(answer)
+    }
+
+    /// The response to one message; `None` when it wants none.
+    fn respond(&self, message: &Value) -> Option<Value> {
+        let id = message.get("id");
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            // A response of the client: this server asks it nothing.
+            if message.get("result").is_some() || message.get("error").is_some() {
+                return None;
+            }
+            return Some(error(&Value::Null, INVALID_REQUEST, "invalid request"));
+        };
+        // A notification has no id and gets no answer.
+        let id = id?;
+        let params = &message["params"];
+        let result = match method {
+            "initialize" => initialize(params),
+            "ping" => json!({}),
+            "tools/list" => match TOOLS.iter().map(Tool::definition).collect() {
+                Ok::<Vec<_>, _>(tools) => json!({ "tools": tools }),
+                Err(reason) => return Some(error(id, -32603, &reason.to_string())),
+            },
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let arguments = match &params["arguments"] {
+                    Value::Null => json!({}),
+                    arguments => arguments.clone(),
+                };
+                match self.call(name, arguments) {
+                    Some(answer) => tool_result(answer),
+                    None => return Some(error(id, INVALID_PARAMS, "unknown tool")),
+                }
+            }
+            _ => return Some(error(id, METHOD_NOT_FOUND, "method not found")),
+        };
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// The response to one line: a message or, before 2025-06-18, a batch.
+    fn line(&self, line: &[u8]) -> Option<Value> {
+        match serde_json::from_slice(line) {
+            Err(_) => Some(error(&Value::Null, PARSE_ERROR, "parse error")),
+            Ok(Value::Array(batch)) if !batch.is_empty() => {
+                let responses: Vec<Value> = batch
+                    .iter()
+                    .filter_map(|message| self.respond(message))
+                    .collect();
+                (!responses.is_empty()).then_some(Value::Array(responses))
+            }
+            Ok(message) => self.respond(&message),
+        }
+    }
+}
+
+fn initialize(params: &Value) -> Value {
+    // A revision this server does not speak gets the newest one it does.
+    let version = VERSIONS
+        .into_iter()
+        .find(|version| params["protocolVersion"] == *version)
+        .unwrap_or(VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "pinax", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// A tool that fails says so in its result, where the model reads it.
+fn tool_result(answer: Result<Value, Failure>) -> Value {
+    match answer {
+        Ok(answer) => json!({
+            "content": [{ "type": "text", "text": answer.to_string() }],
+            "structuredContent": answer,
+        }),
+        Err(Failure::Usage(reason) | Failure::Error(reason)) => json!({
+            "content": [{ "type": "text", "text": reason }],
+            "isError": true,
+        }),
+    }
+}
+
+fn arguments_of<T: DeserializeOwned>(arguments: Value) -> Result<T, Failure> {
+    serde_json::from_value(arguments)
+        .map_err(|error| Failure::Usage(format!("invalid arguments: {error}")))
+}
+
+fn value(answer: &impl serde::Serialize) -> Result<Value, Failure> {
+    serde_json::to_value(answer).map_err(|error| Failure::Error(error.to_string()))
+}
+
+/// The lines of stdin. The process ends at most [`GRACE`] after stdin does,
+/// also when a call still waits for GitHub; the store is transactional.
+fn stdin_lines() -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            match stdin.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if sender.send(line).is_err() => break,
+                Ok(_) => {}
+            }
+        }
+        drop(sender);
+        thread::sleep(GRACE);
+        process::exit(0);
+    });
+    receiver
+}
+
+/// Serves until stdin closes.
+pub(crate) fn serve(
+    repository: Option<Repository>,
+    account: Option<String>,
+) -> Result<(), Failure> {
+    let server = Server {
+        repository: match repository {
+            Some(repository) => repository,
+            None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned()))?,
+        },
+        account,
+    };
+    let mut stdout = io::stdout().lock();
+    for line in stdin_lines() {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let Some(response) = server.line(&line) else {
+            continue;
+        };
+        match writeln!(stdout, "{response}").and_then(|()| stdout.flush()) {
+            Ok(()) => {}
+            // The client is gone.
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => break,
+            Err(error) => return Err(Failure::Error(error.to_string())),
+        }
+    }
+    Ok(())
+}
