@@ -1,11 +1,13 @@
 use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use pinax::wrapper;
+use pinax::{report, wrapper};
 
 const USAGE: &str = "usage: pinax --version
        pinax gh [<gh argument>...]
+       pinax report [--day <YYYY-MM-DD>] [--json]
        pinax setup-wrapper|remove-wrapper|wrapper-status [--dir <dir>]";
 
 fn main() -> ExitCode {
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
             println!("pinax {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some((command, rest)) if command == "report" => report_command(rest),
         Some((command, rest)) => wrapper_command(command, rest),
         None => usage(),
     }
@@ -41,6 +44,51 @@ fn run_gh(args: &[OsString]) -> ! {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+fn report_command(mut rest: &[OsString]) -> ExitCode {
+    let mut day = None;
+    let mut json = false;
+    loop {
+        match rest {
+            [] => break,
+            [flag, tail @ ..] if flag == "--json" => {
+                json = true;
+                rest = tail;
+            }
+            [flag, value, tail @ ..] if flag == "--day" && day.is_none() => {
+                day = Some(value.to_string_lossy());
+                rest = tail;
+            }
+            _ => return usage(),
+        }
+    }
+    let report = match report::report(day.as_deref()) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("pinax: {error}");
+            return match error {
+                report::Error::NotADate(_) => ExitCode::from(2),
+                report::Error::Io(_) => ExitCode::FAILURE,
+            };
+        }
+    };
+    let text = if json {
+        report.to_json().map(|json| json + "\n")
+    } else {
+        Ok(report.to_string())
+    };
+    let written = text
+        .map_err(std::io::Error::from)
+        .and_then(|text| std::io::stdout().write_all(text.as_bytes()));
+    match written {
+        // A reader such as `head` may stop early.
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            eprintln!("pinax: {error}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
 }
 
 fn wrapper_command(command: &OsStr, rest: &[OsString]) -> ExitCode {

@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/report.schema.json",
+  "title": "pinax report --json",
+  "description": "Who uses the GitHub quota on one UTC day.",
+  "type": "object",
+  "required": ["day", "calls", "mirror", "hours"],
+  "additionalProperties": false,
+  "properties": {
+    "day": { "type": "string", "description": "UTC day, YYYY-MM-DD." },
+    "calls": { "$ref": "#/$defs/calls" },
+    "mirror": { "$ref": "#/$defs/refreshes" },
+    "hours": {
+      "type": "array",
+      "description": "The hours with a call or a mirror refresh, in order.",
+      "items": { "$ref": "#/$defs/hour" }
+    }
+  },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "calls": {
+      "type": "object",
+      "description": "The gh calls by the quota they draw on, without the mirror's refreshes.",
+      "required": ["total", "rest", "graphql", "other", "cache"],
+      "additionalProperties": false,
+      "properties": {
+        "total": { "$ref": "#/$defs/count" },
+        "rest": { "$ref": "#/$defs/count" },
+        "graphql": { "$ref": "#/$defs/count" },
+        "other": { "$ref": "#/$defs/count" },
+        "cache": {
+          "type": "object",
+          "required": ["hit", "miss", "pass"],
+          "additionalProperties": false,
+          "properties": {
+            "hit": { "$ref": "#/$defs/count" },
+            "miss": { "$ref": "#/$defs/count" },
+            "pass": { "$ref": "#/$defs/count" }
+          }
+        }
+      }
+    },
+    "refreshes": {
+      "type": "object",
+      "description": "What the refreshes of the mirror used.",
+      "required": ["refreshes", "rest_calls", "graphql_points"],
+      "additionalProperties": false,
+      "properties": {
+        "refreshes": { "$ref": "#/$defs/count" },
+        "rest_calls": { "$ref": "#/$defs/count" },
+        "graphql_points": { "$ref": "#/$defs/count" }
+      }
+    },
+    "hour": {
+      "type": "object",
+      "required": ["hour", "calls", "mirror", "by_directory_and_agent", "by_call", "polls"],
+      "additionalProperties": false,
+      "properties": {
+        "hour": { "$ref": "#/$defs/count" },
+        "calls": { "$ref": "#/$defs/calls" },
+        "mirror": { "$ref": "#/$defs/refreshes" },
+        "by_directory_and_agent": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["cwd", "agent", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "cwd": { "type": "string" },
+              "agent": { "type": "string" },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        },
+        "by_call": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["class", "call", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "class": { "enum": ["rest", "graphql", "other"] },
+              "call": { "type": "string" },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        },
+        "polls": {
+          "type": "array",
+          "description": "The same call from the same directory more than once in the hour.",
+          "items": {
+            "type": "object",
+            "required": ["call", "cwd", "calls", "shortest_gap_seconds"],
+            "additionalProperties": false,
+            "properties": {
+              "call": { "type": "string" },
+              "cwd": { "type": "string" },
+              "calls": { "$ref": "#/$defs/count" },
+              "shortest_gap_seconds": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

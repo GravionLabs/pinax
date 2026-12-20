@@ -644,7 +644,7 @@ fn path_segment(name: &str) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn state_directory() -> Result<PathBuf> {
+pub(crate) fn state_directory() -> Result<PathBuf> {
     // The XDG specification ignores an empty or relative value.
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -656,7 +656,7 @@ fn state_directory() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn state_directory() -> Result<PathBuf> {
+pub(crate) fn state_directory() -> Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
