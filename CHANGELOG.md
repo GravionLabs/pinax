@@ -13,6 +13,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Documentation
 - **site**: Add the GitHub Pages site and install instructions
+- Update CHANGELOG.md for v0.9.1 [skip ci]
 
 
 ### Features
