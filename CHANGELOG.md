@@ -5,7 +5,47 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.9.0] — 2026-12-20
+
+### Features
+- **mcp**: Pinax mcp serves the queries over stdio
+
+
+## [0.8.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.8.0 [skip ci]
+
+
+### Features
+- **cli**: Pinax refresh, status and the queries with JSON output
+
+
+## [0.7.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.7.0 [skip ci]
+
+
+### Features
+- **sync**: Mirror all issue comments
+
+
+## [0.6.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.6.0 [skip ci]
+
+
+### Features
+- **report**: Pinax report shows who uses the quota
+
+
 ## [0.5.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.5.0 [skip ci]
+
 
 ### Features
 - **wrapper**: Gh wrapper with ETag cache and call log

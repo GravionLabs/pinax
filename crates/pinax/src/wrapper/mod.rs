@@ -19,6 +19,16 @@ use std::process::Command;
 
 pub use setup::{default_directory, remove, setup, status};
 
+/// The directory of the call log.
+pub(crate) fn log_directory() -> Option<PathBuf> {
+    log::directory()
+}
+
+/// Removes the daily files of a log that are older than its retention.
+pub(crate) fn prune_logs(directory: &Path, now: std::time::SystemTime) {
+    log::prune_in(directory, now);
+}
+
 /// Line 2 of the shim `setup-wrapper` writes.
 const MARKER: &str =
     "# pinax gh wrapper: runs pinax gh, which logs each call and runs the next gh on PATH";

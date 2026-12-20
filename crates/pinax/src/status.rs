@@ -1,0 +1,95 @@
+//! How old the copy of a repository is and what its last refresh cost.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::store::{Mirror, Result};
+use crate::sync::rfc3339;
+
+/// The state of one store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Status {
+    /// `host/owner/repo`.
+    pub repository: String,
+    /// The database file.
+    pub store: PathBuf,
+    /// As RFC 3339; `None` before the first refresh.
+    pub last_refresh: Option<String>,
+    pub age_seconds: Option<u64>,
+    pub last_full_resync: Option<String>,
+    /// `None` when no refresh is in the cost log, which keeps 14 days.
+    pub last_cost: Option<LoggedCost>,
+}
+
+/// A line of the cost log: the quota of one refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoggedCost {
+    pub time: String,
+    pub rest_calls: u64,
+    pub graphql_points: u64,
+}
+
+impl Mirror {
+    /// The state of this store, without a request to GitHub.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store or the cost log cannot be read.
+    pub fn status(&self) -> Result<Status> {
+        let (host, owner, repo) = self.names();
+        let repository = format!("{host}/{owner}/{repo}");
+        let last_refresh = self.refresh_state()?.last_refresh;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        Ok(Status {
+            store: self.path().to_owned(),
+            last_refresh: last_refresh
+                .map(|seconds| rfc3339(UNIX_EPOCH + std::time::Duration::from_secs(seconds))),
+            age_seconds: last_refresh.map(|seconds| now.saturating_sub(seconds)),
+            last_full_resync: self.sync_state()?.last_full_resync,
+            last_cost: last_cost(&self.root().join("refresh"), &repository)?,
+            repository,
+        })
+    }
+}
+
+/// The newest line of `repository` in the daily files of `directory`.
+fn last_cost(directory: &Path, repository: &str) -> io::Result<Option<LoggedCost>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut days = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    days.retain(|file| file.extension().is_some_and(|extension| extension == "tsv"));
+    // The files are named after their day, the lines appended in order.
+    days.sort();
+    for day in days.iter().rev() {
+        let text = String::from_utf8_lossy(&fs::read(day)?).into_owned();
+        let found = text.lines().rev().find_map(|line| parse(line, repository));
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+fn parse(line: &str, repository: &str) -> Option<LoggedCost> {
+    let mut values = line.split('\t');
+    let time = values.next()?;
+    if values.next()? != repository {
+        return None;
+    }
+    Some(LoggedCost {
+        time: time.to_owned(),
+        rest_calls: values.next()?.parse().ok()?,
+        graphql_points: values.next()?.parse().ok()?,
+    })
+}

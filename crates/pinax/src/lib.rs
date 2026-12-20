@@ -3,10 +3,15 @@
 //! See `docs/adr/0001-pinax-is-a-one-way-read-mirror-of-github-issues.md`.
 
 pub mod query;
+pub mod report;
+pub mod status;
 pub mod store;
 pub mod sync;
 pub mod wrapper;
 
-pub use query::{Answer, Blocked, Blocker, IssueSummary, Milestone, ReadyFilter, TreeNode};
-pub use store::{Error, Issue, IssueRef, Mirror, Result, Stale, State, SyncState};
+pub use query::{
+    Answer, Blocked, Blocker, IssueDetail, IssueSummary, Milestone, ReadyFilter, TreeNode,
+};
+pub use status::{LoggedCost, Status};
+pub use store::{Comment, Error, Issue, IssueRef, Mirror, Result, Stale, State, SyncState};
 pub use sync::{Cost, Outcome, Refresh, RefreshOptions};

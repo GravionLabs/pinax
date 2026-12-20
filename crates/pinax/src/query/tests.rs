@@ -42,6 +42,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
     let mut mirror = Mirror::open_in(root, "github.com", "GravionLabs", repo)?;
     mirror.apply(&Update {
         issues,
+        comments: Vec::new(),
         replace_all: true,
         state: SyncState::default(),
         refresh: RefreshState {

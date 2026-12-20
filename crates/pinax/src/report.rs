@@ -1,0 +1,520 @@
+//! Who uses the quota: one UTC day of the call log of the wrapper and of the
+//! refresh log of the mirror, as `github-quota report` shows the former.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::SystemTime;
+
+use serde::Serialize;
+
+use crate::store::state_directory;
+use crate::sync::rfc3339;
+use crate::wrapper;
+
+/// Subcommands `gh` serves with GraphQL.
+const GRAPHQL_CALLS: [&str; 6] = [
+    "pr view",
+    "pr list",
+    "pr checks",
+    "issue view",
+    "issue list",
+    "repo view",
+];
+/// Command groups `gh` serves with REST, besides `api <route>`.
+const REST_GROUPS: [&str; 3] = ["run", "release", "label"];
+
+/// Why there is no report.
+#[derive(Debug)]
+pub enum Error {
+    /// Not a day of the form `YYYY-MM-DD`.
+    NotADate(String),
+    /// A log is there but cannot be read.
+    Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotADate(day) => write!(f, "not a date: {day}"),
+            Self::Io(error) => write!(f, "log file: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::NotADate(_) => None,
+        }
+    }
+}
+
+/// One UTC day. Its [`fmt::Display`] is the text report; `schema/report.schema.json`
+/// describes its JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub day: String,
+    pub calls: Calls,
+    pub mirror: Refreshes,
+    /// The hours with a call or a refresh, in order.
+    pub hours: Vec<Hour>,
+}
+
+/// The `gh` calls by the quota they draw on. The mirror is not in them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Calls {
+    pub total: u64,
+    pub rest: u64,
+    pub graphql: u64,
+    pub other: u64,
+    pub cache: CacheResults,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CacheResults {
+    pub hit: u64,
+    pub miss: u64,
+    pub pass: u64,
+}
+
+/// What the refreshes of the mirror used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Refreshes {
+    pub refreshes: u64,
+    pub rest_calls: u64,
+    pub graphql_points: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hour {
+    pub hour: u8,
+    pub calls: Calls,
+    pub mirror: Refreshes,
+    pub by_directory_and_agent: Vec<Caller>,
+    pub by_call: Vec<CallCount>,
+    pub polls: Vec<Poll>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Caller {
+    pub cwd: String,
+    pub agent: String,
+    pub calls: u64,
+}
+
+/// The quota a call draws on; the variants are in the order of their names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    Graphql,
+    Other,
+    Rest,
+}
+
+impl Class {
+    fn of(call: &str) -> Self {
+        let mut words = call.split(' ');
+        let first = words.next().unwrap_or_default();
+        let second = words.next();
+        if first == "api" {
+            return if second == Some("graphql") {
+                Self::Graphql
+            } else {
+                Self::Rest
+            };
+        }
+        let command = second.map_or_else(|| first.to_owned(), |second| format!("{first} {second}"));
+        if GRAPHQL_CALLS.contains(&command.as_str()) {
+            Self::Graphql
+        } else if REST_GROUPS.contains(&first) {
+            Self::Rest
+        } else {
+            Self::Other
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Graphql => "graphql",
+            Self::Other => "other",
+            Self::Rest => "rest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallCount {
+    pub class: Class,
+    pub call: String,
+    pub calls: u64,
+}
+
+/// The same call from the same directory more than once in an hour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Poll {
+    pub call: String,
+    pub cwd: String,
+    pub calls: u64,
+    pub shortest_gap_seconds: u64,
+}
+
+/// A line of the call log.
+struct Entry<'a> {
+    time: &'a str,
+    cwd: &'a str,
+    agent: &'a str,
+    call: &'a str,
+    cache: &'a str,
+}
+
+impl<'a> Entry<'a> {
+    /// The columns of the log; older lines lack the last one, `cache`.
+    fn parse(line: &'a str) -> Option<Self> {
+        let values: Vec<&str> = line.split('\t').collect();
+        let (time, cwd, agent, call, cache) = match *values.as_slice() {
+            [time, _, _, cwd, _, agent, _, _, call] => (time, cwd, agent, call, "-"),
+            [time, _, _, cwd, _, agent, _, _, call, cache] => (time, cwd, agent, call, cache),
+            _ => return None,
+        };
+        is_time(time).then_some(Self {
+            time,
+            cwd,
+            agent,
+            call,
+            cache,
+        })
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_time(time: &str) -> bool {
+    has_shape(time, "0000-00-00T00:00:00Z")
+}
+
+/// Whether `text` has a digit where `shape` has a `0` and is equal elsewhere.
+fn has_shape(text: &str, shape: &str) -> bool {
+    text.len() == shape.len()
+        && text.bytes().zip(shape.bytes()).all(|(byte, expected)| {
+            if expected == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == expected
+            }
+        })
+}
+
+/// The number of the two digits at `start` of a time.
+fn two_digits(time: &str, start: usize) -> u8 {
+    time.get(start..start + 2)
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_default()
+}
+
+fn second_of_day(time: &str) -> u64 {
+    u64::from(two_digits(time, 11)) * 3600
+        + u64::from(two_digits(time, 14)) * 60
+        + u64::from(two_digits(time, 17))
+}
+
+fn is_day(day: &str) -> bool {
+    if !has_shape(day, "0000-00-00") {
+        return false;
+    }
+    let year: u32 = day[..4].parse().unwrap_or_default();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match two_digits(day, 5) {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&two_digits(day, 8))
+}
+
+/// The report of `day` (`None`: today, UTC). Then removes the daily files of
+/// both logs that are older than 14 days.
+///
+/// # Errors
+///
+/// Fails for a day that is not a date and for a log that cannot be read.
+pub fn report(day: Option<&str>) -> Result<Report, Error> {
+    let now = SystemTime::now();
+    let day = day.map_or_else(|| rfc3339(now)[..10].to_owned(), str::to_owned);
+    if !is_day(&day) {
+        return Err(Error::NotADate(day));
+    }
+    let calls = wrapper::log_directory();
+    let refreshes = state_directory().ok().map(|state| state.join("refresh"));
+    let call_log = read_day(calls.as_deref(), &day).map_err(Error::Io)?;
+    let refresh_log = read_day(refreshes.as_deref(), &day).map_err(Error::Io)?;
+    for directory in [calls, refreshes].into_iter().flatten() {
+        wrapper::prune_logs(&directory, now);
+    }
+    Ok(Report::new(day, &call_log, &refresh_log))
+}
+
+/// The file of a day, empty when there is none.
+fn read_day(directory: Option<&Path>, day: &str) -> io::Result<String> {
+    let Some(directory) = directory else {
+        return Ok(String::new());
+    };
+    match fs::read(directory.join(format!("{day}.tsv"))) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
+impl Report {
+    fn new(day: String, call_log: &str, refresh_log: &str) -> Self {
+        let entries: Vec<Entry> = call_log
+            .split('\n')
+            .filter_map(Entry::parse)
+            .filter(|entry| entry.time.starts_with(&day))
+            .collect();
+        let mut hours: BTreeMap<u8, Vec<&Entry>> = BTreeMap::new();
+        for entry in &entries {
+            hours
+                .entry(two_digits(entry.time, 11))
+                .or_default()
+                .push(entry);
+        }
+        let mut mirror = Refreshes::default();
+        let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
+        for line in refresh_log.lines() {
+            let values: Vec<&str> = line.split('\t').collect();
+            let [time, _repository, rest, points] = *values.as_slice() else {
+                continue;
+            };
+            let (Ok(rest), Ok(points)) = (rest.parse(), points.parse()) else {
+                continue;
+            };
+            if is_time(time) && time.starts_with(&day) {
+                mirror.add(rest, points);
+                mirror_hours
+                    .entry(two_digits(time, 11))
+                    .or_default()
+                    .add(rest, points);
+            }
+        }
+        let all: BTreeSet<u8> = hours.keys().chain(mirror_hours.keys()).copied().collect();
+        let hours = all
+            .into_iter()
+            .map(|hour| {
+                let entries = hours.get(&hour).map_or(&[][..], Vec::as_slice);
+                Hour {
+                    hour,
+                    calls: Calls::of(entries),
+                    mirror: mirror_hours.get(&hour).copied().unwrap_or_default(),
+                    by_directory_and_agent: callers(entries),
+                    by_call: call_counts(entries),
+                    polls: polls(entries),
+                }
+            })
+            .collect();
+        Self {
+            calls: Calls::of(&entries.iter().collect::<Vec<_>>()),
+            mirror,
+            hours,
+            day,
+        }
+    }
+
+    /// The report as one JSON document.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the report cannot be serialized.
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+}
+
+impl Calls {
+    fn of(entries: &[&Entry]) -> Self {
+        let mut calls = Self::default();
+        for entry in entries {
+            calls.total += 1;
+            match Class::of(entry.call) {
+                Class::Graphql => calls.graphql += 1,
+                Class::Other => calls.other += 1,
+                Class::Rest => calls.rest += 1,
+            }
+            match entry.cache {
+                "hit" => calls.cache.hit += 1,
+                "miss" => calls.cache.miss += 1,
+                "pass" => calls.cache.pass += 1,
+                _ => {}
+            }
+        }
+        calls
+    }
+}
+
+impl Refreshes {
+    fn add(&mut self, rest_calls: u64, graphql_points: u64) {
+        self.refreshes += 1;
+        self.rest_calls = self.rest_calls.saturating_add(rest_calls);
+        self.graphql_points = self.graphql_points.saturating_add(graphql_points);
+    }
+}
+
+/// How often each key is there, the most frequent first.
+fn tally<K: Ord>(keys: impl Iterator<Item = K>, text: impl Fn(&K) -> String) -> Vec<(K, u64)> {
+    let mut counts = BTreeMap::new();
+    for key in keys {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut counts: Vec<(K, u64)> = counts.into_iter().collect();
+    counts.sort_by_cached_key(|(key, count)| (std::cmp::Reverse(*count), text(key)));
+    counts
+}
+
+fn callers(entries: &[&Entry]) -> Vec<Caller> {
+    tally(
+        entries.iter().map(|entry| (entry.cwd, entry.agent)),
+        |(cwd, agent)| format!("{cwd}  {agent}"),
+    )
+    .into_iter()
+    .map(|((cwd, agent), calls)| Caller {
+        cwd: cwd.to_owned(),
+        agent: agent.to_owned(),
+        calls,
+    })
+    .collect()
+}
+
+fn call_counts(entries: &[&Entry]) -> Vec<CallCount> {
+    tally(
+        entries
+            .iter()
+            .map(|entry| (Class::of(entry.call), entry.call)),
+        |(class, call)| format!("{}  {call}", class.name()),
+    )
+    .into_iter()
+    .map(|((class, call), calls)| CallCount {
+        class,
+        call: call.to_owned(),
+        calls,
+    })
+    .collect()
+}
+
+fn polls(entries: &[&Entry]) -> Vec<Poll> {
+    // In the order of the first call, which decides between equal polls.
+    let mut groups: Vec<((&str, &str), Vec<u64>)> = Vec::new();
+    let mut index = HashMap::new();
+    for entry in entries {
+        let key = (entry.call, entry.cwd);
+        let at = *index.entry(key).or_insert_with(|| {
+            groups.push((key, Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.push(second_of_day(entry.time));
+    }
+    let mut polls: Vec<Poll> = groups
+        .into_iter()
+        .filter_map(|((call, cwd), mut times)| {
+            times.sort_unstable();
+            let gap = times.windows(2).map(|pair| pair[1] - pair[0]).min()?;
+            Some(Poll {
+                call: call.to_owned(),
+                cwd: cwd.to_owned(),
+                calls: times.len() as u64,
+                shortest_gap_seconds: gap,
+            })
+        })
+        .collect();
+    polls.sort_by(|a, b| {
+        b.calls
+            .cmp(&a.calls)
+            .then(a.shortest_gap_seconds.cmp(&b.shortest_gap_seconds))
+            .then_with(|| a.call.cmp(&b.call))
+    });
+    polls
+}
+
+impl fmt::Display for Calls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            total,
+            rest,
+            graphql,
+            other,
+            cache: CacheResults { hit, miss, pass },
+        } = *self;
+        let plural = if total == 1 { "" } else { "s" };
+        write!(
+            f,
+            "{total} call{plural}: REST {rest}, GraphQL {graphql}, other {other}"
+        )?;
+        if hit + miss + pass > 0 {
+            write!(f, "; cache: hit {hit}, miss {miss}, pass {pass}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Refreshes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "mirror refreshes: {}, REST calls {}, GraphQL points {}",
+            self.refreshes, self.rest_calls, self.graphql_points
+        )
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.calls.total == 0 {
+            writeln!(f, "{} (UTC): no calls logged", self.day)?;
+        } else {
+            writeln!(f, "{} (UTC): {}", self.day, self.calls)?;
+        }
+        if self.mirror.refreshes > 0 {
+            writeln!(f, "{}", self.mirror)?;
+        }
+        for hour in &self.hours {
+            writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
+            if hour.mirror.refreshes > 0 {
+                writeln!(f, "  {}", hour.mirror)?;
+            }
+            if hour.calls.total == 0 {
+                continue;
+            }
+            writeln!(f, "  by directory and agent:")?;
+            for caller in &hour.by_directory_and_agent {
+                writeln!(f, "{:>6}  {}  {}", caller.calls, caller.cwd, caller.agent)?;
+            }
+            writeln!(f, "  by call:")?;
+            for count in &hour.by_call {
+                writeln!(
+                    f,
+                    "{:>6}  {:<7}  {}",
+                    count.calls,
+                    count.class.name(),
+                    count.call
+                )?;
+            }
+            if hour.polls.is_empty() {
+                writeln!(f, "  polls: none")?;
+            } else {
+                writeln!(f, "  polls (same call, same directory):")?;
+            }
+            for poll in &hour.polls {
+                writeln!(
+                    f,
+                    "{:>6}  {}  {}  shortest gap {} s",
+                    poll.calls, poll.call, poll.cwd, poll.shortest_gap_seconds
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

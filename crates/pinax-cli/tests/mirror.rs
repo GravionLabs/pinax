@@ -1,0 +1,256 @@
+//! `refresh`, `status` and the queries of the binary against a local fake server.
+
+mod common;
+mod fixture;
+
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Output;
+
+use fixture::{Fixture, check};
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+trait Cli {
+    fn pinax(&self, args: &[&str]) -> std::io::Result<Output>;
+    fn origin(&self, url: &str) -> TestResult;
+    fn text(&self, args: &[&str]) -> Result<String, Box<dyn Error>>;
+    fn json(&self, name: &str, args: &[&str]) -> Result<Value, Box<dyn Error>>;
+}
+
+impl Cli for Fixture {
+    fn pinax(&self, args: &[&str]) -> std::io::Result<Output> {
+        self.command(env!("CARGO_BIN_EXE_pinax"))
+            .args(args)
+            .output()
+    }
+
+    fn origin(&self, url: &str) -> TestResult {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", url]] {
+            assert!(self.command("git").args(args).status()?.success());
+        }
+        Ok(())
+    }
+
+    /// The output of a command that has to succeed.
+    fn text(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let out = self.pinax(args)?;
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    /// The JSON of a command, checked against the schema `name`.
+    fn json(&self, name: &str, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+        let text = self.text(&[args, &["--repo", "o/r", "--json"]].concat())?;
+        let value: Value = serde_json::from_str(&text)?;
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schema")
+            .join(format!("{name}.schema.json"));
+        let schema: Value = serde_json::from_str(&fs::read_to_string(file)?)?;
+        check(&value, &schema)?;
+        Ok(value)
+    }
+}
+
+#[test]
+fn show_returns_body_links_and_all_comments_of_an_issue() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let shown = fixture.json("show", &["show", "3"])?;
+    let result = &shown["result"];
+    assert_eq!(result["title"], "[PBI] three");
+    assert_eq!(result["level"], "PBI");
+    assert_eq!(result["body"], "body 3\nsecond\u{1b}[31m line");
+    assert_eq!(result["blocked_by"], json!([{ "repo": "r", "number": 2 }]));
+
+    let commented = fixture.json("show", &["show", "2"])?;
+    let bodies: Vec<_> = commented["result"]["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|comment| comment["body"].clone())
+        .collect();
+    assert_eq!(bodies, ["comment 11", "comment 12"]);
+    Ok(())
+}
+
+#[test]
+fn each_query_answers_with_json_of_its_schema() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let ready = fixture.json("ready", &["ready"])?;
+    assert_eq!(ready["result"][0]["number"], 2);
+    assert_eq!(ready["result"].as_array().map(Vec::len), Some(1));
+
+    let blocked = fixture.json("blocked", &["blocked"])?;
+    assert_eq!(
+        blocked["result"][0]["blockers"],
+        json!([{ "issue": "o/r#2", "state": "open" }])
+    );
+
+    let tree = fixture.json("tree", &["tree", "1"])?;
+    assert_eq!(tree["result"]["sub_issues"][1]["issue"], "o/r#3");
+
+    let milestone = fixture.json("milestone", &["milestone", "M1"])?;
+    assert_eq!(milestone["result"]["title"], "M001 first");
+    assert_eq!(
+        milestone["result"]["issues"].as_array().map(Vec::len),
+        Some(3)
+    );
+    Ok(())
+}
+
+#[test]
+fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let new = fixture.json("status", &["status"])?;
+    assert_eq!(new["last_refresh"], Value::Null);
+    assert_eq!(new["last_cost"], Value::Null);
+    assert_eq!(fixture.requests().len(), 0, "status asks nothing");
+
+    let first = fixture.json("refresh", &["refresh"])?;
+    assert_eq!(first["outcome"], "full");
+    assert_eq!(first["rest_calls"], 2);
+    assert_eq!(first["graphql_points"], 1);
+
+    let status = fixture.json("status", &["status"])?;
+    assert_eq!(status["repository"], "github.com/o/r");
+    assert!(
+        status["store"]
+            .as_str()
+            .is_some_and(|path| PathBuf::from(path).is_file())
+    );
+    assert!(status["age_seconds"].as_u64().is_some_and(|age| age < 60));
+    assert!(status["last_full_resync"].is_string());
+    assert_eq!(status["last_cost"]["rest_calls"], 2);
+    assert_eq!(status["last_cost"]["graphql_points"], 1);
+
+    // Forced although the copy is new.
+    assert_eq!(
+        fixture.json("refresh", &["refresh"])?["outcome"],
+        "incremental"
+    );
+    assert_eq!(
+        fixture.json("refresh", &["refresh", "--full"])?["outcome"],
+        "full"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_query_refreshes_only_a_copy_older_than_max_age() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.json("ready", &["ready"])?;
+    let first = fixture.requests().len();
+
+    fixture.json("ready", &["ready"])?;
+    assert_eq!(fixture.requests().len(), first);
+
+    fixture.json("ready", &["ready", "--max-age", "0"])?;
+    assert!(fixture.requests().len() > first);
+    assert_eq!(fixture.writes(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn without_json_a_short_table_without_control_characters() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    assert_eq!(
+        fixture.text(&["ready", "--repo", "o/r"])?,
+        "#2  open  [PBI] two\n"
+    );
+    assert_eq!(
+        fixture.text(&["blocked", "--repo", "o/r"])?,
+        "#3  [PBI] three  <- o/r#2 (open)\n"
+    );
+    assert_eq!(
+        fixture.text(&["tree", "1", "--repo", "o/r"])?,
+        "o/r#1  open  [Feature] one\n  o/r#2  open  [PBI] two\n  o/r#3  open  [PBI] three\n"
+    );
+    let shown = fixture.text(&["show", "2", "--repo", "o/r"])?;
+    assert!(shown.starts_with("#2  [PBI] two\nstate: open\n"), "{shown}");
+    assert!(shown.contains("second [31m line\n"), "{shown}");
+    assert!(shown.ends_with("comment 12\n"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn the_repository_is_taken_from_origin() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.origin("git@github.com:o/r.git")?;
+
+    let status: Value = serde_json::from_str(&fixture.text(&["status", "--json"])?)?;
+
+    assert_eq!(status["repository"], "github.com/o/r");
+    Ok(())
+}
+
+#[test]
+fn without_a_repository_a_command_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for args in [&["ready"][..], &["show", "1"], &["refresh"], &["status"]] {
+        let out = fixture.pinax(args)?;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--repo"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(fixture.requests().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn what_the_store_does_not_have_exits_1() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (args, message) in [
+        (&["show", "99"][..], "pinax: no issue #99\n"),
+        (&["tree", "99"], "pinax: no issue #99\n"),
+        (&["milestone", "M9"], "pinax: no milestone \"M9\"\n"),
+    ] {
+        let out = fixture.pinax(&[args, &["--repo", "o/r", "--json"]].concat())?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_refresh_exits_1_without_the_token() -> TestResult {
+    let fixture = Fixture::new()?;
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["ready", "--repo", "o/r"])
+        .env("GH_TOKEN", "wrong-token")
+        .output()?;
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(message.contains("401"), "{message}");
+    assert!(!message.contains("wrong-token"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn wrong_arguments_exit_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for args in [
+        &["show"][..],
+        &["show", "x"],
+        &["ready", "--repo", "r"],
+        &["ready", "--repo", "../r"],
+        &["ready", "--max-age", "-1"],
+        &["status", "--max-age", "1"],
+    ] {
+        assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
+    }
+    Ok(())
+}

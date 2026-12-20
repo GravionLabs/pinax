@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/refresh.schema.json",
+  "title": "pinax refresh --json",
+  "description": "What the refresh did and the quota it used.",
+  "type": "object",
+  "required": [
+    "outcome",
+    "rest_calls",
+    "graphql_points"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "enum": [
+        "skipped",
+        "incremental",
+        "full"
+      ]
+    },
+    "rest_calls": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "graphql_points": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

@@ -11,7 +11,10 @@ name = "pinax"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 pinax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -1,0 +1,268 @@
+//! `pinax mcp` over stdio against a local fake server.
+
+mod common;
+mod fixture;
+
+use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fixture::{Fixture, check};
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// A running `pinax mcp`, killed on drop.
+struct Server {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    last: u64,
+}
+
+impl Server {
+    fn start(fixture: &Fixture, args: &[&str], api: Option<&str>) -> Result<Self, Box<dyn Error>> {
+        let mut command = fixture.command(env!("CARGO_BIN_EXE_pinax"));
+        command
+            .arg("mcp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if let Some(api) = api {
+            command.env("PINAX_TEST_API", api);
+        }
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            last: 0,
+        })
+    }
+
+    fn send(&mut self, line: &str) -> TestResult {
+        let stdin = self.stdin.as_mut().ok_or("stdin closed")?;
+        writeln!(stdin, "{line}")?;
+        Ok(stdin.flush()?)
+    }
+
+    fn receive(&mut self) -> Result<Value, Box<dyn Error>> {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    fn request(&mut self, method: &str, params: &Value) -> Result<Value, Box<dyn Error>> {
+        self.last += 1;
+        let id = self.last;
+        self.send(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+        )?;
+        let response = self.receive()?;
+        assert_eq!(response["id"], id, "{response}");
+        Ok(response)
+    }
+
+    fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, Box<dyn Error>> {
+        let response = self.request(
+            "tools/call",
+            &json!({ "name": name, "arguments": arguments }),
+        )?;
+        Ok(response["result"].clone())
+    }
+
+    /// Closes stdin and returns how long the process took to end.
+    fn close(&mut self) -> Result<Duration, Box<dyn Error>> {
+        let closed = Instant::now();
+        drop(self.stdin.take());
+        while closed.elapsed() < Duration::from_secs(5) {
+            if let Some(status) = self.child.try_wait()? {
+                assert_eq!(status.code(), Some(0));
+                return Ok(closed.elapsed());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Err("pinax mcp did not end".into())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const REPOSITORY: [&str; 2] = ["--repo", "o/r"];
+
+#[test]
+fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let initialized = server.request(
+        "initialize",
+        &json!({ "protocolVersion": "2025-06-18", "capabilities": {},
+                 "clientInfo": { "name": "test", "version": "1" } }),
+    )?;
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "pinax");
+    server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let names: Vec<_> = tools.iter().map(|tool| tool["name"].clone()).collect();
+    assert_eq!(
+        names,
+        [
+            "ready",
+            "blocked",
+            "show",
+            "tree",
+            "milestone",
+            "refresh",
+            "status"
+        ]
+    );
+
+    let mut answers = Vec::new();
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or("no name")?;
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+        let arguments = match name {
+            "show" => json!({ "nr": 2 }),
+            "tree" => json!({ "nr": 1 }),
+            "milestone" => json!({ "title": "M1" }),
+            "refresh" => json!({ "full": true }),
+            _ => json!({}),
+        };
+        let result = server.call(name, &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{name}: {result}");
+        let answer = result["structuredContent"].clone();
+        check(&answer, &tool["outputSchema"])?;
+        assert!(answer["as_of"].is_string(), "{name}: {answer}");
+        let text = result["content"][0]["text"].as_str().ok_or("no text")?;
+        assert_eq!(serde_json::from_str::<Value>(text)?, answer, "{name}");
+        answers.push(answer);
+    }
+    assert_eq!(answers[0]["result"][0]["number"], 2);
+    assert_eq!(answers[1]["result"][0]["issue"]["number"], 3);
+    assert_eq!(
+        answers[2]["result"]["body"],
+        "body 2\nsecond\u{1b}[31m line"
+    );
+    assert_eq!(answers[2]["result"]["comments"][0]["body"], "comment 11");
+    assert_eq!(answers[3]["result"]["sub_issues"][1]["issue"], "o/r#3");
+    assert_eq!(answers[4]["result"]["title"], "M001 first");
+    assert_eq!(answers[5]["outcome"], "full");
+    assert_eq!(answers[6]["repository"], "github.com/o/r");
+
+    assert!(!fixture.requests().is_empty());
+    assert_eq!(fixture.writes(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn closing_stdin_ends_the_process_within_one_second() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut idle = Server::start(&fixture, &REPOSITORY, None)?;
+    idle.request("ping", &json!({}))?;
+    assert!(idle.close()? < Duration::from_secs(1));
+
+    // A server that never answers keeps the call in progress.
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let api = format!("http://{}", silent.local_addr()?);
+    let mut busy = Server::start(&fixture, &REPOSITORY, Some(&api))?;
+    busy.send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ready"}}"#)?;
+    let _request = silent.accept()?;
+    assert!(busy.close()? < Duration::from_secs(1));
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_answered_is_an_error_and_the_server_goes_on() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    for (name, arguments, message) in [
+        ("show", json!({ "nr": 99 }), "no issue #99"),
+        ("tree", json!({ "nr": 99 }), "no issue #99"),
+        ("milestone", json!({ "title": "M9" }), "no milestone \"M9\""),
+        ("show", json!({}), "missing field `nr`"),
+        ("show", json!({ "nr": -1 }), "invalid value"),
+        ("ready", json!({ "repo": "x/y" }), "unknown field `repo`"),
+    ] {
+        let result = server.call(name, &arguments)?;
+        assert_eq!(result["isError"], true, "{name} {arguments}");
+        let text = result["content"][0]["text"].as_str().ok_or("no text")?;
+        assert!(text.contains(message), "{name} {arguments}: {text}");
+    }
+
+    let unknown = server.request("tools/call", &json!({ "name": "close" }))?;
+    assert_eq!(unknown["error"]["code"], -32602);
+    let method = server.request("resources/list", &json!({}))?;
+    assert_eq!(method["error"]["code"], -32601);
+    server.send("not json")?;
+    assert_eq!(server.receive()?["error"]["code"], -32700);
+    server.send("[]")?;
+    assert_eq!(server.receive()?["error"]["code"], -32600);
+    server.send(r#"[{"jsonrpc":"2.0","id":"a","method":"ping"}]"#)?;
+    assert_eq!(server.receive()?[0]["id"], "a");
+    let newer = server.request("initialize", &json!({ "protocolVersion": "2999-01-01" }))?;
+    assert_eq!(newer["result"]["protocolVersion"], "2025-11-25");
+    Ok(())
+}
+
+#[test]
+fn a_refused_refresh_is_an_error_without_the_token() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut command = fixture.command(env!("CARGO_BIN_EXE_pinax"));
+    let mut child = command
+        .args(["mcp", "--repo", "o/r"])
+        .env("GH_TOKEN", "wrong-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"ready"}}}}"#
+    )?;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().ok_or("no stdout")?).read_line(&mut line)?;
+    drop(stdin);
+    child.wait()?;
+
+    assert!(line.contains("\"isError\":true"), "{line}");
+    assert!(line.contains("401"), "{line}");
+    assert!(!line.contains("wrong-token"), "{line}");
+    Ok(())
+}
+
+#[test]
+fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .arg("mcp")
+        .output()?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--repo"));
+
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "git@github.com:o/r.git"],
+    ] {
+        assert!(fixture.command("git").args(args).status()?.success());
+    }
+    let mut server = Server::start(&fixture, &[], None)?;
+    let status = server.call("status", &json!({}))?;
+    assert_eq!(status["structuredContent"]["repository"], "github.com/o/r");
+    assert_eq!(status["structuredContent"]["as_of"], Value::Null);
+    Ok(())
+}
