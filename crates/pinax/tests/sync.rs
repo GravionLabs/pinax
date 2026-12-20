@@ -907,38 +907,58 @@ fn refresh_with(
     Ok(())
 }
 
+/// Each host with a variable that holds its token.
+const HOST_VARIABLES: [(&str, &str); 3] = [
+    ("github.com", "GH_TOKEN"),
+    ("github.com", "GITHUB_TOKEN"),
+    ("ghe.test", "GH_ENTERPRISE_TOKEN"),
+];
+
 #[test]
 fn the_account_of_the_caller_wins_over_every_other_source() -> TestResult {
-    refresh_with(
-        "github.com",
-        "of-caller",
-        Some("caller"),
-        "[accounts]\n\"github.com\" = \"configured\"\n",
-        |environment| {
+    for (host, variable) in HOST_VARIABLES {
+        let config = format!("[accounts]\n\"{host}\" = \"configured\"\n");
+        refresh_with(host, "of-caller", Some("caller"), &config, |environment| {
             environment
-                .set("GH_TOKEN", "of-variable")
-                .account("github.com", Some("caller"), "of-caller")
-                .account("github.com", Some("configured"), "of-config")
-                .account("github.com", None, "of-active")
-        },
-    )
+                .set(variable, "of-variable")
+                .account(host, Some("caller"), "of-caller")
+                .account(host, Some("configured"), "of-config")
+                .account(host, None, "of-active")
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
-fn the_configured_account_wins_over_gh_token() -> TestResult {
-    refresh_with(
-        "github.com",
-        "of-config",
-        None,
-        "[accounts]\n\"github.com\" = \"configured\"\n",
-        |environment| {
-            environment.set("GH_TOKEN", "of-variable").account(
-                "github.com",
-                Some("configured"),
-                "of-config",
-            )
-        },
-    )
+fn a_token_variable_wins_over_the_configured_account() -> TestResult {
+    for (host, variable) in HOST_VARIABLES {
+        let config = format!("[accounts]\n\"{host}\" = \"configured\"\n");
+        refresh_with(host, "of-variable", None, &config, |environment| {
+            environment
+                .set(variable, "of-variable")
+                .account(host, Some("configured"), "of-config")
+                .account(host, None, "of-active")
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_configured_account_wins_over_the_active_account() -> TestResult {
+    for (host, other_host_variable) in [
+        ("github.com", "GH_ENTERPRISE_TOKEN"),
+        ("ghe.test", "GH_TOKEN"),
+    ] {
+        let config = format!("[accounts]\n\"{host}\" = \"configured\"\n");
+        refresh_with(host, "of-config", None, &config, |environment| {
+            environment
+                // Variables of other hosts do not count.
+                .set(other_host_variable, "of-variable")
+                .account(host, Some("configured"), "of-config")
+                .account(host, None, "of-active")
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -959,11 +979,7 @@ fn the_more_specific_config_key_wins() -> TestResult {
 #[test]
 fn the_token_variables_win_over_the_active_account() -> TestResult {
     let other = "[accounts]\n\"elsewhere\" = \"configured\"\n";
-    for (host, variable) in [
-        ("github.com", "GH_TOKEN"),
-        ("github.com", "GITHUB_TOKEN"),
-        ("ghe.test", "GH_ENTERPRISE_TOKEN"),
-    ] {
+    for (host, variable) in HOST_VARIABLES {
         refresh_with(host, "of-variable", None, other, |environment| {
             environment
                 .set(variable, "of-variable")
@@ -1007,7 +1023,8 @@ fn an_unknown_account_is_an_error_without_a_fallback() -> TestResult {
 
 #[test]
 fn a_broken_config_file_is_an_error_without_a_fallback() -> TestResult {
-    let fixture = Fixture::new()?;
+    let mut fixture = Fixture::new()?;
+    fixture.environment.variables.clear();
     fs::write(&fixture.environment.config, "[accounts]\nbroken")?;
 
     let result = fixture.refresh();
