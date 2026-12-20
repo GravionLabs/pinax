@@ -98,6 +98,22 @@ const MIGRATIONS: &[&str] = &[
         number INTEGER NOT NULL
     );
 ",
+    "
+    -- The blockers that open issues have in other repositories, as GitHub
+    -- answered. One the token cannot read has no row.
+    CREATE TABLE blocker_state (
+        repo         TEXT NOT NULL,
+        number       INTEGER NOT NULL,
+        state        TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+        state_reason TEXT,
+        updated_at   TEXT NOT NULL,
+        etag         TEXT,
+        PRIMARY KEY (repo, number)
+    );
+    -- The next refresh is a full resync, which reads the blockers of other
+    -- owners: they were not kept before.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Why the store could not be opened, read or written.
@@ -165,10 +181,11 @@ pub enum State {
     Closed,
 }
 
-/// An issue of this or another repository of the same owner.
+/// An issue of this or another repository.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct IssueRef {
-    /// The repository name without the owner; stored in lower case.
+    /// The repository name without the owner; `owner/name` for a blocker of
+    /// another owner. Stored in lower case.
     pub repo: String,
     pub number: u64,
 }
@@ -256,11 +273,23 @@ impl Stale {
     }
 }
 
+/// The state of a blocker in another repository, as a refresh read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockerState {
+    pub(crate) state: State,
+    pub(crate) state_reason: Option<String>,
+    pub(crate) updated_at: String,
+    /// Of the request that read it.
+    pub(crate) etag: Option<String>,
+}
+
 /// What a refresh writes, all or nothing.
 #[derive(Debug)]
 pub(crate) struct Update {
     pub(crate) issues: Vec<Issue>,
     pub(crate) comments: Vec<Comment>,
+    /// All there are: every other one is removed.
+    pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
     /// `issues` and `comments` are all there are: every other copy is removed.
     pub(crate) replace_all: bool,
     pub(crate) state: SyncState,
@@ -273,6 +302,7 @@ pub(crate) struct Update {
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) issues: BTreeMap<u64, Issue>,
+    pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
     /// Seconds since the Unix epoch.
     pub(crate) last_refresh: Option<u64>,
 }
@@ -426,6 +456,7 @@ impl Mirror {
             .flatten();
         Ok(Snapshot {
             issues,
+            blockers: read_blocker_states(&transaction)?,
             last_refresh: last_refresh.map(i64::unsigned_abs),
         })
     }
@@ -525,14 +556,6 @@ impl Mirror {
         (&self.host, &self.owner, &self.repo)
     }
 
-    /// Whether the repository `repo` of the same owner has a store.
-    pub(crate) fn has_store(&self, repo: &str) -> bool {
-        self.path
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|owner| owner.join(repo).join(DATABASE_FILE).is_file())
-    }
-
     pub(crate) fn refresh_state(&self) -> Result<RefreshState> {
         let number = |row: &rusqlite::Row<'_>, column| {
             let value: Option<i64> = row.get(column)?;
@@ -569,6 +592,35 @@ impl Mirror {
             .optional()?)
     }
 
+    pub(crate) fn blocker_states(&self) -> Result<BTreeMap<IssueRef, BlockerState>> {
+        read_blocker_states(&self.connection)
+    }
+
+    /// The blockers of the open issues, without those of the issues `except`.
+    pub(crate) fn open_blockers(&self, except: &BTreeSet<u64>) -> Result<BTreeSet<IssueRef>> {
+        let mut statement = self.connection.prepare(
+            "SELECT b.number, b.blocker_repo, b.blocker_number
+             FROM blocked_by b JOIN issue i ON i.number = b.number
+             WHERE b.repo = ?1 AND i.state = 'open'",
+        )?;
+        let links = statement.query_map([&self.repo], |row| {
+            let (number, blocker): (i64, i64) = (row.get(0)?, row.get(2)?);
+            let reference = IssueRef {
+                repo: row.get(1)?,
+                number: blocker.unsigned_abs(),
+            };
+            Ok((number.unsigned_abs(), reference))
+        })?;
+        let mut blockers = BTreeSet::new();
+        for link in links {
+            let (number, blocker) = link?;
+            if !except.contains(&number) {
+                blockers.insert(blocker);
+            }
+        }
+        Ok(blockers)
+    }
+
     pub(crate) fn apply(&mut self, update: &Update) -> Result<()> {
         let repo = self.repo.clone();
         let transaction = self.write_transaction()?;
@@ -584,6 +636,7 @@ impl Mirror {
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
         }
+        replace_blocker_states(&transaction, &update.blockers)?;
         replace_sync_state(&transaction, &update.state)?;
         let number = |value: Option<u64>| value.map(sql_number).transpose();
         transaction.execute(
@@ -671,6 +724,60 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
     Ok(Some(issue))
 }
 
+fn read_blocker_states(connection: &Connection) -> Result<BTreeMap<IssueRef, BlockerState>> {
+    let states = connection
+        .prepare("SELECT repo, number, state, state_reason, updated_at, etag FROM blocker_state")?
+        .query_map([], |row| {
+            let number: i64 = row.get(1)?;
+            let reference = IssueRef {
+                repo: row.get(0)?,
+                number: number.unsigned_abs(),
+            };
+            let state = BlockerState {
+                state: if row.get::<_, String>(2)? == "open" {
+                    State::Open
+                } else {
+                    State::Closed
+                },
+                state_reason: row.get(3)?,
+                updated_at: row.get(4)?,
+                etag: row.get(5)?,
+            };
+            Ok((reference, state))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(states)
+}
+
+fn replace_blocker_states(
+    transaction: &Transaction<'_>,
+    states: &BTreeMap<IssueRef, BlockerState>,
+) -> Result<()> {
+    transaction.execute("DELETE FROM blocker_state", [])?;
+    for (reference, blocker) in states {
+        transaction.execute(
+            "INSERT INTO blocker_state (repo, number, state, state_reason, updated_at, etag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                reference.repo,
+                sql_number(reference.number)?,
+                state_name(blocker.state),
+                blocker.state_reason,
+                blocker.updated_at,
+                blocker.etag,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn state_name(state: State) -> &'static str {
+    match state {
+        State::Open => "open",
+        State::Closed => "closed",
+    }
+}
+
 /// Stores `issue` of the repository `repo` in place of an earlier copy.
 fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Result<()> {
     let number = sql_number(issue.number)?;
@@ -686,10 +793,7 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
             issue.level(),
             issue.body,
             issue.author,
-            match issue.state {
-                State::Open => "open",
-                State::Closed => "closed",
-            },
+            state_name(issue.state),
             issue.state_reason,
             issue.milestone,
             issue.created_at,
@@ -939,6 +1043,42 @@ mod tests {
         let state = mirror.sync_state()?;
         assert_eq!(state.since.as_deref(), Some("2026-12-01T00:00:00Z"));
         assert_eq!(state.last_full_resync, None);
+        drop(mirror);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_of_version_4_is_migrated_and_due_for_a_full_resync()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("pinax-migration-4-{}", std::process::id()));
+        let directory = root.join("github.com/o/r");
+        fs::create_dir_all(&directory)?;
+        let old = Connection::open(directory.join(DATABASE_FILE))?;
+        for migration in &MIGRATIONS[..4] {
+            old.execute_batch(migration)?;
+        }
+        old.execute_batch(
+            "INSERT INTO issue (number, title, body, state, created_at, updated_at)
+             VALUES (7, 'kept', 'text', 'open', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+             INSERT INTO blocked_by VALUES ('r', 7, 'other', 3);
+             INSERT INTO sync_state VALUES
+                 (1, '2026-12-01T00:00:00Z', '2026-12-19T00:00:00Z');
+             PRAGMA user_version = 4;",
+        )?;
+        drop(old);
+
+        let mirror = Mirror::open_in(&root, "github.com", "o", "r")?;
+
+        assert_eq!(
+            mirror.issue(7)?.map(|issue| issue.blocked_by),
+            Some(vec![IssueRef {
+                repo: "other".to_owned(),
+                number: 3
+            }])
+        );
+        assert_eq!(mirror.blocker_states()?, BTreeMap::new());
+        assert_eq!(mirror.sync_state()?.last_full_resync, None);
         drop(mirror);
         fs::remove_dir_all(&root)?;
         Ok(())

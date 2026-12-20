@@ -176,7 +176,7 @@ fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     };
     assert_eq!(
         error.to_string(),
-        "the store has schema version 9, this pinax supports up to version 4; update pinax"
+        "the store has schema version 9, this pinax supports up to version 5; update pinax"
     );
     Ok(())
 }

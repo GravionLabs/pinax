@@ -6,6 +6,9 @@
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers, renamed labels and
 //! milestones).
+//!
+//! An event of a blocker is one of its own repository, so every refresh asks for
+//! the state of each blocker an open issue has in another repository.
 
 mod account;
 mod github;
@@ -22,7 +25,9 @@ use serde_json::Value;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
-use crate::store::{self, Comment, Mirror, RefreshState, Stale, SyncState, Update};
+use crate::store::{
+    self, BlockerState, Comment, IssueRef, Mirror, RefreshState, Stale, State, SyncState, Update,
+};
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
@@ -198,7 +203,12 @@ impl Mirror {
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
         let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
         let mut client = Client::new(environment.api(&host), token, &owner, &repo);
-        let fetched = self.fetch(&mut client, options.full, stale, now);
+        let fetched =
+            self.fetch(&mut client, options.full, stale, now)
+                .and_then(|(outcome, mut update)| {
+                    update.blockers = self.read_blockers(&mut client, &update)?;
+                    Ok((outcome, update))
+                });
         // A failed refresh used quota too; its own error matters more.
         let logged = self.log_cost(client.cost, now);
         let (outcome, mut update) = fetched?;
@@ -237,6 +247,7 @@ impl Mirror {
             let update = Update {
                 issues,
                 comments,
+                blockers: BTreeMap::new(),
                 replace_all: true,
                 state: SyncState {
                     since: newest,
@@ -259,6 +270,7 @@ impl Mirror {
         let update = Update {
             issues,
             comments,
+            blockers: BTreeMap::new(),
             replace_all: false,
             state: SyncState {
                 since,
@@ -269,6 +281,37 @@ impl Mirror {
             stale: marks,
         };
         Ok((Outcome::Incremental, update))
+    }
+
+    /// The state of each blocker that an issue which is open after `update` has
+    /// in another repository; one the token cannot read is left out.
+    fn read_blockers(
+        &self,
+        client: &mut Client<'_>,
+        update: &Update,
+    ) -> Result<BTreeMap<IssueRef, BlockerState>> {
+        let mut wanted = if update.replace_all {
+            BTreeSet::new()
+        } else {
+            let replaced = update.issues.iter().map(|issue| issue.number).collect();
+            self.open_blockers(&replaced)?
+        };
+        wanted.extend(
+            update
+                .issues
+                .iter()
+                .filter(|issue| issue.state == State::Open)
+                .flat_map(|issue| issue.blocked_by.iter().cloned()),
+        );
+        let repo = self.names().2;
+        wanted.retain(|blocker| blocker.repo != repo);
+        let mut stored = self.blocker_states()?;
+        let mut states = BTreeMap::new();
+        for blocker in wanted {
+            let state = client.blocker_state(&blocker, stored.remove(&blocker))?;
+            states.extend(state.map(|state| (blocker, state)));
+        }
+        Ok(states)
     }
 
     /// Adds the issues listed since the watermark that differ from their copy,

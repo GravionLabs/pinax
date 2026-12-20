@@ -9,7 +9,7 @@ use std::{env, fs, process};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::store::{RefreshState, Stale, SyncState, Update};
+use crate::store::{BlockerState, RefreshState, Stale, SyncState, Update};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -43,6 +43,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
     mirror.apply(&Update {
         issues,
         comments: Vec::new(),
+        blockers: BTreeMap::new(),
         replace_all: true,
         state: SyncState::default(),
         refresh: RefreshState {
@@ -233,6 +234,63 @@ fn a_blocker_holds_until_it_is_closed_as_completed() -> TestResult {
     assert_eq!(open, [(14, Some(State::Open)), (15, None), (16, None)]);
     // A query creates no store.
     assert!(!root.0.join("github.com/gravionlabs/elsewhere").exists());
+    Ok(())
+}
+
+#[test]
+fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
+    let root = TempDir::new()?;
+    let at = |mut issue: Issue, day: u8| {
+        issue.updated_at = format!("2026-12-{day:02}T10:00:00Z");
+        issue
+    };
+    store(
+        &root.0,
+        "poimen",
+        Some(YESTERDAY),
+        vec![at(closed(pbi(1), "completed"), 10), at(pbi(2), 1)],
+    )?;
+    let mut parent = issue(20, "[Feature] parent");
+    parent.sub_issues = vec![reference("poimen", 2)];
+    let mut mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            blocked_by(pbi(11), &[("poimen", 1)]),
+            blocked_by(pbi(12), &[("poimen", 2)]),
+            parent,
+        ],
+    )?;
+    let read = |state, day: u8| BlockerState {
+        state,
+        state_reason: None,
+        updated_at: format!("2026-12-{day:02}T10:00:00Z"),
+        etag: None,
+    };
+    mirror.apply(&Update {
+        issues: Vec::new(),
+        comments: Vec::new(),
+        blockers: BTreeMap::from([
+            (reference("poimen", 1), read(State::Open, 5)),
+            (reference("poimen", 2), read(State::Closed, 5)),
+        ]),
+        replace_all: false,
+        state: SyncState::default(),
+        refresh: RefreshState {
+            last_refresh: Some(NOW),
+            ..RefreshState::default()
+        },
+        stale: Stale::default(),
+    })?;
+
+    assert_eq!(
+        numbers(&mirror.ready(&ReadyFilter::default())?.result),
+        [11, 12]
+    );
+    assert_eq!(mirror.blocked()?.result, []);
+    let tree = mirror.tree(20)?.result.ok_or("no tree")?;
+    assert_eq!(tree.sub_issues[0].state, Some(State::Closed));
     Ok(())
 }
 

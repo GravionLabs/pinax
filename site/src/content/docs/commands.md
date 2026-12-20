@@ -56,7 +56,7 @@ Each query refreshes the copy first when it is older than `--max-age`. A query w
 - `tree <nr>` prints the issue and its sub-issues, all levels, with their state.
 - `milestone <title>` prints the open and closed issues of a milestone. The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed.
 
-A blocker or sub-issue in another repository of the same owner is looked up in the local copy of that repository. Without one it is unknown, and an unknown blocker counts as open.
+A sub-issue in another repository of the same owner is looked up in the local copy of that repository; without one it is unknown. A [blocker in another repository](/refresh#blockers-in-other-repositories) has the state a refresh read from GitHub, or the newer one of the local copy of that repository. Without either it is unknown, and an unknown blocker counts as open. `show` names a blocker of another owner as `owner/name` in `repo`.
 
 In the text output, control characters in text from GitHub are replaced by spaces.
 

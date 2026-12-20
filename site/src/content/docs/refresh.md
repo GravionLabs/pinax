@@ -13,11 +13,17 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 ## What a refresh reads
 
-The first refresh reads every issue and every issue comment. Later ones ask three conditional REST requests (changed issues, issue events and changed comments), which cost no quota when all answer `304`, and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored.
+The first refresh reads every issue and every issue comment. Later ones ask three conditional REST requests (changed issues, issue events and changed comments), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored.
 
 All issues and comments are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues and deleted comments, and picks up renamed labels and milestones.
 
 A failed refresh leaves the copy unchanged.
+
+## Blockers in other repositories
+
+A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
+
+`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh.
 
 ## How fresh an answer is
 
