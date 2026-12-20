@@ -422,7 +422,7 @@ fn unix_seconds(time: SystemTime) -> u64 {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, the form GitHub uses.
-fn rfc3339(time: SystemTime) -> String {
+pub(crate) fn rfc3339(time: SystemTime) -> String {
     let seconds = unix_seconds(time);
     let (day, second) = (seconds / 86_400, seconds % 86_400);
     // The civil date from the day number, in eras of 400 years that start on

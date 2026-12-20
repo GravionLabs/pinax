@@ -9,6 +9,7 @@ use std::{fmt, io, thread};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use serde::Serialize;
 
 const DATABASE_FILE: &str = "store.db";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -133,14 +134,15 @@ impl From<rusqlite::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum State {
     Open,
     Closed,
 }
 
 /// An issue of this or another repository of the same owner.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct IssueRef {
     /// The repository name without the owner; stored in lower case.
     pub repo: String,
@@ -149,7 +151,7 @@ pub struct IssueRef {
 
 /// An issue with its links. Timestamps are kept as GitHub sends them (RFC 3339).
 /// Lists are read back sorted and without duplicates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
@@ -204,6 +206,14 @@ pub(crate) struct Update {
     pub(crate) replace_all: bool,
     pub(crate) state: SyncState,
     pub(crate) refresh: RefreshState,
+}
+
+/// Every issue of a store as one point in time.
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    pub(crate) issues: BTreeMap<u64, Issue>,
+    /// Seconds since the Unix epoch.
+    pub(crate) last_refresh: Option<u64>,
 }
 
 /// The local copy of one repository.
@@ -287,65 +297,35 @@ impl Mirror {
     ///
     /// Fails when the database cannot be read.
     pub fn issue(&self, number: u64) -> Result<Option<Issue>> {
-        let key = sql_number(number)?;
         // One transaction, so that no writer changes the issue between the queries.
         let transaction = self.connection.unchecked_transaction()?;
-        let issue = transaction
+        read_issue(&transaction, &self.repo, number)
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let numbers: Vec<i64> = transaction
+            .prepare("SELECT number FROM issue")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut issues = BTreeMap::new();
+        for number in numbers.into_iter().map(i64::unsigned_abs) {
+            if let Some(issue) = read_issue(&transaction, &self.repo, number)? {
+                issues.insert(number, issue);
+            }
+        }
+        let last_refresh: Option<i64> = transaction
             .query_row(
-                "SELECT title, body, author, state, state_reason, milestone,
-                     created_at, updated_at, closed_at
-                 FROM issue WHERE number = ?1",
-                [key],
-                |row| {
-                    Ok(Issue {
-                        number,
-                        title: row.get(0)?,
-                        body: row.get(1)?,
-                        author: row.get(2)?,
-                        state: if row.get::<_, String>(3)? == "open" {
-                            State::Open
-                        } else {
-                            State::Closed
-                        },
-                        state_reason: row.get(4)?,
-                        milestone: row.get(5)?,
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        closed_at: row.get(8)?,
-                        labels: Vec::new(),
-                        assignees: Vec::new(),
-                        sub_issues: Vec::new(),
-                        blocked_by: Vec::new(),
-                    })
-                },
+                "SELECT last_refresh FROM refresh_state WHERE id = 1",
+                [],
+                |row| row.get(0),
             )
-            .optional()?;
-        let Some(mut issue) = issue else {
-            return Ok(None);
-        };
-        issue.labels = read_names(
-            &transaction,
-            "SELECT name FROM issue_label WHERE number = ?1 ORDER BY name",
-            key,
-        )?;
-        issue.assignees = read_names(
-            &transaction,
-            "SELECT login FROM issue_assignee WHERE number = ?1 ORDER BY login",
-            key,
-        )?;
-        issue.sub_issues = read_links(
-            &transaction,
-            "SELECT child_repo, child_number FROM sub_issue
-             WHERE parent_repo = ?1 AND parent_number = ?2 ORDER BY 1, 2",
-            (&self.repo, key),
-        )?;
-        issue.blocked_by = read_links(
-            &transaction,
-            "SELECT blocker_repo, blocker_number FROM blocked_by
-             WHERE repo = ?1 AND number = ?2 ORDER BY 1, 2",
-            (&self.repo, key),
-        )?;
-        Ok(Some(issue))
+            .optional()?
+            .flatten();
+        Ok(Snapshot {
+            issues,
+            last_refresh: last_refresh.map(i64::unsigned_abs),
+        })
     }
 
     /// Replaces the sync state.
@@ -392,6 +372,14 @@ impl Mirror {
 
     pub(crate) fn names(&self) -> (&str, &str, &str) {
         (&self.host, &self.owner, &self.repo)
+    }
+
+    /// Whether the repository `repo` of the same owner has a store.
+    pub(crate) fn has_store(&self, repo: &str) -> bool {
+        self.path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|owner| owner.join(repo).join(DATABASE_FILE).is_file())
     }
 
     pub(crate) fn refresh_state(&self) -> Result<RefreshState> {
@@ -461,6 +449,67 @@ impl Mirror {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+/// The stored copy of issue `number` of the repository `repo`.
+fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<Option<Issue>> {
+    let key = sql_number(number)?;
+    let issue = transaction
+        .query_row(
+            "SELECT title, body, author, state, state_reason, milestone,
+                 created_at, updated_at, closed_at
+             FROM issue WHERE number = ?1",
+            [key],
+            |row| {
+                Ok(Issue {
+                    number,
+                    title: row.get(0)?,
+                    body: row.get(1)?,
+                    author: row.get(2)?,
+                    state: if row.get::<_, String>(3)? == "open" {
+                        State::Open
+                    } else {
+                        State::Closed
+                    },
+                    state_reason: row.get(4)?,
+                    milestone: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    closed_at: row.get(8)?,
+                    labels: Vec::new(),
+                    assignees: Vec::new(),
+                    sub_issues: Vec::new(),
+                    blocked_by: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut issue) = issue else {
+        return Ok(None);
+    };
+    issue.labels = read_names(
+        transaction,
+        "SELECT name FROM issue_label WHERE number = ?1 ORDER BY name",
+        key,
+    )?;
+    issue.assignees = read_names(
+        transaction,
+        "SELECT login FROM issue_assignee WHERE number = ?1 ORDER BY login",
+        key,
+    )?;
+    issue.sub_issues = read_links(
+        transaction,
+        "SELECT child_repo, child_number FROM sub_issue
+         WHERE parent_repo = ?1 AND parent_number = ?2 ORDER BY 1, 2",
+        (repo, key),
+    )?;
+    issue.blocked_by = read_links(
+        transaction,
+        "SELECT blocker_repo, blocker_number FROM blocked_by
+         WHERE repo = ?1 AND number = ?2 ORDER BY 1, 2",
+        (repo, key),
+    )?;
+    Ok(Some(issue))
 }
 
 /// Stores `issue` of the repository `repo` in place of an earlier copy.

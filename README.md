@@ -10,7 +10,18 @@ Agents ask the same questions of GitHub over and over: which issues are ready, w
 - **Interfaces:** a CLI with JSON output, an MCP server over stdio, and a Rust library that other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
 - **gh wrapper:** an optional `gh` wrapper with an ETag cache and a call log, and a report of who uses the quota.
 
-Status: early. The library stores and refreshes the mirror; the CLI and the MCP server are not there yet. See the issues and the milestones.
+Status: early. The library stores, refreshes and queries the mirror; the CLI and the MCP server are not there yet. See the issues and the milestones.
+
+## Queries
+
+The library answers from the store alone. Each answer has `as_of`, the time of the last refresh of the oldest store it read (`null`: never refreshed).
+
+- `Mirror::ready`: open PBIs and Bugs without a hold label (`needs-decision`, `needs-refinement`, `interactive`, `release-test`, `decision:*`) and without a blocker that holds, optionally with the label `ready` and of one milestone (with the work below its open Features). A blocker holds until it is closed as completed. The ready mark and `Requires:` lines are not checked.
+- `Mirror::blocked`: open issues with their open blockers, as `owner/repo#n`.
+- `Mirror::tree`: an issue and its sub-issues with state and level.
+- `Mirror::milestone`: the issues of a milestone, found by its title, `M<n>` or version.
+
+A blocker or sub-issue in another repository of the same owner is looked up in the store of that repository. Without one it is unknown, and an unknown blocker counts as open.
 
 ## Refresh
 
