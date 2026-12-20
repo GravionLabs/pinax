@@ -114,6 +114,14 @@ const MIGRATIONS: &[&str] = &[
     -- owners: they were not kept before.
     UPDATE sync_state SET last_full_resync = NULL;
 ",
+    "
+    -- Both are NULL for an issue without a parent, which may be an issue of
+    -- another repository.
+    ALTER TABLE issue ADD COLUMN parent_repo TEXT;
+    ALTER TABLE issue ADD COLUMN parent_number INTEGER;
+    -- The next refresh is a full resync, which reads the parents.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Why the store could not be opened, read or written.
@@ -207,6 +215,7 @@ pub struct Issue {
     pub created_at: String,
     pub updated_at: String,
     pub closed_at: Option<String>,
+    pub parent: Option<IssueRef>,
     pub sub_issues: Vec<IssueRef>,
     pub blocked_by: Vec<IssueRef>,
 }
@@ -382,7 +391,7 @@ impl Mirror {
         &self.path
     }
 
-    /// Stores `issue`, replacing an earlier copy with its labels, assignees,
+    /// Stores `issue`, replacing an earlier copy with its parent, labels, assignees,
     /// sub-issues and blockers.
     ///
     /// # Errors
@@ -669,7 +678,7 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
     let issue = transaction
         .query_row(
             "SELECT title, body, author, state, state_reason, milestone,
-                 created_at, updated_at, closed_at
+                 created_at, updated_at, closed_at, parent_repo, parent_number
              FROM issue WHERE number = ?1",
             [key],
             |row| {
@@ -688,6 +697,13 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
                     created_at: row.get(6)?,
                     updated_at: row.get(7)?,
                     closed_at: row.get(8)?,
+                    parent: row
+                        .get::<_, Option<String>>(9)?
+                        .zip(row.get::<_, Option<i64>>(10)?)
+                        .map(|(repo, number)| IssueRef {
+                            repo,
+                            number: number.unsigned_abs(),
+                        }),
                     labels: Vec::new(),
                     assignees: Vec::new(),
                     sub_issues: Vec::new(),
@@ -785,8 +801,8 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
     transaction.execute(
         "INSERT INTO issue (number, title, level, body, author, state, state_reason,
-             milestone, created_at, updated_at, closed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             milestone, created_at, updated_at, closed_at, parent_repo, parent_number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             number,
             issue.title,
@@ -799,6 +815,15 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
             issue.created_at,
             issue.updated_at,
             issue.closed_at,
+            issue
+                .parent
+                .as_ref()
+                .map(|parent| parent.repo.to_ascii_lowercase()),
+            issue
+                .parent
+                .as_ref()
+                .map(|parent| sql_number(parent.number))
+                .transpose()?,
         ],
     )?;
     for label in &issue.labels {

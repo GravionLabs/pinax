@@ -65,6 +65,14 @@ fn show_returns_body_links_and_all_comments_of_an_issue() -> TestResult {
     assert_eq!(result["level"], "PBI");
     assert_eq!(result["body"], "body 3\nsecond\u{1b}[31m line");
     assert_eq!(result["blocked_by"], json!([{ "repo": "r", "number": 2 }]));
+    assert_eq!(result["parent"], json!({ "repo": "r", "number": 1 }));
+    assert!(
+        fixture
+            .text(&["show", "3", "--repo", "o/r"])?
+            .contains("\nparent: r#1\n")
+    );
+    let root = fixture.json("show", &["show", "1"])?;
+    assert_eq!(root["result"]["parent"], Value::Null);
 
     let commented = fixture.json("show", &["show", "2"])?;
     let bodies: Vec<_> = commented["result"]["comments"]

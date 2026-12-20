@@ -46,6 +46,7 @@ struct FakeIssue {
     body: String,
     updated_at: String,
     labels: Vec<String>,
+    parent: Option<(String, u64)>,
     sub_issues: Vec<(String, u64)>,
     blocked_by: Vec<(String, u64)>,
     /// Closed as not planned otherwise.
@@ -58,6 +59,7 @@ fn fake_issue(number: u64) -> FakeIssue {
         body: format!("body {number}"),
         updated_at: format!("2026-12-01T00:00:{number:02}Z"),
         labels: vec!["a".to_owned(), "b".to_owned()],
+        parent: None,
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
         open: false,
@@ -409,14 +411,12 @@ fn label_page(labels: &[String], after: usize) -> Value {
 }
 
 fn node(number: u64, issue: &FakeIssue) -> Value {
+    let link = |(name, number): &(String, u64)| {
+        let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
+        json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
+    };
     let links = |links: &[(String, u64)]| {
-        let nodes: Vec<_> = links
-            .iter()
-            .map(|(name, number)| {
-                let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
-                json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
-            })
-            .collect();
+        let nodes: Vec<_> = links.iter().map(link).collect();
         json!({ "nodes": nodes, "pageInfo": { "hasNextPage": false } })
     };
     json!({
@@ -432,6 +432,7 @@ fn node(number: u64, issue: &FakeIssue) -> Value {
         "milestone": { "title": "M001" },
         "labels": label_page(&issue.labels, 0),
         "assignees": { "nodes": [{ "login": "hubot" }], "pageInfo": { "hasNextPage": false } },
+        "parent": issue.parent.as_ref().map(link),
         "subIssues": links(&issue.sub_issues),
         "blockedBy": links(&issue.blocked_by),
     })
@@ -698,6 +699,72 @@ fn a_link_change_that_only_shows_in_the_events_is_read() -> TestResult {
 
     let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
     assert_eq!(issue.sub_issues, [reference("r", 2)]);
+    Ok(())
+}
+
+#[test]
+fn a_parent_in_the_same_or_another_repository_is_stored() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (number, parent) in [(1, "r"), (2, "o/Other"), (3, "stranger/r")] {
+        if let Some(issue) = fixture.server.data().issues.get_mut(&number) {
+            issue.parent = Some((parent.to_owned(), 7));
+        }
+    }
+
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    for (number, parent) in [(1, "r"), (2, "other"), (3, "stranger/r")] {
+        let issue = mirror.issue(number)?.ok_or("an issue is missing")?;
+        assert_eq!(issue.parent, Some(reference(parent, 7)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_parent_added_and_removed_is_read_from_the_events() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // Neither change moves `updated_at`: only the event of the child names it.
+    let change = |event: u64, parent: Option<(String, u64)>| {
+        let mut data = fixture.server.data();
+        if let Some(issue) = data.issues.get_mut(&2) {
+            issue.parent = parent;
+        }
+        data.events.push((event, 2));
+    };
+    let parent = || -> Result<Option<IssueRef>, Box<dyn Error + Send + Sync>> {
+        let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+        Ok(issue.parent)
+    };
+
+    change(11, Some(("r".to_owned(), 1)));
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(parent()?, Some(reference("r", 1)));
+
+    change(12, None);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(parent()?, None);
+    Ok(())
+}
+
+#[test]
+fn a_store_of_schema_version_5_gets_the_parents_with_its_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    if let Some(issue) = fixture.server.data().issues.get_mut(&2) {
+        issue.parent = Some(("r".to_owned(), 1));
+    }
+    let path = fixture.mirror()?.path().to_owned();
+    rusqlite::Connection::open(path)?.execute_batch(
+        "ALTER TABLE issue DROP COLUMN parent_repo;
+         ALTER TABLE issue DROP COLUMN parent_number;
+         PRAGMA user_version = 5;",
+    )?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+    assert_eq!(issue.parent, Some(reference("r", 1)));
     Ok(())
 }
 

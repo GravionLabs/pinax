@@ -69,6 +69,7 @@ fn issue(number: u64, title: &str) -> Issue {
         created_at: "2026-12-01T10:00:00Z".to_owned(),
         updated_at: "2026-12-01T10:00:00Z".to_owned(),
         closed_at: None,
+        parent: None,
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
     }

@@ -19,6 +19,9 @@ pub fn validate(value: &Value, schema: &Value, root: &Value, at: &str) -> Result
                 validate(value, target, root, at)?;
                 true
             }
+            "anyOf" => rule
+                .as_array()
+                .is_some_and(|all| all.iter().any(|one| validate(value, one, root, at).is_ok())),
             "type" => {
                 let mut any = false;
                 for name in rule
