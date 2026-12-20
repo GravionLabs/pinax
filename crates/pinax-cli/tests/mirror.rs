@@ -301,3 +301,80 @@ fn wrong_arguments_exit_2() -> TestResult {
     }
     Ok(())
 }
+
+fn numbers(answer: &Value) -> Vec<u64> {
+    answer["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| issue["number"].as_u64())
+        .collect()
+}
+
+#[test]
+fn list_takes_the_state_and_the_limit_alone_or_together() -> TestResult {
+    let fixture = Fixture::new()?;
+    let listed = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        let answer = fixture.json("list", &[&["list"][..], args].concat())?;
+        Ok(numbers(&answer))
+    };
+
+    assert_eq!(listed(&[])?, [4, 3, 2, 1], "open without a limit");
+    assert_eq!(listed(&["--state", "open"])?, [4, 3, 2, 1]);
+    assert_eq!(listed(&["--state", "closed"])?, [5]);
+    assert_eq!(listed(&["--state", "all"])?, [4, 3, 2, 1, 5]);
+    assert_eq!(listed(&["--limit", "2"])?, [4, 3]);
+    assert_eq!(listed(&["--limit", "0"])?, Vec::<u64>::new());
+    assert_eq!(listed(&["--limit", "99"])?, [4, 3, 2, 1]);
+    assert_eq!(listed(&["--state", "closed", "--limit", "3"])?, [5]);
+    Ok(())
+}
+
+#[test]
+fn list_prints_the_links_as_json_and_a_short_table_without() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let answer = fixture.json("list", &["list", "--state", "all"])?;
+    let three = &answer["result"][1];
+    assert_eq!(three["parent"], json!({ "repo": "r", "number": 1 }));
+    assert_eq!(
+        three["blocked_by"],
+        json!([{ "issue": "o/r#2", "state": "open" }])
+    );
+    assert_eq!(three.get("body"), None);
+    assert_eq!(answer["result"][3]["sub_issues_total"], 2);
+    assert_eq!(answer["result"][4]["state_reason"], "completed");
+
+    assert_eq!(
+        fixture.text(&["list", "--state", "all", "--limit", "2", "--repo", "o/r"])?,
+        "#4  open  [PBI] four\n#3  open  [PBI] three\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn list_takes_the_repository_the_account_and_the_max_age() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.origin("git@github.com:o/r.git")?;
+
+    let out = fixture.pinax(&["list", "--account", "nobody"])?;
+    assert_eq!(out.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        message.contains("no token for the account \"nobody\""),
+        "{message}"
+    );
+
+    fixture.text(&["list"])?;
+    let first = fixture.requests().len();
+    fixture.text(&["list"])?;
+    assert_eq!(fixture.requests().len(), first);
+    fixture.text(&["list", "--max-age", "0"])?;
+    assert!(fixture.requests().len() > first);
+    assert_eq!(fixture.writes(), Vec::<String>::new());
+
+    for args in [&["list", "--state", "x"][..], &["list", "--limit", "-1"]] {
+        assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
+    }
+    Ok(())
+}
