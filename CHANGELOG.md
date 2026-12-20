@@ -5,6 +5,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.2.0] — 2026-12-20
+
+### Features
+- **store**: SQLite store per repository with a versioned schema
+
+
 ## [0.1.0] — 2026-12-20
 
 ### Bug Fixes
@@ -14,6 +20,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Documentation
 - README and dual license MIT OR Apache-2.0
 - **adr**: Pinax is a one-way read mirror of GitHub issues
+- Update CHANGELOG.md for v0.1.0 [skip ci]
 
 
 
