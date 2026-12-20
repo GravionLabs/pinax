@@ -5,10 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.11.0] — 2026-12-20
+
+### Features
+- **cli**: Add pinax init and pinax config
+
+
 ## [0.10.1] — 2026-12-20
 
 ### Documentation
 - **site**: Add user documentation pages and shorten the README
+- Update CHANGELOG.md for v0.10.1 [skip ci]
 
 
 ## [0.10.0] — 2026-12-20
