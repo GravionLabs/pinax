@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `refresh` | Brings the copy up to date, see [Refresh and freshness](/refresh). Returns the outcome and the cost. |
 | `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features). |
 | `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
-| `show` | One issue with links and comments. |
+| `show` | One issue with links and comments. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
 | `milestone` | The issues of a milestone, found by title, `M<n>` or version. |
 | `status` | Store path, age, last full resync and last quota cost. |

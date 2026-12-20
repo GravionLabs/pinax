@@ -33,6 +33,7 @@
         "created_at",
         "updated_at",
         "closed_at",
+        "parent",
         "sub_issues",
         "blocked_by",
         "comments"
@@ -103,6 +104,17 @@
             "null"
           ]
         },
+        "parent": {
+          "description": "`null` without a parent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/link"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sub_issues": {
           "type": "array",
           "items": {
@@ -166,7 +178,7 @@
   "$defs": {
     "link": {
       "type": "object",
-      "description": "An issue of this or another repository. `repo` is the name, or owner/name for a blocker of another owner.",
+      "description": "An issue of this or another repository. `repo` is the name, or owner/name for a parent or a blocker of another owner.",
       "required": [
         "repo",
         "number"

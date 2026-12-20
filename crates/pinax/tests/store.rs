@@ -59,6 +59,7 @@ fn issue(number: u64) -> Issue {
         created_at: "2026-12-01T10:00:00Z".to_owned(),
         updated_at: "2026-12-03T10:00:00Z".to_owned(),
         closed_at: Some("2026-12-02T10:00:00Z".to_owned()),
+        parent: Some(reference("skills", 2)),
         sub_issues: vec![reference("pinax", 7), reference("poimen", 7)],
         blocked_by: vec![reference("pinax", 3), reference("skills", 12)],
     }
@@ -91,6 +92,7 @@ fn writing_an_issue_again_replaces_its_lists_and_links() -> TestResult {
         labels: Vec::new(),
         assignees: Vec::new(),
         closed_at: None,
+        parent: None,
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
         ..issue(5)
@@ -176,7 +178,7 @@ fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     };
     assert_eq!(
         error.to_string(),
-        "the store has schema version 9, this pinax supports up to version 5; update pinax"
+        "the store has schema version 9, this pinax supports up to version 6; update pinax"
     );
     Ok(())
 }

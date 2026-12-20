@@ -331,6 +331,7 @@ impl<'a> Client<'a> {
             created_at: text("createdAt")?,
             updated_at: text("updatedAt")?,
             closed_at: node["closedAt"].as_str().map(str::to_owned),
+            parent: self.links(std::slice::from_ref(&node["parent"])).pop(),
             // The store keeps sub-issues of repositories of the same owner only.
             sub_issues: self
                 .links(&sub_issues)
@@ -437,6 +438,7 @@ fn issue_fields() -> String {
     let mut fields = "number title body state stateReason createdAt updatedAt closedAt
         author { login } milestone { title }"
         .to_owned();
+    let _ = write!(fields, " parent {{ {LINK} }}");
     for (name, node) in CONNECTIONS {
         // GitHub allows 10 assignees.
         let size = if name == "assignees" { 20 } else { 100 };

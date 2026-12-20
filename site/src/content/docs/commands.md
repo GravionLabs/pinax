@@ -53,7 +53,7 @@ Each query refreshes the copy first when it is older than `--max-age`. A query w
 
 - `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines. Two options narrow the list: `--labeled-ready` keeps only the issues with the label `ready`, and `--milestone <title>` keeps only the issues of that milestone and those below its open Features. The milestone is found as by `milestone`; an unknown one exits 1. Both options together keep the issues that meet both.
 - `blocked` lists the open issues that have an open or unknown blocker, with those blockers. A blocker closed as not planned or as a duplicate is not listed here, but it still keeps its issue out of `ready`.
-- `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, sub-issues, blockers, body and comments (oldest first).
+- `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, parent, sub-issues, blockers, body and comments (oldest first). In JSON, `parent` is `{\"repo\", \"number\"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync.
 - `tree <nr>` prints the issue and its sub-issues, all levels, with their state.
 - `milestone <title>` prints the open and closed issues of a milestone. The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed.
 
@@ -84,7 +84,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | --- | --- | --- |
 | `ready` | [`ready`](https://github.com/GravionLabs/pinax/blob/main/schema/ready.schema.json) | `{"as_of", "result": [issue, …]}` |
 | `blocked` | [`blocked`](https://github.com/GravionLabs/pinax/blob/main/schema/blocked.schema.json) | `{"as_of", "result": [{"issue", "blockers"}, …]}` |
-| `show` | [`show`](https://github.com/GravionLabs/pinax/blob/main/schema/show.schema.json) | `{"as_of", "result": issue with body, links and comments}` |
+| `show` | [`show`](https://github.com/GravionLabs/pinax/blob/main/schema/show.schema.json) | `{"as_of", "result": issue with body, parent, links and comments}` |
 | `tree` | [`tree`](https://github.com/GravionLabs/pinax/blob/main/schema/tree.schema.json) | `{"as_of", "result": {"issue", "title", "level", "state", "sub_issues"}}` |
 | `milestone` | [`milestone`](https://github.com/GravionLabs/pinax/blob/main/schema/milestone.schema.json) | `{"as_of", "result": {"title", "issues"}}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |

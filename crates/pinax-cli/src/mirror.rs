@@ -613,6 +613,7 @@ fn detail(detail: &IssueDetail) -> String {
         format!("created: {}", issue.created_at),
         format!("updated: {}", issue.updated_at),
         format!("closed: {}", or_none(issue.closed_at.as_deref())),
+        format!("parent: {}", links(issue.parent.as_slice())),
         format!("sub-issues: {}", links(&issue.sub_issues)),
         format!("blocked by: {}", links(&issue.blocked_by)),
         String::new(),
