@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, process};
 
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use serde_json::{Value, json};
 
 use super::*;
@@ -451,5 +453,171 @@ fn every_answer_carries_the_age_of_the_store() -> TestResult {
 
     let never = store(&root.0, "new", None, Vec::new())?;
     assert_eq!(never.blocked()?.as_of, None);
+    Ok(())
+}
+
+fn updated(mut issue: Issue, day: u8) -> Issue {
+    issue.updated_at = format!("2026-12-{day:02}T10:00:00Z");
+    issue
+}
+
+fn listed_numbers(mirror: &Mirror, state: StateFilter, limit: Option<usize>) -> Result<Vec<u64>> {
+    let answer = mirror.issues(&IssuesFilter { state, limit })?;
+    Ok(answer.result.iter().map(|issue| issue.number).collect())
+}
+
+#[test]
+fn issues_are_filtered_by_state_and_limited_newest_first() -> TestResult {
+    let root = TempDir::new()?;
+    let mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            updated(pbi(1), 5),
+            updated(closed(pbi(2), "completed"), 9),
+            updated(pbi(3), 7),
+            updated(pbi(4), 5),
+            updated(closed(pbi(5), "not_planned"), 2),
+        ],
+    )?;
+
+    assert_eq!(listed_numbers(&mirror, StateFilter::Open, None)?, [3, 4, 1]);
+    assert_eq!(listed_numbers(&mirror, StateFilter::Closed, None)?, [2, 5]);
+    assert_eq!(
+        listed_numbers(&mirror, StateFilter::All, None)?,
+        [2, 3, 4, 1, 5]
+    );
+    assert_eq!(listed_numbers(&mirror, StateFilter::All, Some(2))?, [2, 3]);
+    assert_eq!(
+        listed_numbers(&mirror, StateFilter::Open, Some(9))?,
+        [3, 4, 1]
+    );
+    assert_eq!(
+        listed_numbers(&mirror, StateFilter::All, Some(0))?,
+        Vec::<u64>::new()
+    );
+    let defaults = mirror.issues(&IssuesFilter::default())?;
+    assert_eq!(defaults.result.len(), 3);
+    assert_eq!(defaults.as_of.as_deref(), Some("2026-12-20T10:00:00Z"));
+    Ok(())
+}
+
+#[test]
+fn issues_of_an_empty_store_are_none_and_of_no_age() -> TestResult {
+    let root = TempDir::new()?;
+    let mirror = store(&root.0, "pinax", None, Vec::new())?;
+
+    let answer = mirror.issues(&IssuesFilter::default())?;
+
+    assert_eq!(answer.result, []);
+    assert_eq!(answer.as_of, None);
+    Ok(())
+}
+
+#[test]
+fn issues_carry_their_fields_parent_sub_issue_counts_and_blockers() -> TestResult {
+    let root = TempDir::new()?;
+    let mut done = closed(pbi(20), "completed");
+    done.updated_at = "2026-12-02T10:00:00Z".to_owned();
+    store(&root.0, "skills", Some(YESTERDAY), vec![done])?;
+    let mut feature = labeled(issue(1, "[Feature] feat: lists"), &["ready", "cli"]);
+    feature.body = "text".to_owned();
+    feature.author = Some("octocat".to_owned());
+    feature.assignees = vec!["hubot".to_owned()];
+    feature.milestone = Some("M1".to_owned());
+    feature.parent = Some(reference("skills", 7));
+    feature.sub_issues = vec![
+        reference("pinax", 2),
+        reference("pinax", 3),
+        reference("pinax", 4),
+        reference("skills", 20),
+        reference("skills", 99),
+    ];
+    let feature = blocked_by(
+        updated(feature, 9),
+        &[
+            ("pinax", 2),
+            ("pinax", 4),
+            ("skills", 99),
+            ("other/tool", 5),
+        ],
+    );
+    let mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            feature,
+            closed(pbi(2), "completed"),
+            closed(pbi(3), "not_planned"),
+            pbi(4),
+        ],
+    )?;
+
+    let answer = mirror.issues(&IssuesFilter {
+        state: StateFilter::Open,
+        limit: Some(1),
+    })?;
+
+    assert_eq!(
+        serde_json::to_value(&answer.result)?,
+        json!([{
+            "number": 1,
+            "title": "[Feature] feat: lists",
+            "level": "Feature",
+            "author": "octocat",
+            "state": "open",
+            "state_reason": null,
+            "milestone": "M1",
+            "labels": ["cli", "ready"],
+            "assignees": ["hubot"],
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-09T10:00:00Z",
+            "closed_at": null,
+            "parent": {"repo": "skills", "number": 7},
+            "sub_issues": [
+                {"repo": "pinax", "number": 2},
+                {"repo": "pinax", "number": 3},
+                {"repo": "pinax", "number": 4},
+                {"repo": "skills", "number": 20},
+                {"repo": "skills", "number": 99}
+            ],
+            "sub_issues_total": 5,
+            "sub_issues_completed": 2,
+            "blocked_by": [
+                {"issue": "other/tool#5", "state": null},
+                {"issue": "gravionlabs/pinax#2", "state": "closed"},
+                {"issue": "gravionlabs/pinax#4", "state": "open"},
+                {"issue": "gravionlabs/skills#99", "state": null}
+            ]
+        }])
+    );
+    // It read a sub-issue from the older store.
+    assert_eq!(answer.as_of.as_deref(), Some("2026-12-19T10:00:00Z"));
+    Ok(())
+}
+
+#[test]
+fn issues_are_read_without_one_query_per_issue() -> TestResult {
+    let root = TempDir::new()?;
+    let issues = (1..=2000)
+        .map(|number| blocked_by(labeled(pbi(number), &["ready"]), &[("pinax", 1)]))
+        .collect();
+    let mut mirror = store(&root.0, "pinax", Some(NOW), issues)?;
+    let statements = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&statements);
+    mirror.connection_mut().trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |_: TraceEvent<'_>| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }),
+    )?;
+
+    let answer = mirror.issues(&IssuesFilter::default())?;
+
+    assert_eq!(answer.result.len(), 2000);
+    let statements = statements.load(Ordering::Relaxed);
+    assert!((1..20).contains(&statements), "{statements} statements");
     Ok(())
 }
