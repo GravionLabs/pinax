@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
-use pinax::{Cost, IssueRef, Mirror, Outcome, Refresh, RefreshOptions, State};
+use pinax::{Comment, Cost, IssueRef, Mirror, Outcome, Refresh, RefreshOptions, State};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -59,6 +59,23 @@ fn fake_issue(number: u64) -> FakeIssue {
     }
 }
 
+#[derive(Clone)]
+struct FakeComment {
+    issue: u64,
+    body: String,
+    updated_at: String,
+    pull_request: bool,
+}
+
+fn fake_comment(issue: u64, second: u64) -> FakeComment {
+    FakeComment {
+        issue,
+        body: format!("comment {second}"),
+        updated_at: format!("2026-12-01T00:00:{second:02}Z"),
+        pull_request: false,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Request {
     method: String,
@@ -76,6 +93,9 @@ struct Data {
     /// (id, issue number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
+    /// By id, which also gives the order of creation.
+    comments: BTreeMap<u64, FakeComment>,
+    comments_per_page: usize,
     poll_interval: Option<u64>,
     /// Replaces the `Link` header of the events.
     events_link: Option<String>,
@@ -94,6 +114,7 @@ impl FakeGitHub {
         let data = Arc::new(Mutex::new(Data {
             token: token.to_owned(),
             events_per_page: 100,
+            comments_per_page: 100,
             ..Data::default()
         }));
         let (base, shared) = (url.clone(), Arc::clone(&data));
@@ -159,6 +180,13 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
             );
         }
         (200, items.to_string())
+    } else if path.contains("/issues/comments") {
+        let (items, next) = comments(&data, &path);
+        if let Some(page) = next {
+            let first = path.split("&page=").next().unwrap_or_default();
+            extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
+        }
+        (200, items.to_string())
     } else {
         (200, listed(&data, &path).to_string())
     };
@@ -207,6 +235,52 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
         .map(|(id, number)| json!({ "id": id, "issue": { "number": number } }))
         .collect();
     let next = (page * data.events_per_page < data.events.len()).then_some(page + 1);
+    (Value::Array(items), next)
+}
+
+fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
+    let parameter = |name: &str| {
+        path.split(['?', '&'])
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    };
+    let page: usize = parameter("page")
+        .and_then(|page| page.parse().ok())
+        .unwrap_or(1);
+    let since = parameter("since").unwrap_or("");
+    let mut comments: Vec<_> = data
+        .comments
+        .iter()
+        .rev()
+        .filter(|(_, comment)| comment.updated_at.as_str() >= since)
+        .collect();
+    if parameter("sort") == Some("updated") {
+        comments.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+    }
+    let per_page = data.comments_per_page;
+    let next = (page * per_page < comments.len()).then_some(page + 1);
+    let items = comments
+        .into_iter()
+        .skip((page - 1) * per_page)
+        .take(per_page)
+        .map(|(id, comment)| {
+            let kind = if comment.pull_request {
+                "pull"
+            } else {
+                "issues"
+            };
+            json!({
+                "id": id,
+                "html_url": format!(
+                    "https://github.com/o/r/{kind}/{}#issuecomment-{id}", comment.issue
+                ),
+                "user": { "login": "octocat" },
+                "author_association": "MEMBER",
+                "created_at": format!("2026-11-01T00:00:{:02}Z", id % 60),
+                "updated_at": comment.updated_at,
+                "body": comment.body,
+            })
+        })
+        .collect();
     (Value::Array(items), next)
 }
 
@@ -501,13 +575,16 @@ fn the_first_refresh_stores_every_issue_with_its_links() -> TestResult {
 }
 
 #[test]
-fn nothing_changed_costs_two_conditional_calls_and_no_query() -> TestResult {
+fn nothing_changed_costs_three_conditional_calls_and_no_query() -> TestResult {
     let fixture = Fixture::synced()?;
 
     let refresh = fixture.refresh()?;
 
     let requests = fixture.server.take_requests();
-    assert_eq!(methods(&requests), [("GET", 304), ("GET", 304)]);
+    assert_eq!(
+        methods(&requests),
+        [("GET", 304), ("GET", 304), ("GET", 304)]
+    );
     assert!(
         requests
             .iter()
@@ -520,11 +597,16 @@ fn nothing_changed_costs_two_conditional_calls_and_no_query() -> TestResult {
         "{}",
         requests[1].path
     );
+    assert!(
+        requests[2].path.starts_with("/repos/o/r/issues/comments?"),
+        "{}",
+        requests[2].path
+    );
     assert_eq!(refresh.outcome, Outcome::Incremental);
     assert_eq!(
         refresh.cost,
         Cost {
-            rest_calls: 2,
+            rest_calls: 3,
             graphql_points: 0
         }
     );
@@ -532,7 +614,7 @@ fn nothing_changed_costs_two_conditional_calls_and_no_query() -> TestResult {
 }
 
 #[test]
-fn two_changed_issues_cost_two_calls_and_one_query() -> TestResult {
+fn two_changed_issues_cost_three_calls_and_one_query() -> TestResult {
     let fixture = Fixture::synced()?;
     for number in [1, 2] {
         if let Some(issue) = fixture.server.data().issues.get_mut(&number) {
@@ -548,12 +630,12 @@ fn two_changed_issues_cost_two_calls_and_one_query() -> TestResult {
     let requests = fixture.server.take_requests();
     assert_eq!(
         methods(&requests),
-        [("GET", 304), ("GET", 200), ("POST", 200)]
+        [("GET", 304), ("GET", 200), ("POST", 200), ("GET", 304)]
     );
     assert_eq!(
         refresh.cost,
         Cost {
-            rest_calls: 2,
+            rest_calls: 3,
             graphql_points: 1
         }
     );
@@ -606,8 +688,8 @@ fn new_events_are_read_over_pages_down_to_the_last_one_seen() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    // Three event pages, down to event 10, and the issues.
-    assert_eq!(refresh.cost.rest_calls, 4);
+    // Three event pages, down to event 10, the issues and the comments.
+    assert_eq!(refresh.cost.rest_calls, 5);
     let mirror = fixture.mirror()?;
     for number in [2, 3] {
         assert_eq!(mirror.issue(number)?.ok_or("missing")?.body, "by event");
@@ -721,11 +803,12 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     fixture.refresh()?;
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    // Full: the events, three pages of issues and three further pages of labels.
+    // Full: the events and the comments, three pages of issues and three further
+    // pages of labels.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t1\t6\n\
-         2026-12-20T00:01:02Z\tgithub.com/o/r\t2\t0\n"
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t2\t6\n\
+         2026-12-20T00:01:02Z\tgithub.com/o/r\t3\t0\n"
     );
     Ok(())
 }
@@ -981,5 +1064,125 @@ fn an_account_without_access_changes_nothing() -> TestResult {
     assert_eq!(mirror.sync_state()?, before);
     assert_eq!(mirror.issue(2)?, stored);
     assert!(stored.is_some());
+    Ok(())
+}
+
+/// The bodies of the stored comments of issue `number`.
+fn bodies(fixture: &Fixture, number: u64) -> pinax::Result<Vec<String>> {
+    let comments = fixture.mirror()?.comments(number)?;
+    Ok(comments.into_iter().map(|comment| comment.body).collect())
+}
+
+#[test]
+fn the_first_refresh_stores_the_comments_of_the_issues_oldest_first() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments_per_page = 1;
+        data.comments.insert(1, fake_comment(2, 9));
+        data.comments.insert(2, fake_comment(2, 5));
+        data.comments.insert(3, fake_comment(3, 7));
+    }
+
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    assert_eq!(
+        mirror.comments(2)?.first(),
+        Some(&Comment {
+            id: 1,
+            issue: 2,
+            author: Some("octocat".to_owned()),
+            author_association: "MEMBER".to_owned(),
+            created_at: "2026-11-01T00:00:01Z".to_owned(),
+            updated_at: "2026-12-01T00:00:09Z".to_owned(),
+            body: "comment 9".to_owned(),
+        })
+    );
+    assert_eq!(bodies(&fixture, 2)?, ["comment 9", "comment 5"]);
+    assert_eq!(bodies(&fixture, 3)?, ["comment 7"]);
+    assert_eq!(mirror.comments(1)?, []);
+    Ok(())
+}
+
+#[test]
+fn new_and_edited_comments_are_read_and_a_deleted_one_goes_with_a_full_resync() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture
+        .server
+        .data()
+        .comments
+        .extend([(1, fake_comment(1, 1)), (2, fake_comment(1, 2))]);
+    fixture.refresh()?;
+
+    {
+        let mut data = fixture.server.data();
+        data.comments_per_page = 1;
+        if let Some(comment) = data.comments.get_mut(&1) {
+            comment.body = "edited".to_owned();
+            comment.updated_at = "2026-12-10T00:00:01Z".to_owned();
+        }
+        let new = FakeComment {
+            updated_at: "2026-12-10T00:00:02Z".to_owned(),
+            ..fake_comment(1, 3)
+        };
+        data.comments.insert(3, new);
+    }
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(bodies(&fixture, 1)?, ["edited", "comment 2", "comment 3"]);
+
+    fixture.server.data().comments.remove(&2);
+    fixture.refresh()?;
+    assert_eq!(bodies(&fixture, 1)?, ["edited", "comment 2", "comment 3"]);
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    fixture.mirror()?.refresh_in(&fixture.environment, &full)?;
+
+    assert_eq!(bodies(&fixture, 1)?, ["edited", "comment 3"]);
+    Ok(())
+}
+
+#[test]
+fn a_comment_of_a_pull_request_is_not_stored() -> TestResult {
+    let fixture = Fixture::new()?;
+    let of_pull_request = |second| FakeComment {
+        pull_request: true,
+        ..fake_comment(900, second)
+    };
+    fixture.server.data().comments.insert(1, of_pull_request(1));
+    fixture.refresh()?;
+    fixture.server.data().comments.insert(2, of_pull_request(2));
+
+    fixture.refresh()?;
+
+    assert_eq!(fixture.mirror()?.comments(900)?, []);
+    Ok(())
+}
+
+#[test]
+fn a_refresh_without_a_comment_change_asks_since_the_last_one_and_gets_304() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().comments.insert(1, fake_comment(1, 4));
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    let comments = requests
+        .iter()
+        .find(|request| request.path.contains("/issues/comments?"))
+        .ok_or("the comments were not asked")?;
+    assert!(
+        comments.path.ends_with("&since=2026-12-01T00:00:04Z"),
+        "{}",
+        comments.path
+    );
+    assert!(comments.if_none_match.is_some());
+    assert_eq!(comments.status, 304);
+    assert_eq!(refresh.cost.graphql_points, 0);
     Ok(())
 }

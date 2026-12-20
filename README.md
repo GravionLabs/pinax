@@ -50,7 +50,7 @@ A blocker or sub-issue in another repository of the same owner is looked up in t
 
 ## Refresh
 
-`Mirror::refresh` reads every issue once. Later runs ask two conditional REST requests (changed issues and issue events), which cost no quota when both answer `304`, and fetch only what changed with GraphQL. All issues are read again once a day, or on request; this removes deleted and transferred issues. A refresh younger than 30 seconds is skipped.
+`Mirror::refresh` reads every issue and every issue comment once. Later runs ask three conditional REST requests (changed issues, issue events and changed comments), which cost no quota when all answer `304`, and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored; `Mirror::comments` returns those of an issue, oldest first. All issues and comments are read again once a day, or on request; this removes deleted and transferred issues and deleted comments. A refresh younger than 30 seconds is skipped.
 
 Each run appends its cost to `refresh/<UTC day>.tsv` in the state directory (`${XDG_STATE_HOME:-~/.local/state}/pinax`, Windows: `%LOCALAPPDATA%\pinax`): time, `host/owner/repo`, REST calls, GraphQL points.
 

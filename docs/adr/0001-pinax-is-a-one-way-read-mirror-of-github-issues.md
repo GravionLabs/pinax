@@ -22,8 +22,9 @@ A refresh does this:
 
 1. Ask `GET /repos/{owner}/{repo}/issues?state=all&since=<watermark>` and `GET /repos/{owner}/{repo}/issues/events` with their stored ETags. A `304` costs no quota. pinax respects `X-Poll-Interval` when GitHub sends it; these two endpoints did not send it on 2026-12-20.
 2. Read all changed issues (those listed and those named by new events) with one GraphQL query.
+3. Ask `GET /repos/{owner}/{repo}/issues/comments?since=<comment watermark>` with its stored ETag and store what it lists. Comments of pull requests are left out.
 
-A full resync runs once a day, or on `--full`, to catch deletions, transfers and every change that neither request reports.
+A full resync runs once a day, or on `--full`, reads all issues and all comments, and so catches deletions, transfers and every change that these requests do not report.
 
 pinax uses no webhooks: they need a reachable endpoint or a running process.
 
@@ -50,7 +51,8 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
 - There is nothing to install, keep running or expose to the network.
 - A change that only shows in events must be picked up from `issues/events`: the `since=` list alone misses sub-issue and blocked-by changes.
 - Renaming a label or a milestone shows in neither request, so the copy can hold the old name until the next full resync (see Open points).
-- Deletions and transfers stay visible in the copy until the next full resync.
+- Deletions and transfers, of issues and of comments, stay visible in the copy until the next full resync.
+- The store holds the comment text of private repositories; its files are readable by their owner only.
 - Several processes share one store, so the store must handle concurrent access.
 - GitHub Enterprise Server may work, but nothing promises it in v1.
 
