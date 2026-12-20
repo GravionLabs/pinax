@@ -1,12 +1,14 @@
 //! `pinax init`: the first sync of a repository, then the gh wrapper and the
 //! MCP server. Both change files outside pinax, so each needs a yes: on a
 //! terminal, or with its flag. Running it again changes nothing that is there.
+//! `--harness` and `--global` say where the server is registered.
 
 use std::fmt;
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use clap::ValueEnum;
 use pinax::config::{Config, Key, Setting};
 use pinax::sync::Environment as _;
 use pinax::{RefreshOptions, wrapper};
@@ -14,13 +16,40 @@ use serde::Serialize;
 
 use crate::mirror::{Failure, Process, Refreshed, Repository, line, open, refresh};
 
-const OPENCODE: &str = "opencode";
+/// The harnesses that `init` knows, in the order it names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Harness {
+    Claude,
+    Codex,
+    Copilot,
+    Opencode,
+}
 
+impl Harness {
+    const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Copilot, Self::Opencode];
+
+    /// The name of its program.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Copilot => "copilot",
+            Self::Opencode => "opencode",
+        }
+    }
+}
+
+// One for each flag of the command line.
+#[expect(clippy::struct_excessive_bools, reason = "they are flags")]
 pub(crate) struct Options {
     pub repository: Repository,
     pub account: Option<String>,
     pub wrapper: bool,
     pub mcp: bool,
+    /// Register the MCP server for the user, not for a project.
+    pub global: bool,
+    /// The harnesses to register with; all that are found when empty.
+    pub harnesses: Vec<Harness>,
     pub json: bool,
 }
 
@@ -135,7 +164,7 @@ pub(crate) fn run(options: &Options) -> Result<Done, Failure> {
         repository: repository.to_string(),
         sync: sync.into(),
         wrapper: install_wrapper(options.wrapper, ask),
-        mcp: register_mcp(repository, options.mcp, ask),
+        mcp: register_mcp(options, ask),
         hints: hints(options)?,
     })
 }
@@ -203,12 +232,18 @@ fn on_path(name: &str) -> Option<PathBuf> {
                 metadata.is_file() && executable
             })
         })
+        // A harness may be run in another directory than this one.
+        .and_then(|file| std::path::absolute(file).ok())
 }
 
 /// The command of the server, as the harness starts it. It finds the repository
-/// in the directory it is started in; another one has to be named.
-fn server_command(repository: &Repository) -> Vec<String> {
+/// in the directory it is started in; another one has to be named, except for a
+/// server of the user, which serves whatever directory it is started in.
+fn server_command(repository: &Repository, global: bool) -> Vec<String> {
     let mut command = vec!["pinax".to_owned(), "mcp".to_owned()];
+    if global {
+        return command;
+    }
     let here = Repository::of_origin().ok();
     if !here.is_some_and(|here| {
         here.to_string()
@@ -219,83 +254,166 @@ fn server_command(repository: &Repository) -> Vec<String> {
     command
 }
 
+/// The arguments that add `server` to `harness`.
+fn add_args(harness: Harness, global: bool, server: &[String]) -> Vec<String> {
+    let mut args = vec!["mcp", "add"];
+    // The other harnesses write the configuration of the user anyway.
+    if global && harness == Harness::Claude {
+        args.extend(["--scope", "user"]);
+    }
+    args.extend(["pinax", "--"]);
+    args.into_iter()
+        .map(str::to_owned)
+        .chain(server.iter().cloned())
+        .collect()
+}
+
 /// What to add by hand for `harness`.
-fn lines_for(harness: &str, server: &[String]) -> String {
-    if harness == OPENCODE {
+fn lines_for(harness: Harness, global: bool, server: &[String]) -> String {
+    if harness == Harness::Opencode {
+        let file = if global {
+            "~/.config/opencode/opencode.json"
+        } else {
+            "opencode.json"
+        };
         format!(
-            "# in opencode.json\n\"mcp\": {{\n  \"pinax\": {{ \"type\": \"local\", \"command\": {}, \"enabled\": true }}\n}}",
+            "# in {file}\n\"mcp\": {{\n  \"pinax\": {{ \"type\": \"local\", \"command\": {}, \"enabled\": true }}\n}}",
             serde_json::Value::from(server.to_vec())
         )
     } else {
-        format!("{harness} mcp add pinax -- {}", server.join(" "))
+        format!(
+            "{} {}",
+            harness.name(),
+            add_args(harness, global, server).join(" ")
+        )
     }
 }
 
-/// Runs a harness without its streams; the error says what it printed.
-fn call(program: &PathBuf, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
+/// Runs a harness without input. Returns what it printed; the error of a failed
+/// run says what it printed to stderr.
+fn call(program: &Path, args: &[&str], directory: Option<&Path>) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
+    let output = command
         .output()
         .map_err(|error| format!("cannot run {}: {error}", program.display()))?;
-    if output.status.success() {
-        return Ok(());
-    }
     let said = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        return Ok(format!(
+            "{}\n{said}",
+            String::from_utf8_lossy(&output.stdout)
+        ));
+    }
     Err(format!("{}: {}", output.status, said.trim()))
 }
 
-fn register_mcp(repository: &Repository, yes: bool, ask: bool) -> Vec<Registration> {
-    let server = server_command(repository);
-    let found: Vec<(&str, PathBuf)> = ["claude", "codex", OPENCODE]
-        .into_iter()
-        .filter_map(|harness| Some((harness, on_path(harness)?)))
-        .collect();
-    if found.is_empty() {
-        // Nothing to call: show the way for each.
-        return ["claude", "codex", OPENCODE]
-            .into_iter()
-            .map(|harness| Registration {
-                harness,
-                step: Step::manual(vec![lines_for(harness, &server)]),
+/// Whether `harness` knows a server `pinax`.
+fn is_registered(harness: Harness, program: &Path, global: bool) -> bool {
+    // For `--global` a registration of a project does not count: the root
+    // directory belongs to none.
+    let directory = global.then(|| Path::new("/"));
+    if harness == Harness::Opencode {
+        // It has no `get`. A server has a line with a bullet and its name.
+        call(program, &["mcp", "list"], directory).is_ok_and(|said| {
+            said.lines().any(|line| {
+                line.contains(['●', '•']) && line.split_whitespace().any(|word| word == "pinax")
             })
-            .collect();
+        })
+    } else {
+        call(program, &["mcp", "get", "pinax"], directory).is_ok()
+    }
+}
+
+/// The arguments of the registration, if `harness` can do it without asking.
+/// `OpenCode` can when the help of its `mcp add` shows the options for it.
+fn registration_args(
+    harness: Harness,
+    program: &Path,
+    global: bool,
+    server: &[String],
+) -> Option<Vec<String>> {
+    let mut args = add_args(harness, global, server);
+    if harness == Harness::Opencode {
+        let help = call(program, &["mcp", "add", "--help"], None).ok()?;
+        if !help.contains("--env") {
+            return None;
+        }
+        // A version with this option writes the project configuration without it.
+        if global && help.contains("--global") {
+            args.insert(2, "--global".to_owned());
+        }
+    }
+    Some(args)
+}
+
+/// What `init` found out about a harness before it changes anything.
+enum Found {
+    Present,
+    /// Can be added by running the program with these arguments.
+    Addable(PathBuf, Vec<String>),
+    Manual,
+}
+
+fn register_mcp(options: &Options, ask: bool) -> Vec<Registration> {
+    let global = options.global;
+    let server = server_command(&options.repository, global);
+    let mut harnesses: Vec<(Harness, Option<PathBuf>)> = Harness::ALL
+        .into_iter()
+        .filter(|harness| options.harnesses.is_empty() || options.harnesses.contains(harness))
+        .map(|harness| (harness, on_path(harness.name())))
+        .collect();
+    // Without `--harness` only those found; when there is none, the way for each.
+    if options.harnesses.is_empty() && harnesses.iter().any(|(_, program)| program.is_some()) {
+        harnesses.retain(|(_, program)| program.is_some());
     }
     // A harness is run only with a yes or a terminal to ask on.
-    let present: Vec<bool> = found
-        .iter()
+    let found: Vec<(Harness, Found)> = harnesses
+        .into_iter()
         .map(|(harness, program)| {
-            (yes || ask) && *harness != OPENCODE && call(program, &["mcp", "get", "pinax"]).is_ok()
+            let found = match program {
+                Some(program) if options.mcp || ask => {
+                    if is_registered(harness, &program, global) {
+                        Found::Present
+                    } else {
+                        registration_args(harness, &program, global, &server)
+                            .map_or(Found::Manual, |args| Found::Addable(program, args))
+                    }
+                }
+                _ => Found::Manual,
+            };
+            (harness, found)
         })
         .collect();
-    let open_ones = found
+    let addable = found
         .iter()
-        .zip(&present)
-        .any(|((harness, _), present)| *harness != OPENCODE && !present);
-    let install = open_ones && (yes || ask && confirm("Register the MCP server?"));
+        .any(|(_, found)| matches!(found, Found::Addable(..)));
+    let install = addable && (options.mcp || ask && confirm("Register the MCP server?"));
     found
-        .iter()
-        .zip(present)
-        .map(|((harness, program), present)| {
-            let harness = *harness;
-            let commands = vec![lines_for(harness, &server)];
-            let step = if present {
-                Step::new(State::Present)
-            } else if !install || harness == OPENCODE {
-                Step::manual(commands)
-            } else {
-                let mut args = vec!["mcp", "add", "pinax", "--"];
-                args.extend(server.iter().map(String::as_str));
-                match call(program, &args) {
-                    Ok(()) => Step::new(State::Installed),
-                    Err(reason) => Step {
-                        message: Some(reason),
-                        commands,
-                        ..Step::new(State::Failed)
-                    },
+        .into_iter()
+        .map(|(harness, found)| {
+            let commands = vec![lines_for(harness, global, &server)];
+            let step = match found {
+                Found::Present => Step::new(State::Present),
+                Found::Addable(program, args) if install => {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    match call(&program, &args, None) {
+                        Ok(_) => Step::new(State::Installed),
+                        Err(reason) => Step {
+                            message: Some(reason),
+                            commands,
+                            ..Step::new(State::Failed)
+                        },
+                    }
                 }
+                Found::Addable(..) | Found::Manual => Step::manual(commands),
             };
-            Registration { harness, step }
+            Registration {
+                harness: harness.name(),
+                step,
+            }
         })
         .collect()
 }

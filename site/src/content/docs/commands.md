@@ -17,7 +17,8 @@ pinax milestone [<title>]    # one milestone with its issues, or all milestones
 pinax refresh [--full]       # bring the copy up to date now
 pinax status                 # store path, age, last full resync, last quota cost
 pinax mcp                    # serve the queries over MCP on stdio
-pinax init                   # first sync, then gh wrapper and MCP server
+pinax init [-g] [--harness <name>[,<name>]]
+                             # first sync, then gh wrapper and MCP server
 pinax config list            # the settings of the configuration file
 pinax config get <key>       # one setting
 pinax config set <key> <value>
@@ -47,6 +48,8 @@ The queries are `list`, `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp
 | `--json` | queries, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
 | `--wrapper` | `init` | Install the gh wrapper without asking. |
 | `--mcp` | `init` | Register the MCP server without asking. |
+| `-g`, `--global` | `init` | Register the MCP server for the user, see [Init](#init). It does not answer whether to register. |
+| `--harness <name>[,<name>]` | `init` | Only these harnesses: `claude`, `codex`, `copilot`, `opencode`; may be repeated (default: all found). An unknown name exits 2. |
 | `--full` | `refresh` | Read all issues and comments again. |
 | `--day <YYYY-MM-DD>` | `report` | The UTC day of the report (default: today). |
 | `--dir <dir>` | `setup-wrapper`, `wrapper-status`, `remove-wrapper` | The directory of the wrapper. |
@@ -73,14 +76,27 @@ In the text output, control characters in text from GitHub are replaced by space
 
 ## Init
 
-`pinax init` sets up pinax for one repository. It asks GitHub for the repository, which checks the access, and runs the first sync. Then it offers two things that change files outside pinax:
+`pinax init` sets up pinax for one repository. It is optional: a query [syncs by itself](/refresh). It asks GitHub for the repository, which checks the access, and runs the first sync. Then it offers two things that change files outside pinax:
 
-- the [gh wrapper](/gh-wrapper), as `pinax setup-wrapper` installs it;
-- the [MCP server](/mcp), with `claude mcp add` and `codex mcp add` for those found on `PATH`. For OpenCode it prints the lines to add.
+- the [gh wrapper](/gh-wrapper), as `pinax setup-wrapper` installs it. It is installed once per machine and serves all repositories;
+- the [MCP server](/mcp), with `claude mcp add`, `codex mcp add`, `copilot mcp add` and `opencode mcp add` for those found on `PATH`. OpenCode is registered this way when the help of `opencode mcp add` shows that it takes a local server from its arguments (as 1.19.5 does); else `init` prints the lines to add.
+
+`--harness` limits the registration and the printed lines to the named harnesses. A named one that is not on `PATH` gets its lines printed.
+
+### Scope
+
+| Harness | Without `--global` | With `--global` |
+| --- | --- | --- |
+| Claude Code | `local`: only the project `init` runs in | `--scope user`: all projects |
+| Codex | the user configuration | the same |
+| Copilot CLI | the user configuration | the same |
+| OpenCode | 1.19.5: the user configuration; printed lines are for `opencode.json` of the project | the user configuration (`~/.config/opencode/`) |
+
+With `--global` the registered command has no `--repo`, so the server serves the repository of the directory it starts in, and only a registration for the user counts as present.
 
 On a terminal it asks before each of the two and installs nothing without a yes. Without a terminal, or with `--json`, it asks nothing and prints the commands. `--wrapper` and `--mcp` answer with yes, for scripts.
 
-Running it again is safe: what is installed already stays as it is. A wrapper or a harness call that fails is reported with the commands to run; the sync stays and the exit code is 0. With `--json`, check the `state` of each entry. When `--repo` names another repository than the `origin` of the current directory, the registered server gets `--repo` too. `--account` is used for this run only; `init` prints the `pinax config set` call that keeps it.
+Running it again is safe: what is installed already stays as it is. A wrapper or a harness call that fails is reported with the commands to run; the sync stays and the exit code is 0. With `--json`, check the `state` of each entry. Without `--global`, when `--repo` names another repository than the `origin` of the current directory, the registered server gets `--repo` too. `--account` is used for this run only; `init` prints the `pinax config set` call that keeps it.
 
 ## JSON output
 

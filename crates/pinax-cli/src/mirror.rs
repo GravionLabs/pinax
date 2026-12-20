@@ -111,6 +111,12 @@ enum Verb {
         /// Register the MCP server without asking
         #[arg(long)]
         mcp: bool,
+        /// Register the MCP server for the user, not for this project
+        #[arg(short, long)]
+        global: bool,
+        /// Register only with these harnesses [default: all found]
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "NAME")]
+        harness: Vec<init::Harness>,
     },
     /// Read and change the configuration file
     Config {
@@ -552,6 +558,8 @@ fn answer(command: Verb) -> Result<String, Failure> {
             account,
             wrapper,
             mcp,
+            global,
+            harness,
         } => {
             let options = init::Options {
                 repository: match target.repo {
@@ -562,6 +570,8 @@ fn answer(command: Verb) -> Result<String, Failure> {
                 account: account.account,
                 wrapper,
                 mcp,
+                global,
+                harnesses: harness,
                 json: target.json,
             };
             let done = init::run(&options)?;

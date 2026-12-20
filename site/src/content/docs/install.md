@@ -38,4 +38,8 @@ pinax --version
 - `git`, when you leave out `--repo`: pinax then reads the remote `origin` of the current directory.
 - For the [gh wrapper](/gh-wrapper): `gh`, and `jq` for cached calls with `--jq`.
 
+## Set up
+
+Nothing else is needed: queries sync by themselves. [`pinax init`](/commands#init) is optional and offers two things. The [gh wrapper](/gh-wrapper) is installed once per machine. The [MCP server](/mcp) is registered per [scope](/commands#scope): in Claude Code for one project, or with `pinax init --global` for the user.
+
 Next: [Quick start](/quick-start).
