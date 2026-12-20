@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::account::{Api, Token};
 use super::{Cost, Error, Result};
-use crate::store::{Comment, Issue, IssueRef, State};
+use crate::store::{BlockerState, Comment, Issue, IssueRef, State};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
@@ -80,7 +80,12 @@ impl<'a> Client<'a> {
         )
     }
 
-    pub(super) fn get(&mut self, url: &str, etag: Option<&str>) -> Result<Page> {
+    /// A conditional REST read.
+    fn request(
+        &mut self,
+        url: &str,
+        etag: Option<&str>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut request = self
             .agent
             .get(url)
@@ -91,21 +96,20 @@ impl<'a> Client<'a> {
         }
         self.cost.rest_calls += 1;
         let response = request.call().map_err(|error| transport(url, &error))?;
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        };
-        let status = response.status().as_u16();
-        let etag = header("etag");
-        let next = header("link").and_then(|link| next_link(&link));
-        let interval = header("x-poll-interval").and_then(|value| value.parse().ok());
+        let interval = header(&response, "x-poll-interval").and_then(|value| value.parse().ok());
         self.poll_interval = self.poll_interval.max(interval);
+        Ok(response)
+    }
+
+    /// A conditional read of a list.
+    pub(super) fn get(&mut self, url: &str, etag: Option<&str>) -> Result<Page> {
+        let response = self.request(url, etag)?;
+        let status = response.status().as_u16();
         if status == 304 {
             return Ok(Page::NotModified);
         }
+        let etag = header(&response, "etag");
+        let next = header(&response, "link").and_then(|link| next_link(&link));
         // The next page gets the token too, so it has to be on the same API.
         if let Some(next) = &next
             && !next.starts_with(&format!("{}/", self.api.rest))
@@ -118,6 +122,59 @@ impl<'a> Client<'a> {
             Value::Array(items) => Ok(Page::Modified { items, etag, next }),
             _ => Err(Error::Response(format!("{url} did not return a list"))),
         }
+    }
+
+    /// The state of the issue `blocker`, asked with the `ETag` of `previous`;
+    /// `None` when the token cannot read it, or it is no longer there.
+    pub(super) fn blocker_state(
+        &mut self,
+        blocker: &IssueRef,
+        previous: Option<BlockerState>,
+    ) -> Result<Option<BlockerState>> {
+        let repository = if blocker.repo.contains('/') {
+            blocker.repo.clone()
+        } else {
+            format!("{}/{}", self.owner, blocker.repo)
+        };
+        let url = format!(
+            "{}/repos/{repository}/issues/{}",
+            self.api.rest, blocker.number
+        );
+        let etag = previous.as_ref().and_then(|state| state.etag.as_deref());
+        let response = self.request(&url, etag)?;
+        let status = response.status().as_u16();
+        match status {
+            304 => return Ok(previous),
+            // A redirect leads to a transferred issue or a renamed repository:
+            // a full resync brings the new link.
+            301 | 302 | 307 | 404 | 410 | 451 => return Ok(None),
+            _ => {}
+        }
+        // A spent quota is a failure of the refresh, not a missing permission.
+        let limited = header(&response, "retry-after").is_some()
+            || header(&response, "x-ratelimit-remaining").as_deref() == Some("0");
+        let etag = header(&response, "etag");
+        let issue = match read_json(&url, status, response) {
+            Err(Error::Http {
+                status: 403,
+                message,
+                ..
+            }) if !limited && !message.contains("rate limit") => return Ok(None),
+            answer => answer?,
+        };
+        let incomplete = || Error::Response(format!("{url} did not return an issue"));
+        Ok(Some(BlockerState {
+            state: match issue["state"].as_str().ok_or_else(incomplete)? {
+                "open" => State::Open,
+                _ => State::Closed,
+            },
+            state_reason: issue["state_reason"].as_str().map(str::to_owned),
+            updated_at: issue["updated_at"]
+                .as_str()
+                .ok_or_else(incomplete)?
+                .to_owned(),
+            etag,
+        }))
     }
 
     /// Adds the items of the page `next` and of every page after it.
@@ -274,7 +331,12 @@ impl<'a> Client<'a> {
             created_at: text("createdAt")?,
             updated_at: text("updatedAt")?,
             closed_at: node["closedAt"].as_str().map(str::to_owned),
-            sub_issues: self.links(&sub_issues),
+            // The store keeps sub-issues of repositories of the same owner only.
+            sub_issues: self
+                .links(&sub_issues)
+                .into_iter()
+                .filter(|link| !link.repo.contains('/'))
+                .collect(),
             blocked_by: self.links(&blocked_by),
         })
     }
@@ -315,18 +377,20 @@ impl<'a> Client<'a> {
         Ok(all)
     }
 
-    /// The store keeps links to repositories of the same owner only.
+    /// The linked issues, named as [`IssueRef::repo`] says.
     fn links(&self, nodes: &[Value]) -> Vec<IssueRef> {
         nodes
             .iter()
-            .filter(|node| {
-                node["repository"]["owner"]["login"]
-                    .as_str()
-                    .is_some_and(|owner| owner.eq_ignore_ascii_case(self.owner))
-            })
             .filter_map(|node| {
+                let owner = node["repository"]["owner"]["login"].as_str()?;
+                let name = node["repository"]["name"].as_str()?;
+                let repo = if owner.eq_ignore_ascii_case(self.owner) {
+                    name.to_owned()
+                } else {
+                    format!("{owner}/{name}")
+                };
                 Some(IssueRef {
-                    repo: node["repository"]["name"].as_str()?.to_ascii_lowercase(),
+                    repo: repo.to_ascii_lowercase(),
                     number: node["number"].as_u64()?,
                 })
             })
@@ -359,6 +423,14 @@ pub(super) fn comment(item: &Value) -> Result<Option<Comment>> {
         updated_at: text("updated_at")?,
         body: text("body")?,
     }))
+}
+
+fn header(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 fn issue_fields() -> String {

@@ -4,8 +4,9 @@
 //! [`Answer::as_of`], and a read that decides a write reads GitHub live
 //! (ADR 0001).
 //!
-//! A link into another repository of the same owner is followed into the store
-//! of that repository, when there is one. Without it the linked issue is
+//! A link into another repository is followed into the store of that
+//! repository, when there is one. The state of a blocker there is also read by a
+//! refresh of this repository; the newer of the two wins. Without either it is
 //! unknown, and an unknown blocker counts as open.
 
 mod milestone;
@@ -80,7 +81,7 @@ pub struct ReadyFilter {
 pub struct Blocker {
     /// `owner/repo#n`.
     pub issue: String,
-    /// `None` when no store knows the issue.
+    /// `None` when no store knows the state.
     pub state: Option<State>,
 }
 
@@ -96,7 +97,8 @@ pub struct Blocked {
 pub struct TreeNode {
     /// `owner/repo#n`.
     pub issue: String,
-    /// `None`, as are `level` and `state`, when no store knows the issue.
+    /// `None`, as is `level`, when no store has the issue; `state` is then
+    /// known only for a blocker.
     pub title: Option<String>,
     pub level: Option<String>,
     pub state: Option<State>,
@@ -170,7 +172,10 @@ impl Mirror {
         let mut ready = Vec::new();
         'candidates: for issue in &candidates {
             for blocker in &issue.blocked_by {
-                if !stores.issue(blocker)?.is_some_and(is_completed) {
+                if !stores
+                    .state(blocker)?
+                    .is_some_and(|known| known.is_completed())
+                {
                     continue 'candidates;
                 }
             }
@@ -197,7 +202,7 @@ impl Mirror {
         for issue in &open {
             let mut blockers = Vec::new();
             for reference in &issue.blocked_by {
-                let state = stores.issue(reference)?.map(|blocker| blocker.state);
+                let state = stores.state(reference)?.map(|known| known.state);
                 if state != Some(State::Closed) {
                     blockers.push(Blocker {
                         issue: stores.name(reference),
@@ -259,6 +264,20 @@ impl Mirror {
     }
 }
 
+/// The state of an issue and why it has it.
+struct Known {
+    state: State,
+    reason: Option<String>,
+}
+
+impl Known {
+    /// Closed as completed: only then a blocker no longer holds.
+    fn is_completed(&self) -> bool {
+        self.state == State::Closed
+            && !matches!(self.reason.as_deref(), Some("not_planned" | "duplicate"))
+    }
+}
+
 /// The stores one query reads, each loaded once.
 struct Stores<'a> {
     mirror: &'a Mirror,
@@ -279,49 +298,86 @@ impl<'a> Stores<'a> {
         })
     }
 
+    /// The stored copy of the issue `reference`.
     fn issue(&mut self, reference: &IssueRef) -> Result<Option<&Issue>> {
-        let (host, owner, repo) = self.mirror.names();
-        if reference.repo == repo {
+        if reference.repo == self.mirror.names().2 {
             return Ok(self.own.issues.get(&reference.number));
         }
-        if !self.others.contains_key(&reference.repo) {
-            // Only a store that exists is opened: a query creates none.
-            let snapshot = if self.mirror.has_store(&reference.repo) {
-                Some(
-                    Mirror::open_in(self.mirror.root(), host, owner, &reference.repo)?
-                        .snapshot()?,
-                )
-            } else {
-                None
-            };
-            self.others.insert(reference.repo.clone(), snapshot);
-        }
-        let issue = self
-            .others
-            .get(&reference.repo)
-            .and_then(Option::as_ref)
-            .and_then(|snapshot| snapshot.issues.get(&reference.number));
+        self.load(&reference.repo)?;
+        let issue = other_issue(&self.others, reference);
         if issue.is_some() {
             self.used.insert(reference.repo.clone());
         }
         Ok(issue)
     }
 
+    /// The newest known state of the issue `reference`: of the store of its
+    /// repository, or as the last refresh of this one read it.
+    fn state(&mut self, reference: &IssueRef) -> Result<Option<Known>> {
+        let own = reference.repo == self.mirror.names().2;
+        let issue = if own {
+            self.own.issues.get(&reference.number)
+        } else {
+            self.load(&reference.repo)?;
+            other_issue(&self.others, reference)
+        };
+        let read = self.own.blockers.get(reference);
+        if let Some(read) = read
+            && issue.is_none_or(|issue| issue.updated_at <= read.updated_at)
+        {
+            return Ok(Some(Known {
+                state: read.state,
+                reason: read.state_reason.clone(),
+            }));
+        }
+        let known = issue.map(|issue| Known {
+            state: issue.state,
+            reason: issue.state_reason.clone(),
+        });
+        if !own && known.is_some() {
+            self.used.insert(reference.repo.clone());
+        }
+        Ok(known)
+    }
+
+    /// Loads the store of the repository `repo`, once.
+    fn load(&mut self, repo: &str) -> Result<()> {
+        if self.others.contains_key(repo) {
+            return Ok(());
+        }
+        let (host, owner, _) = self.mirror.names();
+        let (owner, name) = repo.split_once('/').unwrap_or((owner, repo));
+        let root = self.mirror.root();
+        // Only a store that exists is opened: a query creates none.
+        let snapshot = if Mirror::exists_in(root, host, owner, name) {
+            Some(Mirror::open_in(root, host, owner, name)?.snapshot()?)
+        } else {
+            None
+        };
+        self.others.insert(repo.to_owned(), snapshot);
+        Ok(())
+    }
+
     /// `owner/repo#n`.
     fn name(&self, reference: &IssueRef) -> String {
         let (_, owner, _) = self.mirror.names();
-        format!("{owner}/{}#{}", reference.repo, reference.number)
+        if reference.repo.contains('/') {
+            format!("{}#{}", reference.repo, reference.number)
+        } else {
+            format!("{owner}/{}#{}", reference.repo, reference.number)
+        }
     }
 
     fn node(&mut self, reference: &IssueRef, seen: &mut BTreeSet<IssueRef>) -> Result<TreeNode> {
         let name = self.name(reference);
         let first = seen.insert(reference.clone());
+        let state = self.state(reference)?.map(|known| known.state);
         let Some(issue) = self.issue(reference)? else {
             return Ok(TreeNode {
                 issue: name,
                 title: None,
                 level: None,
-                state: None,
+                state,
                 sub_issues: Vec::new(),
             });
         };
@@ -329,7 +385,7 @@ impl<'a> Stores<'a> {
             issue: name,
             title: Some(issue.title.clone()),
             level: issue.level().map(str::to_owned),
-            state: Some(issue.state),
+            state,
             sub_issues: Vec::new(),
         };
         // Links that loop back are not followed again.
@@ -395,6 +451,18 @@ impl<'a> Stores<'a> {
     }
 }
 
+/// The issue `reference` in the loaded stores of other repositories.
+fn other_issue<'a>(
+    others: &'a BTreeMap<String, Option<Snapshot>>,
+    reference: &IssueRef,
+) -> Option<&'a Issue> {
+    others
+        .get(&reference.repo)?
+        .as_ref()?
+        .issues
+        .get(&reference.number)
+}
+
 /// Whether the title or a label names the kind, as in the deliver loop.
 fn is_kind(issue: &Issue, kind: &str) -> bool {
     issue
@@ -418,13 +486,4 @@ fn has_ready_label(issue: &Issue) -> bool {
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case(READY_LABEL))
-}
-
-/// Closed as completed: only then a blocker no longer holds.
-fn is_completed(issue: &Issue) -> bool {
-    issue.state == State::Closed
-        && !matches!(
-            issue.state_reason.as_deref(),
-            Some("not_planned" | "duplicate")
-        )
 }

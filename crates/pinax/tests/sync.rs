@@ -12,7 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
-use pinax::{Comment, Cost, IssueRef, Mirror, Outcome, Refresh, RefreshOptions, State};
+use pinax::{
+    Comment, Cost, IssueRef, Mirror, Outcome, ReadyFilter, Refresh, RefreshOptions, State,
+};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -46,6 +48,8 @@ struct FakeIssue {
     labels: Vec<String>,
     sub_issues: Vec<(String, u64)>,
     blocked_by: Vec<(String, u64)>,
+    /// Closed as not planned otherwise.
+    open: bool,
 }
 
 fn fake_issue(number: u64) -> FakeIssue {
@@ -56,6 +60,7 @@ fn fake_issue(number: u64) -> FakeIssue {
         labels: vec!["a".to_owned(), "b".to_owned()],
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
+        open: false,
     }
 }
 
@@ -100,6 +105,11 @@ struct Data {
     /// Replaces the `Link` header of the events.
     events_link: Option<String>,
     requests: Vec<Request>,
+    /// Issues of other repositories by their route, `owner/repo/issues/n`, with
+    /// the state and its reason; any other one answers 404.
+    elsewhere: BTreeMap<String, (&'static str, Option<&'static str>)>,
+    /// The status and message of every request for one of those.
+    elsewhere_refusal: Option<(u16, &'static str)>,
 }
 
 struct FakeGitHub {
@@ -187,6 +197,8 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
             extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
         }
         (200, items.to_string())
+    } else if !path.contains('?') {
+        single(&data, &path)
     } else {
         (200, listed(&data, &path).to_string())
     };
@@ -219,6 +231,21 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
 fn checksum(text: &str) -> u64 {
     text.bytes()
         .fold(17, |sum, byte| sum.wrapping_mul(31) + u64::from(byte))
+}
+
+/// One issue of another repository.
+fn single(data: &Data, path: &str) -> (u16, String) {
+    if let Some((status, message)) = data.elsewhere_refusal {
+        return (status, json!({ "message": message }).to_string());
+    }
+    match data.elsewhere.get(path.trim_start_matches("/repos/")) {
+        Some((state, reason)) => {
+            let updated_at = "2026-12-01T00:00:00Z";
+            let issue = json!({ "state": state, "state_reason": reason, "updated_at": updated_at });
+            (200, issue.to_string())
+        }
+        None => (404, json!({ "message": "Not Found" }).to_string()),
+    }
 }
 
 fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
@@ -396,8 +423,8 @@ fn node(number: u64, issue: &FakeIssue) -> Value {
         "number": number,
         "title": issue.title,
         "body": issue.body,
-        "state": "CLOSED",
-        "stateReason": "NOT_PLANNED",
+        "state": if issue.open { "OPEN" } else { "CLOSED" },
+        "stateReason": (!issue.open).then_some("NOT_PLANNED"),
         "createdAt": "2026-11-01T00:00:00Z",
         "updatedAt": issue.updated_at,
         "closedAt": "2026-11-02T00:00:00Z",
@@ -570,7 +597,10 @@ fn the_first_refresh_stores_every_issue_with_its_links() -> TestResult {
     assert_eq!(issue.created_at, "2026-11-01T00:00:00Z");
     assert_eq!(issue.closed_at.as_deref(), Some("2026-11-02T00:00:00Z"));
     assert_eq!(issue.sub_issues, [reference("other", 4), reference("r", 3)]);
-    assert_eq!(issue.blocked_by, [reference("r", 1)]);
+    assert_eq!(
+        issue.blocked_by,
+        [reference("r", 1), reference("stranger/r", 5)]
+    );
     Ok(())
 }
 
@@ -1266,5 +1296,104 @@ fn a_refresh_without_a_comment_change_asks_since_the_last_one_and_gets_304() -> 
     assert!(comments.if_none_match.is_some());
     assert_eq!(comments.status, 304);
     assert_eq!(refresh.cost.graphql_points, 0);
+    Ok(())
+}
+
+/// The open issues 1 to 3 of `o/r`, each blocked by one issue elsewhere: 1 by a
+/// completed one, 2 by an open one and 3 by one the token cannot read.
+fn blocked_elsewhere() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        for (number, blocker) in [(1, ("other", 7)), (2, ("Stranger/x", 8)), (3, ("other", 9))] {
+            let issue = data.issues.get_mut(&number).ok_or("no issue")?;
+            issue.open = true;
+            issue.blocked_by = vec![(blocker.0.to_owned(), blocker.1)];
+        }
+        data.elsewhere = BTreeMap::from([
+            ("o/other/issues/7".to_owned(), ("closed", Some("completed"))),
+            ("stranger/x/issues/8".to_owned(), ("open", None)),
+        ]);
+    }
+    Ok(fixture)
+}
+
+fn ready(fixture: &Fixture) -> pinax::Result<Vec<u64>> {
+    let answer = fixture.mirror()?.ready(&ReadyFilter::default())?;
+    Ok(answer.result.iter().map(|issue| issue.number).collect())
+}
+
+/// Each blocked issue with its first blocker and the state of that one.
+fn blockers(fixture: &Fixture) -> pinax::Result<Vec<(u64, String, Option<State>)>> {
+    let answer = fixture.mirror()?.blocked()?;
+    Ok(answer
+        .result
+        .into_iter()
+        .map(|blocked| {
+            let blocker = &blocked.blockers[0];
+            (blocked.issue.number, blocker.issue.clone(), blocker.state)
+        })
+        .collect())
+}
+
+#[test]
+fn a_blocker_in_another_repository_has_its_state_without_a_store_of_it() -> TestResult {
+    let fixture = blocked_elsewhere()?;
+
+    fixture.refresh()?;
+
+    assert_eq!(ready(&fixture)?, [1]);
+    assert_eq!(
+        blockers(&fixture)?,
+        [
+            (2, "stranger/x#8".to_owned(), Some(State::Open)),
+            (3, "o/other#9".to_owned(), None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_blocker_that_closes_later_is_seen_and_an_unchanged_one_answers_304() -> TestResult {
+    let fixture = blocked_elsewhere()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    if let Some(blocker) = fixture
+        .server
+        .data()
+        .elsewhere
+        .get_mut("stranger/x/issues/8")
+    {
+        *blocker = ("closed", Some("completed"));
+    }
+
+    fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    let status = |path: &str| {
+        requests
+            .iter()
+            .find(|request| request.path == path)
+            .map(|request| request.status)
+    };
+    assert_eq!(status("/repos/o/other/issues/7"), Some(304));
+    assert_eq!(status("/repos/stranger/x/issues/8"), Some(200));
+    assert_eq!(ready(&fixture)?, [1, 2]);
+    Ok(())
+}
+
+#[test]
+fn a_blocker_that_is_forbidden_is_unknown_but_a_spent_quota_fails_the_refresh() -> TestResult {
+    let fixture = blocked_elsewhere()?;
+    fixture.refresh()?;
+
+    fixture.server.data().elsewhere_refusal = Some((403, "API rate limit exceeded"));
+    assert!(fixture.refresh().is_err());
+    assert_eq!(ready(&fixture)?, [1]);
+
+    fixture.server.data().elsewhere_refusal =
+        Some((403, "Resource protected by organization SAML enforcement."));
+    fixture.refresh()?;
+    assert_eq!(ready(&fixture)?, [0_u64; 0]);
     Ok(())
 }

@@ -166,7 +166,7 @@
   "$defs": {
     "link": {
       "type": "object",
-      "description": "An issue of a repository of the same owner.",
+      "description": "An issue of this or another repository. `repo` is the name, or owner/name for a blocker of another owner.",
       "required": [
         "repo",
         "number"
