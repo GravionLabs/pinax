@@ -1,5 +1,7 @@
 # pinax
 
+<img src="site/public/favicon.svg" width="96" alt="pinax logo">
+
 A local read mirror of GitHub issues for coding agents.
 
 Agents ask the same questions of GitHub over and over: which issues are ready, what blocks what, what belongs to a milestone. Each question costs API quota. pinax keeps a local copy of the issues of a repository and answers those questions from it, so most reads cost nothing.
