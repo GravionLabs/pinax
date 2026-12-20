@@ -5,6 +5,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.10.1] — 2026-12-20
+
+### Documentation
+- **site**: Add user documentation pages and shorten the README
+
+
+## [0.10.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.10.0 [skip ci]
+
+
 ## [0.9.1] — 2026-12-20
 
 ### Bug Fixes
