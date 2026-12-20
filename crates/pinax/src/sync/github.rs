@@ -1,0 +1,399 @@
+//! The requests to GitHub: conditional REST reads and GraphQL queries.
+//!
+//! GraphQL cost, as GitHub computes it from the connections of a query: a page
+//! of the full sync (100 issues, four connections each) about 4 points, a batch
+//! of 50 changed issues about 2 points, a further page of one connection 1 point.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::account::{Api, Token};
+use super::{Cost, Error, Result};
+use crate::store::{Issue, IssueRef, State};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_LIMIT: u64 = 64 * 1024 * 1024;
+/// Changed issues per GraphQL query.
+const BATCH: usize = 50;
+
+const LABEL: &str = "name";
+const ASSIGNEE: &str = "login";
+const LINK: &str = "number repository { name owner { login } }";
+/// The connections of an issue and the fields of their nodes.
+const CONNECTIONS: [(&str, &str); 4] = [
+    ("labels", LABEL),
+    ("assignees", ASSIGNEE),
+    ("subIssues", LINK),
+    ("blockedBy", LINK),
+];
+
+/// The answer to a conditional REST read.
+pub(super) enum Page {
+    NotModified,
+    Modified {
+        items: Vec<Value>,
+        etag: Option<String>,
+        next: Option<String>,
+    },
+}
+
+pub(super) struct Client<'a> {
+    agent: ureq::Agent,
+    api: Api,
+    token: Token,
+    owner: &'a str,
+    repo: &'a str,
+    pub(super) cost: Cost,
+    /// The longest `X-Poll-Interval` GitHub sent, in seconds.
+    pub(super) poll_interval: Option<u64>,
+}
+
+impl<'a> Client<'a> {
+    pub(super) fn new(api: Api, token: Token, owner: &'a str, repo: &'a str) -> Self {
+        // A redirect is not followed: the token goes to the API of its host only.
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .timeout_global(Some(TIMEOUT))
+            .user_agent(concat!("pinax/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Self {
+            agent,
+            api,
+            token,
+            owner,
+            repo,
+            cost: Cost::default(),
+            poll_interval: None,
+        }
+    }
+
+    /// The URL of `path` below the repository.
+    pub(super) fn repository_url(&self, path: &str) -> String {
+        format!(
+            "{}/repos/{}/{}/{path}",
+            self.api.rest, self.owner, self.repo
+        )
+    }
+
+    pub(super) fn get(&mut self, url: &str, etag: Option<&str>) -> Result<Page> {
+        let mut request = self
+            .agent
+            .get(url)
+            .header("Authorization", format!("Bearer {}", self.token.secret()))
+            .header("Accept", "application/vnd.github+json");
+        if let Some(etag) = etag {
+            request = request.header("If-None-Match", etag);
+        }
+        self.cost.rest_calls += 1;
+        let response = request.call().map_err(|error| transport(url, &error))?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let status = response.status().as_u16();
+        let etag = header("etag");
+        let next = header("link").and_then(|link| next_link(&link));
+        let interval = header("x-poll-interval").and_then(|value| value.parse().ok());
+        self.poll_interval = self.poll_interval.max(interval);
+        if status == 304 {
+            return Ok(Page::NotModified);
+        }
+        // The next page gets the token too, so it has to be on the same API.
+        if let Some(next) = &next
+            && !next.starts_with(&format!("{}/", self.api.rest))
+        {
+            return Err(Error::Response(format!(
+                "the next page of {url} is on another server"
+            )));
+        }
+        match read_json(url, status, response)? {
+            Value::Array(items) => Ok(Page::Modified { items, etag, next }),
+            _ => Err(Error::Response(format!("{url} did not return a list"))),
+        }
+    }
+
+    /// Runs a query; returns its data and errors.
+    fn graphql(&mut self, query: &str, variables: &Value) -> Result<(Value, Vec<Value>)> {
+        let url = self.api.graphql.clone();
+        let request = json!({ "query": query, "variables": variables }).to_string();
+        let response = self
+            .agent
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.token.secret()))
+            .header("Content-Type", "application/json")
+            .send(request)
+            .map_err(|error| transport(&url, &error))?;
+        let status = response.status().as_u16();
+        let mut answer = read_json(&url, status, response)?;
+        let data = answer["data"].take();
+        let errors = match answer["errors"].take() {
+            Value::Array(errors) => errors,
+            _ => Vec::new(),
+        };
+        self.cost.graphql_points += data["rateLimit"]["cost"].as_u64().unwrap_or(0);
+        if !data["repository"].is_object() {
+            return Err(graphql_error(&errors));
+        }
+        Ok((data, errors))
+    }
+
+    /// All issues with their links, and the newest `updatedAt` at the start.
+    pub(super) fn all_issues(&mut self) -> Result<(Vec<Issue>, Option<String>)> {
+        let query = format!(
+            "query($owner: String!, $repo: String!, $after: String) {{
+              rateLimit {{ cost }}
+              repository(owner: $owner, name: $repo) {{
+                newest: issues(first: 1, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                  nodes {{ updatedAt }}
+                }}
+                issues(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+                  nodes {{ {} }}
+                  pageInfo {{ hasNextPage endCursor }}
+                }}
+              }}
+            }}",
+            issue_fields()
+        );
+        let mut issues = Vec::new();
+        let mut newest = None;
+        let mut after: Option<String> = None;
+        loop {
+            let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
+            let (data, errors) = self.graphql(&query, &variables)?;
+            if !errors.is_empty() {
+                return Err(graphql_error(&errors));
+            }
+            let repository = &data["repository"];
+            if after.is_none() {
+                newest = repository["newest"]["nodes"][0]["updatedAt"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            for node in nodes(&repository["issues"])? {
+                issues.push(self.issue(node)?);
+            }
+            after = next_cursor(&repository["issues"]);
+            if after.is_none() {
+                return Ok((issues, newest));
+            }
+        }
+    }
+
+    /// The issues `numbers`; a number GitHub no longer has is left out.
+    pub(super) fn issues(&mut self, numbers: &[u64]) -> Result<Vec<Issue>> {
+        let mut issues = Vec::new();
+        for batch in numbers.chunks(BATCH) {
+            let mut aliases = String::new();
+            for number in batch {
+                // Writing to a String cannot fail.
+                let _ = writeln!(
+                    aliases,
+                    "i{number}: issue(number: {number}) {{ {} }}",
+                    issue_fields()
+                );
+            }
+            let query = format!(
+                "query($owner: String!, $repo: String!) {{
+                  rateLimit {{ cost }}
+                  repository(owner: $owner, name: $repo) {{ {aliases} }}
+                }}"
+            );
+            let variables = json!({ "owner": self.owner, "repo": self.repo });
+            let (data, errors) = self.graphql(&query, &variables)?;
+            if errors.iter().any(|error| error["type"] != "NOT_FOUND") {
+                return Err(graphql_error(&errors));
+            }
+            for number in batch {
+                let node = &data["repository"][format!("i{number}")];
+                if node.is_object() {
+                    issues.push(self.issue(node)?);
+                }
+            }
+        }
+        Ok(issues)
+    }
+
+    fn issue(&mut self, node: &Value) -> Result<Issue> {
+        let number = node["number"]
+            .as_u64()
+            .ok_or_else(|| Error::Response("an issue without a number".to_owned()))?;
+        let text = |field: &str| {
+            node[field]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Response(format!("issue {number} has no {field}")))
+        };
+        let [labels, assignees, sub_issues, blocked_by] = CONNECTIONS;
+        let labels = self.connection(node, number, labels)?;
+        let assignees = self.connection(node, number, assignees)?;
+        let sub_issues = self.connection(node, number, sub_issues)?;
+        let blocked_by = self.connection(node, number, blocked_by)?;
+        Ok(Issue {
+            number,
+            title: text("title")?,
+            body: text("body")?,
+            author: node["author"]["login"].as_str().map(str::to_owned),
+            state: if text("state")? == "OPEN" {
+                State::Open
+            } else {
+                State::Closed
+            },
+            state_reason: node["stateReason"].as_str().map(str::to_ascii_lowercase),
+            milestone: node["milestone"]["title"].as_str().map(str::to_owned),
+            labels: names(&labels, LABEL),
+            assignees: names(&assignees, ASSIGNEE),
+            created_at: text("createdAt")?,
+            updated_at: text("updatedAt")?,
+            closed_at: node["closedAt"].as_str().map(str::to_owned),
+            sub_issues: self.links(&sub_issues),
+            blocked_by: self.links(&blocked_by),
+        })
+    }
+
+    /// Every node of a connection of the issue, reading further pages.
+    fn connection(
+        &mut self,
+        issue: &Value,
+        number: u64,
+        (name, fields): (&str, &str),
+    ) -> Result<Vec<Value>> {
+        let mut all = nodes(&issue[name])?.clone();
+        let mut after = next_cursor(&issue[name]);
+        while let Some(cursor) = after {
+            let query = format!(
+                "query($owner: String!, $repo: String!, $number: Int!, $after: String!) {{
+                  rateLimit {{ cost }}
+                  repository(owner: $owner, name: $repo) {{
+                    issue(number: $number) {{
+                      page: {name}(first: 100, after: $after) {{
+                        nodes {{ {fields} }} pageInfo {{ hasNextPage endCursor }}
+                      }}
+                    }}
+                  }}
+                }}"
+            );
+            let variables = json!({
+                "owner": self.owner, "repo": self.repo, "number": number, "after": cursor,
+            });
+            let (data, errors) = self.graphql(&query, &variables)?;
+            if !errors.is_empty() {
+                return Err(graphql_error(&errors));
+            }
+            let page = &data["repository"]["issue"]["page"];
+            all.extend(nodes(page)?.iter().cloned());
+            after = next_cursor(page);
+        }
+        Ok(all)
+    }
+
+    /// The store keeps links to repositories of the same owner only.
+    fn links(&self, nodes: &[Value]) -> Vec<IssueRef> {
+        nodes
+            .iter()
+            .filter(|node| {
+                node["repository"]["owner"]["login"]
+                    .as_str()
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(self.owner))
+            })
+            .filter_map(|node| {
+                Some(IssueRef {
+                    repo: node["repository"]["name"].as_str()?.to_ascii_lowercase(),
+                    number: node["number"].as_u64()?,
+                })
+            })
+            .collect()
+    }
+}
+
+fn issue_fields() -> String {
+    let mut fields = "number title body state stateReason createdAt updatedAt closedAt
+        author { login } milestone { title }"
+        .to_owned();
+    for (name, node) in CONNECTIONS {
+        // GitHub allows 10 assignees.
+        let size = if name == "assignees" { 20 } else { 100 };
+        let _ = write!(
+            fields,
+            " {name}(first: {size}) {{ nodes {{ {node} }} pageInfo {{ hasNextPage endCursor }} }}"
+        );
+    }
+    fields
+}
+
+fn nodes(connection: &Value) -> Result<&Vec<Value>> {
+    connection["nodes"]
+        .as_array()
+        .ok_or_else(|| Error::Response("a list is missing in the GraphQL answer".to_owned()))
+}
+
+fn next_cursor(connection: &Value) -> Option<String> {
+    let page = &connection["pageInfo"];
+    (page["hasNextPage"] == true)
+        .then(|| page["endCursor"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+fn names(nodes: &[Value], field: &str) -> Vec<String> {
+    nodes
+        .iter()
+        .filter_map(|node| node[field].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The `rel="next"` URL of a `Link` header.
+fn next_link(header: &str) -> Option<String> {
+    header.split(',').find_map(|link| {
+        let (url, parameters) = link.split_once(';')?;
+        parameters.contains("rel=\"next\"").then(|| {
+            url.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_owned()
+        })
+    })
+}
+
+fn transport(url: &str, error: &ureq::Error) -> Error {
+    Error::Transport {
+        url: url.to_owned(),
+        reason: error.to_string(),
+    }
+}
+
+fn read_json(url: &str, status: u16, response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+    let body = response
+        .into_body()
+        .with_config()
+        .limit(BODY_LIMIT)
+        .read_to_string()
+        .map_err(|error| transport(url, &error))?;
+    let json: std::result::Result<Value, _> = serde_json::from_str(&body);
+    if status != 200 {
+        let message = json
+            .ok()
+            .and_then(|json| json["message"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        return Err(Error::Http {
+            status,
+            url: url.to_owned(),
+            message,
+        });
+    }
+    json.map_err(|error| Error::Response(format!("{url} did not return JSON: {error}")))
+}
+
+fn graphql_error(errors: &[Value]) -> Error {
+    let messages: Vec<_> = errors
+        .iter()
+        .filter_map(|error| error["message"].as_str())
+        .collect();
+    Error::Response(format!("GraphQL: {}", messages.join("; ")))
+}

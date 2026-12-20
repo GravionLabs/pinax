@@ -15,7 +15,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One entry per schema version: entry `n` migrates version `n` to `n + 1`.
 /// A released entry never changes; a schema change appends a new one.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE issue (
         number       INTEGER PRIMARY KEY,
         title        TEXT NOT NULL,
@@ -63,7 +64,16 @@ const MIGRATIONS: &[&str] = &["
         url  TEXT PRIMARY KEY,
         etag TEXT NOT NULL
     );
-"];
+",
+    "
+    CREATE TABLE refresh_state (
+        id            INTEGER PRIMARY KEY CHECK (id = 1),
+        last_refresh  INTEGER,
+        poll_interval INTEGER,
+        last_event_id INTEGER
+    );
+",
+];
 
 /// Why the store could not be opened, read or written.
 #[derive(Debug)]
@@ -176,10 +186,33 @@ pub struct SyncState {
     pub last_full_resync: Option<String>,
 }
 
+/// What a refresh remembers beside the [`SyncState`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RefreshState {
+    /// Seconds since the Unix epoch.
+    pub(crate) last_refresh: Option<u64>,
+    /// Seconds GitHub asked to wait between requests.
+    pub(crate) poll_interval: Option<u64>,
+    pub(crate) last_event_id: Option<u64>,
+}
+
+/// What a refresh writes, all or nothing.
+#[derive(Debug)]
+pub(crate) struct Update {
+    pub(crate) issues: Vec<Issue>,
+    /// `issues` are all there are: every other copy is removed.
+    pub(crate) replace_all: bool,
+    pub(crate) state: SyncState,
+    pub(crate) refresh: RefreshState,
+}
+
 /// The local copy of one repository.
 #[derive(Debug)]
 pub struct Mirror {
     connection: Connection,
+    root: PathBuf,
+    host: String,
+    owner: String,
     repo: String,
     path: PathBuf,
 }
@@ -207,7 +240,7 @@ impl Mirror {
         let host = path_segment(host)?;
         let owner = path_segment(owner)?;
         let repo = path_segment(repo)?;
-        let directory = root.join(host).join(owner).join(&repo);
+        let directory = root.join(&host).join(&owner).join(&repo);
         fs::create_dir_all(&directory)?;
         let path = directory.join(DATABASE_FILE);
         create_private(&path)?;
@@ -221,6 +254,9 @@ impl Mirror {
         migrate(&mut connection)?;
         Ok(Self {
             connection,
+            root: root.to_owned(),
+            host,
+            owner,
             repo,
             path,
         })
@@ -239,58 +275,9 @@ impl Mirror {
     ///
     /// Fails when the database cannot be written.
     pub fn write_issue(&mut self, issue: &Issue) -> Result<()> {
-        let number = sql_number(issue.number)?;
         let repo = self.repo.clone();
         let transaction = self.write_transaction()?;
-        // The cascade removes the labels and assignees of the earlier copy.
-        transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
-        transaction.execute(
-            "INSERT INTO issue (number, title, level, body, author, state, state_reason,
-                 milestone, created_at, updated_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                number,
-                issue.title,
-                issue.level(),
-                issue.body,
-                issue.author,
-                match issue.state {
-                    State::Open => "open",
-                    State::Closed => "closed",
-                },
-                issue.state_reason,
-                issue.milestone,
-                issue.created_at,
-                issue.updated_at,
-                issue.closed_at,
-            ],
-        )?;
-        for label in &issue.labels {
-            transaction.execute(
-                "INSERT OR IGNORE INTO issue_label (number, name) VALUES (?1, ?2)",
-                params![number, label],
-            )?;
-        }
-        for login in &issue.assignees {
-            transaction.execute(
-                "INSERT OR IGNORE INTO issue_assignee (number, login) VALUES (?1, ?2)",
-                params![number, login],
-            )?;
-        }
-        write_links(
-            &transaction,
-            "DELETE FROM sub_issue WHERE parent_repo = ?1 AND parent_number = ?2",
-            "INSERT OR IGNORE INTO sub_issue VALUES (?1, ?2, ?3, ?4)",
-            (&repo, number),
-            &issue.sub_issues,
-        )?;
-        write_links(
-            &transaction,
-            "DELETE FROM blocked_by WHERE repo = ?1 AND number = ?2",
-            "INSERT OR IGNORE INTO blocked_by VALUES (?1, ?2, ?3, ?4)",
-            (&repo, number),
-            &issue.blocked_by,
-        )?;
+        insert_issue(&transaction, &repo, issue)?;
         Ok(transaction.commit()?)
     }
 
@@ -368,14 +355,7 @@ impl Mirror {
     /// Fails when the database cannot be written.
     pub fn write_sync_state(&mut self, state: &SyncState) -> Result<()> {
         let transaction = self.write_transaction()?;
-        transaction.execute(
-            "INSERT OR REPLACE INTO sync_state (id, since, last_full_resync) VALUES (1, ?1, ?2)",
-            params![state.since, state.last_full_resync],
-        )?;
-        transaction.execute("DELETE FROM etag", [])?;
-        for (url, etag) in &state.etags {
-            transaction.execute("INSERT INTO etag (url, etag) VALUES (?1, ?2)", [url, etag])?;
-        }
+        replace_sync_state(&transaction, state)?;
         Ok(transaction.commit()?)
     }
 
@@ -405,6 +385,75 @@ impl Mirror {
         })
     }
 
+    /// The state directory, and the names of the repository in lower case.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn names(&self) -> (&str, &str, &str) {
+        (&self.host, &self.owner, &self.repo)
+    }
+
+    pub(crate) fn refresh_state(&self) -> Result<RefreshState> {
+        let number = |row: &rusqlite::Row<'_>, column| {
+            let value: Option<i64> = row.get(column)?;
+            Ok::<_, rusqlite::Error>(value.map(i64::unsigned_abs))
+        };
+        let state = self
+            .connection
+            .query_row(
+                "SELECT last_refresh, poll_interval, last_event_id
+                 FROM refresh_state WHERE id = 1",
+                [],
+                |row| {
+                    Ok(RefreshState {
+                        last_refresh: number(row, 0)?,
+                        poll_interval: number(row, 1)?,
+                        last_event_id: number(row, 2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(state.unwrap_or_default())
+    }
+
+    /// The `updated_at` of the stored copy of issue `number`.
+    pub(crate) fn updated_at(&self, number: u64) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT updated_at FROM issue WHERE number = ?1",
+                [sql_number(number)?],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn apply(&mut self, update: &Update) -> Result<()> {
+        let repo = self.repo.clone();
+        let transaction = self.write_transaction()?;
+        if update.replace_all {
+            transaction.execute("DELETE FROM issue", [])?;
+            transaction.execute("DELETE FROM sub_issue WHERE parent_repo = ?1", [&repo])?;
+            transaction.execute("DELETE FROM blocked_by WHERE repo = ?1", [&repo])?;
+        }
+        for issue in &update.issues {
+            insert_issue(&transaction, &repo, issue)?;
+        }
+        replace_sync_state(&transaction, &update.state)?;
+        let number = |value: Option<u64>| value.map(sql_number).transpose();
+        transaction.execute(
+            "INSERT OR REPLACE INTO refresh_state (id, last_refresh, poll_interval, last_event_id)
+             VALUES (1, ?1, ?2, ?3)",
+            params![
+                number(update.refresh.last_refresh)?,
+                number(update.refresh.poll_interval)?,
+                number(update.refresh.last_event_id)?,
+            ],
+        )?;
+        Ok(transaction.commit()?)
+    }
+
     /// Takes the write lock at once: the busy timeout does not cover a later
     /// upgrade from reading to writing.
     fn write_transaction(&mut self) -> Result<Transaction<'_>> {
@@ -412,6 +461,73 @@ impl Mirror {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+/// Stores `issue` of the repository `repo` in place of an earlier copy.
+fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Result<()> {
+    let number = sql_number(issue.number)?;
+    // The cascade removes the labels and assignees of the earlier copy.
+    transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
+    transaction.execute(
+        "INSERT INTO issue (number, title, level, body, author, state, state_reason,
+             milestone, created_at, updated_at, closed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            number,
+            issue.title,
+            issue.level(),
+            issue.body,
+            issue.author,
+            match issue.state {
+                State::Open => "open",
+                State::Closed => "closed",
+            },
+            issue.state_reason,
+            issue.milestone,
+            issue.created_at,
+            issue.updated_at,
+            issue.closed_at,
+        ],
+    )?;
+    for label in &issue.labels {
+        transaction.execute(
+            "INSERT OR IGNORE INTO issue_label (number, name) VALUES (?1, ?2)",
+            params![number, label],
+        )?;
+    }
+    for login in &issue.assignees {
+        transaction.execute(
+            "INSERT OR IGNORE INTO issue_assignee (number, login) VALUES (?1, ?2)",
+            params![number, login],
+        )?;
+    }
+    write_links(
+        transaction,
+        "DELETE FROM sub_issue WHERE parent_repo = ?1 AND parent_number = ?2",
+        "INSERT OR IGNORE INTO sub_issue VALUES (?1, ?2, ?3, ?4)",
+        (repo, number),
+        &issue.sub_issues,
+    )?;
+    write_links(
+        transaction,
+        "DELETE FROM blocked_by WHERE repo = ?1 AND number = ?2",
+        "INSERT OR IGNORE INTO blocked_by VALUES (?1, ?2, ?3, ?4)",
+        (repo, number),
+        &issue.blocked_by,
+    )?;
+    Ok(())
+}
+
+fn replace_sync_state(transaction: &Transaction<'_>, state: &SyncState) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO sync_state (id, since, last_full_resync) VALUES (1, ?1, ?2)",
+        params![state.since, state.last_full_resync],
+    )?;
+    transaction.execute("DELETE FROM etag", [])?;
+    for (url, etag) in &state.etags {
+        transaction.execute("INSERT INTO etag (url, etag) VALUES (?1, ?2)", [url, etag])?;
+    }
+    Ok(())
 }
 
 /// Replaces the links that start at the issue `from`.

@@ -1,0 +1,463 @@
+//! Brings the store up to date with as little API quota as possible (ADR 0001).
+//!
+//! A refresh asks for the issues changed since the watermark and for the issue
+//! events, both with their `ETag`: a `304` costs no quota. The events name the
+//! changes that do not bump `updatedAt` (sub-issues, blockers). Once a day all
+//! issues are read again, which also covers what neither request reports
+//! (deletions, transfers, renamed labels and milestones).
+
+mod account;
+mod github;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
+
+use serde_json::Value;
+
+pub use account::{Api, Environment, System, Token};
+use github::{Client, Page};
+
+use crate::store::{self, Mirror, RefreshState, SyncState, Update};
+
+const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
+const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
+/// More new events than this many pages of 100 are caught up by a full resync.
+const EVENT_PAGES: usize = 10;
+
+/// How [`Mirror::refresh`] behaves.
+#[derive(Debug, Clone)]
+pub struct RefreshOptions {
+    /// The `gh` account to use (`--account`).
+    pub account: Option<String>,
+    /// Read all issues again.
+    pub full: bool,
+    /// Ask GitHub although the last refresh is younger than `min_age`.
+    pub force: bool,
+    /// N of the ADR.
+    pub min_age: Duration,
+}
+
+impl Default for RefreshOptions {
+    fn default() -> Self {
+        Self {
+            account: None,
+            full: false,
+            force: false,
+            min_age: DEFAULT_MIN_AGE,
+        }
+    }
+}
+
+/// The quota a refresh used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cost {
+    /// REST requests, including those answered with `304`.
+    pub rest_calls: u64,
+    pub graphql_points: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The last refresh is recent enough; nothing was asked.
+    Skipped,
+    /// Only what changed was read.
+    Incremental,
+    /// All issues were read.
+    Full,
+}
+
+/// What a refresh did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refresh {
+    pub outcome: Outcome,
+    pub cost: Cost,
+}
+
+/// Why a refresh failed. The store is then unchanged.
+#[derive(Debug)]
+pub enum Error {
+    Store(store::Error),
+    /// The configuration file cannot be read.
+    Config {
+        path: PathBuf,
+        reason: String,
+    },
+    /// `gh` has no token for the named account.
+    Account {
+        host: String,
+        name: String,
+        reason: String,
+    },
+    /// No source has a token for the host.
+    NoToken {
+        host: String,
+        reason: String,
+    },
+    /// GitHub refused a request.
+    Http {
+        status: u16,
+        url: String,
+        message: String,
+    },
+    /// GitHub could not be reached.
+    Transport {
+        url: String,
+        reason: String,
+    },
+    /// GitHub answered with something unexpected.
+    Response(String),
+    /// The cost log cannot be written.
+    Log(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => error.fmt(f),
+            Self::Config { path, reason } => {
+                write!(f, "configuration {}: {reason}", path.display())
+            }
+            Self::Account { host, name, reason } => {
+                write!(f, "no token for the account {name:?} on {host}: {reason}")
+            }
+            Self::NoToken { host, reason } => write!(f, "no token for {host}: {reason}"),
+            Self::Http {
+                status,
+                url,
+                message,
+            } => write!(f, "{url} answered {status} {message}"),
+            Self::Transport { url, reason } => write!(f, "{url}: {reason}"),
+            Self::Response(reason) => f.write_str(reason),
+            Self::Log(error) => write!(f, "cost log: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Log(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<store::Error> for Error {
+    fn from(error: store::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Mirror {
+    /// Brings the store up to date with GitHub and appends the cost to
+    /// `refresh/<UTC day>.tsv` in the state directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a token, when GitHub cannot be reached or refuses a
+    /// request, and when the store or the log cannot be written. The store is
+    /// then unchanged.
+    pub fn refresh(&mut self, options: &RefreshOptions) -> Result<Refresh> {
+        self.refresh_in(&System, options)
+    }
+
+    /// Like [`Mirror::refresh`], in `environment` instead of this process.
+    ///
+    /// # Errors
+    ///
+    /// See [`Mirror::refresh`].
+    pub fn refresh_in(
+        &mut self,
+        environment: &dyn Environment,
+        options: &RefreshOptions,
+    ) -> Result<Refresh> {
+        let now = environment.now();
+        let refresh = self.refresh_state()?;
+        if !options.force && !options.full && is_recent(&refresh, now, options.min_age) {
+            return Ok(Refresh {
+                outcome: Outcome::Skipped,
+                cost: Cost::default(),
+            });
+        }
+
+        let (host, owner, repo) = self.names();
+        let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
+        let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
+        let mut client = Client::new(environment.api(&host), token, &owner, &repo);
+        let fetched = self.fetch(&mut client, options.full, now);
+        // A failed refresh used quota too; its own error matters more.
+        let logged = self.log_cost(client.cost, now);
+        let (outcome, mut update) = fetched?;
+        logged.map_err(Error::Log)?;
+
+        update.refresh.last_refresh = Some(unix_seconds(now));
+        update.refresh.poll_interval = client.poll_interval;
+        self.apply(&update)?;
+        Ok(Refresh {
+            outcome,
+            cost: client.cost,
+        })
+    }
+
+    /// Reads what changed; writes nothing.
+    fn fetch(
+        &self,
+        client: &mut Client<'_>,
+        full: bool,
+        now: SystemTime,
+    ) -> Result<(Outcome, Update)> {
+        let state = self.sync_state()?;
+        let mut refresh = self.refresh_state()?;
+        let full = full || is_full_resync_due(state.last_full_resync.as_deref(), now);
+        let mut etags = BTreeMap::new();
+
+        // Before the issues, so that a change in between is seen next time.
+        let events = read_events(client, &state, refresh.last_event_id, full, &mut etags)?;
+        refresh.last_event_id = events.last_id;
+
+        if full || !events.complete {
+            let (issues, newest) = client.all_issues()?;
+            let update = Update {
+                issues,
+                replace_all: true,
+                state: SyncState {
+                    since: newest,
+                    etags,
+                    last_full_resync: Some(rfc3339(now)),
+                },
+                refresh,
+            };
+            return Ok((Outcome::Full, update));
+        }
+
+        let mut numbers = events.numbers;
+        let since = self.read_changed(client, &state, &mut numbers, &mut etags)?;
+        let numbers: Vec<u64> = numbers.into_iter().collect();
+        let update = Update {
+            issues: client.issues(&numbers)?,
+            replace_all: false,
+            state: SyncState {
+                since,
+                etags,
+                last_full_resync: state.last_full_resync,
+            },
+            refresh,
+        };
+        Ok((Outcome::Incremental, update))
+    }
+
+    /// Adds the issues listed since the watermark that differ from their copy,
+    /// and returns the new watermark.
+    fn read_changed(
+        &self,
+        client: &mut Client<'_>,
+        state: &SyncState,
+        numbers: &mut BTreeSet<u64>,
+        etags: &mut BTreeMap<String, String>,
+    ) -> Result<Option<String>> {
+        // Newest first: any change shows on the first page, which has the ETag.
+        let mut path = "issues?state=all&sort=updated&direction=desc&per_page=100".to_owned();
+        if let Some(since) = &state.since {
+            path.push_str("&since=");
+            path.push_str(since);
+        }
+        let url = client.repository_url(&path);
+        let stored = state.etags.get(&url);
+        let mut since = state.since.clone();
+        let (mut items, etag, mut next) = match client.get(&url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok(since);
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
+        while let Some(page) = next {
+            let Page::Modified {
+                items: more,
+                next: following,
+                ..
+            } = client.get(&page, None)?
+            else {
+                return Err(Error::Response(format!("{page} answered 304 unasked")));
+            };
+            items.extend(more);
+            next = following;
+        }
+        for item in items.iter().filter(|item| !is_pull_request(item)) {
+            let (Some(number), Some(updated_at)) =
+                (item["number"].as_u64(), item["updated_at"].as_str())
+            else {
+                return Err(Error::Response(format!("{url} listed an incomplete issue")));
+            };
+            if self.updated_at(number)?.as_deref() != Some(updated_at) {
+                numbers.insert(number);
+            }
+            if since.as_deref().is_none_or(|since| since < updated_at) {
+                since = Some(updated_at.to_owned());
+            }
+        }
+        // An ETag belongs to one URL: a moved watermark asks another one.
+        if since == state.since {
+            etags.extend(etag.map(|etag| (url, etag)));
+        }
+        Ok(since)
+    }
+
+    fn log_cost(&self, cost: Cost, now: SystemTime) -> io::Result<()> {
+        if cost == Cost::default() {
+            return Ok(());
+        }
+        let (host, owner, repo) = self.names();
+        let directory = self.root().join("refresh");
+        fs::create_dir_all(&directory)?;
+        let time = rfc3339(now);
+        let line = format!(
+            "{time}\t{host}/{owner}/{repo}\t{}\t{}\n",
+            cost.rest_calls, cost.graphql_points
+        );
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(directory.join(format!("{}.tsv", &time[..10])))?
+            .write_all(line.as_bytes())
+    }
+}
+
+struct Events {
+    /// The issues the new events name.
+    numbers: BTreeSet<u64>,
+    last_id: Option<u64>,
+    /// Whether every event since the last refresh was read.
+    complete: bool,
+}
+
+/// Reads the events newer than `last_id`; for a full resync only the first
+/// page, to know where the next refresh stops.
+fn read_events(
+    client: &mut Client<'_>,
+    state: &SyncState,
+    last_id: Option<u64>,
+    full: bool,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Events> {
+    let url = client.repository_url("issues/events?per_page=100");
+    let stored = state.etags.get(&url);
+    let mut events = Events {
+        numbers: BTreeSet::new(),
+        last_id,
+        complete: true,
+    };
+    let mut page = client.get(&url, stored.map(String::as_str))?;
+    if matches!(page, Page::NotModified) {
+        etags.extend(stored.map(|etag| (url, etag.clone())));
+        return Ok(events);
+    }
+    for count in 1.. {
+        let Page::Modified { items, etag, next } = page else {
+            return Err(Error::Response("events answered 304 unasked".to_owned()));
+        };
+        if count == 1 {
+            etags.extend(etag.map(|etag| (url.clone(), etag)));
+        }
+        let mut reached = false;
+        for event in &items {
+            let id = event["id"]
+                .as_u64()
+                .ok_or_else(|| Error::Response("an event without an id".to_owned()))?;
+            if last_id.is_some_and(|last| id <= last) {
+                reached = true;
+                continue;
+            }
+            events.last_id = events.last_id.max(Some(id));
+            let issue = &event["issue"];
+            if !is_pull_request(issue) {
+                events.numbers.extend(issue["number"].as_u64());
+            }
+        }
+        match next {
+            Some(next) if !reached && !full && count < EVENT_PAGES => {
+                page = client.get(&next, None)?;
+            }
+            next => {
+                events.complete = reached || next.is_none();
+                break;
+            }
+        }
+    }
+    Ok(events)
+}
+
+fn is_pull_request(issue: &Value) -> bool {
+    !issue["pull_request"].is_null()
+}
+
+fn is_recent(refresh: &RefreshState, now: SystemTime, min_age: Duration) -> bool {
+    let wait = min_age.as_secs().max(refresh.poll_interval.unwrap_or(0));
+    // A time in the future is a clock that was set back: ask again.
+    refresh
+        .last_refresh
+        .and_then(|last| unix_seconds(now).checked_sub(last))
+        .is_some_and(|age| age < wait)
+}
+
+fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    let oldest = rfc3339(now.checked_sub(FULL_RESYNC_AFTER).unwrap_or(UNIX_EPOCH));
+    // Timestamps of one format sort as text.
+    last <= oldest.as_str() || last > rfc3339(now).as_str()
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`, the form GitHub uses.
+fn rfc3339(time: SystemTime) -> String {
+    let seconds = unix_seconds(time);
+    let (day, second) = (seconds / 86_400, seconds % 86_400);
+    // The civil date from the day number, in eras of 400 years that start on
+    // March 1 (H. Hinnant, "chrono-Compatible Low-Level Date Algorithms").
+    let shifted = day + 719_468;
+    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second / 3600,
+        second / 60 % 60,
+        second % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_are_utc_in_the_form_of_github() {
+        let at = |seconds| rfc3339(UNIX_EPOCH + Duration::from_secs(seconds));
+
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(951_827_696), "2000-02-29T12:34:56Z");
+        assert_eq!(at(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
+}
