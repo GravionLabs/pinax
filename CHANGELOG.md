@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.11.1] — 2026-12-20
+
+### Documentation
+- **brand**: The tree icon as logo and favicon of pinax
+
+
 ## [0.11.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.11.0 [skip ci]
+
 
 ### Features
 - **cli**: Add pinax init and pinax config
