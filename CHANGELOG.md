@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.15.0] — 2026-12-20
+
+### Features
+- **cli**: Pinax init --global and --harness, with Copilot
+
+
 ## [0.14.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.14.0 [skip ci]
+
 
 ### Features
 - **sync**: Mirror the milestones of a repository
