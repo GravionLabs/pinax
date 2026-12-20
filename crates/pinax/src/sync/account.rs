@@ -149,30 +149,26 @@ fn config_directory() -> Option<PathBuf> {
 }
 
 /// The token for `owner` on `host`, both in lower case. In this order: the
-/// account the caller names, the account of the configuration file, the token
-/// variable of the host, the active `gh` account of the host.
+/// account the caller names, the token variable of the host, the account of the
+/// configuration file, the active `gh` account of the host.
 pub(super) fn token(
     environment: &dyn Environment,
     account: Option<&str>,
     host: &str,
     owner: &str,
 ) -> Result<Token> {
-    let account = match account {
-        Some(name) => Some(name.to_owned()),
-        None => match environment.config_file() {
-            Some(file) => configured_account(&file, host, owner)?,
-            None => None,
-        },
-    };
-    if let Some(name) = account {
-        // A named account that is unknown is an error, never another account.
-        return environment
+    // A named account that is unknown is an error, never another account.
+    let of_account = |name: String| {
+        environment
             .gh_token(host, Some(&name))
             .map_err(|reason| Error::Account {
                 host: host.to_owned(),
                 name,
                 reason,
-            });
+            })
+    };
+    if let Some(name) = account {
+        return of_account(name.to_owned());
     }
     let variables: &[&str] = if host == GITHUB {
         &["GH_TOKEN", "GITHUB_TOKEN"]
@@ -185,6 +181,11 @@ pub(super) fn token(
         .find(|value| !value.is_empty());
     if let Some(value) = from_variable {
         return Ok(Token(value));
+    }
+    if let Some(file) = environment.config_file()
+        && let Some(name) = configured_account(&file, host, owner)?
+    {
+        return of_account(name);
     }
     environment
         .gh_token(host, None)

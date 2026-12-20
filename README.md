@@ -33,6 +33,10 @@ pinax show 12 --json  # one issue as JSON
 pinax config set max-age 60  # settings, without editing config.toml
 ```
 
+## Accounts
+
+The token of a refresh comes from the first of these: `--account`, the token variable of the host (`GH_TOKEN` or `GITHUB_TOKEN` for github.com, `GH_ENTERPRISE_TOKEN` for a GitHub Enterprise Server host), the account of the [configuration file](https://gravionlabs.github.io/pinax/configuration), the active `gh` account.
+
 ## Documentation
 
 The [documentation](https://gravionlabs.github.io/pinax/) has the rest:

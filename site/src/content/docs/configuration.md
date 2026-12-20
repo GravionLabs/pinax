@@ -8,8 +8,8 @@ description: Which token pinax uses, the configuration file and the files pinax 
 The token of a refresh comes from the first of these:
 
 1. The account the caller names (`--account`).
-2. The account of the configuration file.
-3. `GH_TOKEN` or `GITHUB_TOKEN` for github.com, `GH_ENTERPRISE_TOKEN` for a GitHub Enterprise Server host.
+2. `GH_TOKEN` or `GITHUB_TOKEN` for github.com, `GH_ENTERPRISE_TOKEN` for a GitHub Enterprise Server host.
+3. The account of the configuration file.
 4. The active `gh` account of the host.
 
 The token of a named account is read with `gh auth token` on each run and never stored. An unknown account is an error; pinax does not fall back to another one. A token of one host is never sent to another.
