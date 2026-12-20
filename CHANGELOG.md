@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.8.0] — 2026-12-20
+
+### Features
+- **cli**: Pinax refresh, status and the queries with JSON output
+
+
 ## [0.7.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.7.0 [skip ci]
+
 
 ### Features
 - **sync**: Mirror all issue comments
