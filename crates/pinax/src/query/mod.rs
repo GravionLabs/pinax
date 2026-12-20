@@ -1,0 +1,400 @@
+//! The questions agents ask, answered from the store without a request to GitHub.
+//!
+//! An answer may be stale: each carries the age of its data in
+//! [`Answer::as_of`], and a read that decides a write reads GitHub live
+//! (ADR 0001).
+//!
+//! A link into another repository of the same owner is followed into the store
+//! of that repository, when there is one. Without it the linked issue is
+//! unknown, and an unknown blocker counts as open.
+
+mod milestone;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::store::{Issue, IssueRef, Mirror, Result, Snapshot, State};
+use crate::sync::rfc3339;
+
+/// Labels that hold an issue back, as in the deliver loop.
+const HOLD_LABELS: [&str; 4] = [
+    "needs-decision",
+    "needs-refinement",
+    "interactive",
+    "release-test",
+];
+/// Any label `decision:<type>` holds an issue back, in any case.
+const DECISION_PREFIX: &str = "decision:";
+const READY_LABEL: &str = "ready";
+
+/// An answer and the age of the data it is based on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Answer<T> {
+    /// When the oldest store the answer read was last refreshed, as RFC 3339;
+    /// `None` when one of them was never refreshed.
+    pub as_of: Option<String>,
+    pub result: T,
+}
+
+/// An issue of this repository, without its text and links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueSummary {
+    pub number: u64,
+    pub title: String,
+    /// The level of a `[Level] …` title.
+    pub level: Option<String>,
+    pub state: State,
+    pub labels: Vec<String>,
+    pub milestone: Option<String>,
+}
+
+impl From<&Issue> for IssueSummary {
+    fn from(issue: &Issue) -> Self {
+        Self {
+            number: issue.number,
+            title: issue.title.clone(),
+            level: issue.level().map(str::to_owned),
+            state: issue.state,
+            labels: issue.labels.clone(),
+            milestone: issue.milestone.clone(),
+        }
+    }
+}
+
+/// What narrows [`Mirror::ready`].
+#[derive(Debug, Clone, Default)]
+pub struct ReadyFilter {
+    /// Only issues with the label `ready`.
+    pub ready_label: bool,
+    /// Only issues of this milestone, and those below its open Features. The
+    /// title is found as by [`Mirror::milestone`].
+    pub milestone: Option<String>,
+}
+
+/// A blocker that is not closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Blocker {
+    /// `owner/repo#n`.
+    pub issue: String,
+    /// `None` when no store knows the issue.
+    pub state: Option<State>,
+}
+
+/// An open issue and what blocks it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Blocked {
+    pub issue: IssueSummary,
+    pub blockers: Vec<Blocker>,
+}
+
+/// An issue and its sub-issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TreeNode {
+    /// `owner/repo#n`.
+    pub issue: String,
+    /// `None`, as are `level` and `state`, when no store knows the issue.
+    pub title: Option<String>,
+    pub level: Option<String>,
+    pub state: Option<State>,
+    pub sub_issues: Vec<TreeNode>,
+}
+
+/// A milestone and its issues, open and closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Milestone {
+    /// The full title, which may differ from the name asked for.
+    pub title: String,
+    pub issues: Vec<IssueSummary>,
+}
+
+impl Mirror {
+    /// The open PBIs and Bugs without a hold label and without a blocker that
+    /// holds, by number. A blocker holds until it is closed as completed: one
+    /// closed as not planned or as a duplicate still holds, as in the deliver
+    /// loop. The ready mark and `Requires:` lines are not checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a store cannot be read.
+    pub fn ready(&self, filter: &ReadyFilter) -> Result<Answer<Vec<IssueSummary>>> {
+        let mut stores = Stores::new(self)?;
+        let issues = &stores.own.issues;
+        let in_milestone = filter.milestone.as_deref().map(|name| stores.planned(name));
+        let candidates: Vec<Issue> = issues
+            .values()
+            .filter(|issue| {
+                issue.state == State::Open
+                    && (is_kind(issue, "pbi") || is_kind(issue, "bug"))
+                    && !is_held(issue)
+                    && (!filter.ready_label || has_ready_label(issue))
+                    && in_milestone
+                        .as_ref()
+                        .is_none_or(|numbers| numbers.contains(&issue.number))
+            })
+            .cloned()
+            .collect();
+        let mut ready = Vec::new();
+        'candidates: for issue in &candidates {
+            for blocker in &issue.blocked_by {
+                if !stores.issue(blocker)?.is_some_and(is_completed) {
+                    continue 'candidates;
+                }
+            }
+            ready.push(IssueSummary::from(issue));
+        }
+        Ok(stores.answer(ready))
+    }
+
+    /// The open issues with a blocker that is open or unknown, by number.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a store cannot be read.
+    pub fn blocked(&self) -> Result<Answer<Vec<Blocked>>> {
+        let mut stores = Stores::new(self)?;
+        let open: Vec<Issue> = stores
+            .own
+            .issues
+            .values()
+            .filter(|issue| issue.state == State::Open && !issue.blocked_by.is_empty())
+            .cloned()
+            .collect();
+        let mut blocked = Vec::new();
+        for issue in &open {
+            let mut blockers = Vec::new();
+            for reference in &issue.blocked_by {
+                let state = stores.issue(reference)?.map(|blocker| blocker.state);
+                if state != Some(State::Closed) {
+                    blockers.push(Blocker {
+                        issue: stores.name(reference),
+                        state,
+                    });
+                }
+            }
+            if !blockers.is_empty() {
+                blocked.push(Blocked {
+                    issue: issue.into(),
+                    blockers,
+                });
+            }
+        }
+        Ok(stores.answer(blocked))
+    }
+
+    /// Issue `number` and its sub-issues, recursively; `None` when the store has
+    /// no such issue.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a store cannot be read.
+    pub fn tree(&self, number: u64) -> Result<Answer<Option<TreeNode>>> {
+        let mut stores = Stores::new(self)?;
+        let tree = if stores.own.issues.contains_key(&number) {
+            let root = IssueRef {
+                repo: self.names().2.to_owned(),
+                number,
+            };
+            Some(stores.node(&root, &mut BTreeSet::new())?)
+        } else {
+            None
+        };
+        Ok(stores.answer(tree))
+    }
+
+    /// The issues of the milestone `name`, found as the skill `github-milestone`
+    /// finds it: by its title, by `M<n>` with or without topic, version and
+    /// leading zeros, or by the version in the parentheses. `None` when no
+    /// stored issue has such a milestone.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn milestone(&self, name: &str) -> Result<Answer<Option<Milestone>>> {
+        let stores = Stores::new(self)?;
+        let milestone = stores.milestone_title(name).map(|title| Milestone {
+            issues: stores
+                .own
+                .issues
+                .values()
+                .filter(|issue| issue.milestone.as_deref() == Some(title))
+                .map(IssueSummary::from)
+                .collect(),
+            title: title.to_owned(),
+        });
+        Ok(stores.answer(milestone))
+    }
+}
+
+/// The stores one query reads, each loaded once.
+struct Stores<'a> {
+    mirror: &'a Mirror,
+    own: Snapshot,
+    /// The stores of other repositories of the owner; `None` without one.
+    others: BTreeMap<String, Option<Snapshot>>,
+    /// The other stores the answer took an issue from.
+    used: BTreeSet<String>,
+}
+
+impl<'a> Stores<'a> {
+    fn new(mirror: &'a Mirror) -> Result<Self> {
+        Ok(Self {
+            mirror,
+            own: mirror.snapshot()?,
+            others: BTreeMap::new(),
+            used: BTreeSet::new(),
+        })
+    }
+
+    fn issue(&mut self, reference: &IssueRef) -> Result<Option<&Issue>> {
+        let (host, owner, repo) = self.mirror.names();
+        if reference.repo == repo {
+            return Ok(self.own.issues.get(&reference.number));
+        }
+        if !self.others.contains_key(&reference.repo) {
+            // Only a store that exists is opened: a query creates none.
+            let snapshot = if self.mirror.has_store(&reference.repo) {
+                Some(
+                    Mirror::open_in(self.mirror.root(), host, owner, &reference.repo)?
+                        .snapshot()?,
+                )
+            } else {
+                None
+            };
+            self.others.insert(reference.repo.clone(), snapshot);
+        }
+        let issue = self
+            .others
+            .get(&reference.repo)
+            .and_then(Option::as_ref)
+            .and_then(|snapshot| snapshot.issues.get(&reference.number));
+        if issue.is_some() {
+            self.used.insert(reference.repo.clone());
+        }
+        Ok(issue)
+    }
+
+    /// `owner/repo#n`.
+    fn name(&self, reference: &IssueRef) -> String {
+        let (_, owner, _) = self.mirror.names();
+        format!("{owner}/{}#{}", reference.repo, reference.number)
+    }
+
+    fn node(&mut self, reference: &IssueRef, seen: &mut BTreeSet<IssueRef>) -> Result<TreeNode> {
+        let name = self.name(reference);
+        let first = seen.insert(reference.clone());
+        let Some(issue) = self.issue(reference)? else {
+            return Ok(TreeNode {
+                issue: name,
+                title: None,
+                level: None,
+                state: None,
+                sub_issues: Vec::new(),
+            });
+        };
+        let mut node = TreeNode {
+            issue: name,
+            title: Some(issue.title.clone()),
+            level: issue.level().map(str::to_owned),
+            state: Some(issue.state),
+            sub_issues: Vec::new(),
+        };
+        // Links that loop back are not followed again.
+        if first {
+            for child in issue.sub_issues.clone() {
+                node.sub_issues.push(self.node(&child, seen)?);
+            }
+        }
+        Ok(node)
+    }
+
+    fn milestone_title(&self, name: &str) -> Option<&str> {
+        let titles = self
+            .own
+            .issues
+            .values()
+            .filter_map(|issue| issue.milestone.as_deref())
+            .collect();
+        milestone::find(&titles, name)
+    }
+
+    /// The numbers planned for the milestone `name`: its issues and the
+    /// sub-issues of its open Features, as the deliver loop selects them.
+    fn planned(&self, name: &str) -> BTreeSet<u64> {
+        let repo = self.mirror.names().2;
+        let Some(title) = self.milestone_title(name) else {
+            return BTreeSet::new();
+        };
+        let mut numbers = BTreeSet::new();
+        for issue in self.own.issues.values() {
+            if issue.milestone.as_deref() != Some(title) {
+                continue;
+            }
+            numbers.insert(issue.number);
+            if issue.state == State::Open && is_kind(issue, "feature") {
+                numbers.extend(
+                    issue
+                        .sub_issues
+                        .iter()
+                        .filter(|child| child.repo == repo)
+                        .map(|child| child.number),
+                );
+            }
+        }
+        numbers
+    }
+
+    fn answer<T>(&self, result: T) -> Answer<T> {
+        let others = self
+            .used
+            .iter()
+            .filter_map(|repo| self.others.get(repo).and_then(Option::as_ref));
+        let oldest = std::iter::once(&self.own)
+            .chain(others)
+            .map(|snapshot| snapshot.last_refresh)
+            // `None` is the smallest: a store never refreshed has no age.
+            .min()
+            .flatten();
+        Answer {
+            as_of: oldest.map(|seconds| rfc3339(UNIX_EPOCH + Duration::from_secs(seconds))),
+            result,
+        }
+    }
+}
+
+/// Whether the title or a label names the kind, as in the deliver loop.
+fn is_kind(issue: &Issue, kind: &str) -> bool {
+    issue
+        .level()
+        .is_some_and(|level| level.eq_ignore_ascii_case(kind))
+        || issue
+            .labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(kind))
+}
+
+fn is_held(issue: &Issue) -> bool {
+    issue.labels.iter().any(|label| {
+        HOLD_LABELS.contains(&label.as_str())
+            || label.to_ascii_lowercase().starts_with(DECISION_PREFIX)
+    })
+}
+
+fn has_ready_label(issue: &Issue) -> bool {
+    issue
+        .labels
+        .iter()
+        .any(|label| label.eq_ignore_ascii_case(READY_LABEL))
+}
+
+/// Closed as completed: only then a blocker no longer holds.
+fn is_completed(issue: &Issue) -> bool {
+    issue.state == State::Closed
+        && !matches!(
+            issue.state_reason.as_deref(),
+            Some("not_planned" | "duplicate")
+        )
+}

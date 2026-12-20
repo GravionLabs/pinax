@@ -1,0 +1,394 @@
+//! The queries on stores built here. A module of the crate, because only a
+//! refresh sets the age of a store.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::{env, fs, process};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::store::{RefreshState, SyncState, Update};
+
+type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+/// 2026-12-20T10:00:00Z and a day before.
+const NOW: u64 = 1_797_760_800;
+const YESTERDAY: u64 = NOW - 86_400;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = env::temp_dir().join(format!(
+            "pinax-query-{}-{}",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) -> Result<Mirror> {
+    let mut mirror = Mirror::open_in(root, "github.com", "GravionLabs", repo)?;
+    mirror.apply(&Update {
+        issues,
+        replace_all: true,
+        state: SyncState::default(),
+        refresh: RefreshState {
+            last_refresh: refreshed,
+            ..RefreshState::default()
+        },
+    })?;
+    Ok(mirror)
+}
+
+fn issue(number: u64, title: &str) -> Issue {
+    Issue {
+        number,
+        title: title.to_owned(),
+        body: String::new(),
+        author: None,
+        state: State::Open,
+        state_reason: None,
+        milestone: None,
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        created_at: "2026-12-01T10:00:00Z".to_owned(),
+        updated_at: "2026-12-01T10:00:00Z".to_owned(),
+        closed_at: None,
+        sub_issues: Vec::new(),
+        blocked_by: Vec::new(),
+    }
+}
+
+fn pbi(number: u64) -> Issue {
+    issue(number, "[PBI] feat: work")
+}
+
+fn closed(mut issue: Issue, reason: &str) -> Issue {
+    issue.state = State::Closed;
+    issue.state_reason = Some(reason.to_owned());
+    issue
+}
+
+fn labeled(mut issue: Issue, labels: &[&str]) -> Issue {
+    issue.labels = labels.iter().map(|&label| label.to_owned()).collect();
+    issue
+}
+
+fn in_milestone(mut issue: Issue, title: &str) -> Issue {
+    issue.milestone = Some(title.to_owned());
+    issue
+}
+
+fn reference(repo: &str, number: u64) -> IssueRef {
+    IssueRef {
+        repo: repo.to_owned(),
+        number,
+    }
+}
+
+fn blocked_by(mut issue: Issue, blockers: &[(&str, u64)]) -> Issue {
+    issue.blocked_by = blockers
+        .iter()
+        .map(|&(repo, number)| reference(repo, number))
+        .collect();
+    issue
+}
+
+fn numbers(issues: &[IssueSummary]) -> Vec<u64> {
+    issues.iter().map(|issue| issue.number).collect()
+}
+
+/// The open issues of `GravionLabs/skills` on 2026-12-20 with their blockers,
+/// also those in `GravionLabs/pinax`; number, title, state, labels and links.
+fn fixture(root: &Path) -> std::result::Result<Mirror, Box<dyn std::error::Error>> {
+    let entries: Vec<Value> = serde_json::from_str(include_str!("fixtures/skills.json"))?;
+    let mut repos: BTreeMap<String, Vec<Issue>> = BTreeMap::new();
+    for entry in &entries {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let number = entry["number"].as_u64().ok_or("no number")?;
+        let mut issue = issue(number, &text(&entry["title"]));
+        if entry["state"] == "closed" {
+            issue.state = State::Closed;
+        }
+        issue.state_reason = entry["state_reason"].as_str().map(str::to_owned);
+        for label in entry["labels"].as_array().ok_or("no labels")? {
+            issue.labels.push(text(label));
+        }
+        for link in entry["blocked_by"].as_array().ok_or("no links")? {
+            let number = link["number"].as_u64().ok_or("no number")?;
+            issue
+                .blocked_by
+                .push(reference(&text(&link["repo"]), number));
+        }
+        repos.entry(text(&entry["repo"])).or_default().push(issue);
+    }
+    let mut own = |repo: &str| repos.remove(repo).ok_or("a repository is missing");
+    store(root, "pinax", Some(YESTERDAY), own("pinax")?)?;
+    Ok(store(root, "skills", Some(NOW), own("skills")?)?)
+}
+
+#[test]
+fn ready_matches_the_loop_rules_on_a_real_repository() -> TestResult {
+    let root = TempDir::new()?;
+    let mirror = fixture(&root.0)?;
+
+    // The literals are what `holdLabel` and `blockerState` of the deliver loop
+    // select from the fixture.
+    let all = mirror.ready(&ReadyFilter::default())?;
+    assert_eq!(numbers(&all.result), [933, 1544, 1565, 1763, 1852]);
+
+    let marked = mirror.ready(&ReadyFilter {
+        ready_label: true,
+        milestone: None,
+    })?;
+    assert_eq!(numbers(&marked.result), [1544, 1565, 1852]);
+    Ok(())
+}
+
+#[test]
+fn blocked_names_open_blockers_of_every_repository() -> TestResult {
+    let root = TempDir::new()?;
+    let answer = fixture(&root.0)?.blocked()?;
+
+    let listed: Vec<u64> = answer.result.iter().map(|b| b.issue.number).collect();
+    assert_eq!(
+        listed,
+        [
+            1395, 1789, 1790, 1791, 1853, 1882, 1883, 1884, 1886, 1887, 1888
+        ]
+    );
+    let blockers = |number| {
+        answer
+            .result
+            .iter()
+            .find(|b| b.issue.number == number)
+            .map(|b| {
+                b.blockers
+                    .iter()
+                    .map(|b| b.issue.as_str())
+                    .collect::<Vec<_>>()
+            })
+    };
+    // Its two other blockers are closed.
+    assert_eq!(blockers(1395), Some(vec!["gravionlabs/skills#1394"]));
+    assert_eq!(
+        blockers(1888),
+        Some(vec!["gravionlabs/pinax#9", "gravionlabs/pinax#11"])
+    );
+    // The older of the two stores it read.
+    assert_eq!(answer.as_of.as_deref(), Some("2026-12-19T10:00:00Z"));
+    Ok(())
+}
+
+#[test]
+fn a_blocker_holds_until_it_is_closed_as_completed() -> TestResult {
+    let root = TempDir::new()?;
+    store(
+        &root.0,
+        "poimen",
+        Some(NOW),
+        vec![closed(pbi(1), "completed"), pbi(2)],
+    )?;
+    let mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            closed(pbi(1), "completed"),
+            closed(pbi(2), "not_planned"),
+            closed(pbi(3), "duplicate"),
+            blocked_by(pbi(11), &[("pinax", 1), ("poimen", 1)]),
+            blocked_by(pbi(12), &[("pinax", 2)]),
+            blocked_by(pbi(13), &[("pinax", 3)]),
+            blocked_by(pbi(14), &[("poimen", 2)]),
+            // Neither an issue nor a store that pinax knows.
+            blocked_by(pbi(15), &[("pinax", 99)]),
+            blocked_by(pbi(16), &[("elsewhere", 1)]),
+        ],
+    )?;
+
+    let ready = mirror.ready(&ReadyFilter::default())?;
+    let blocked = mirror.blocked()?;
+
+    assert_eq!(numbers(&ready.result), [11]);
+    let open: Vec<_> = blocked
+        .result
+        .iter()
+        .map(|b| (b.issue.number, b.blockers[0].state))
+        .collect();
+    assert_eq!(open, [(14, Some(State::Open)), (15, None), (16, None)]);
+    // A query creates no store.
+    assert!(!root.0.join("github.com/gravionlabs/elsewhere").exists());
+    Ok(())
+}
+
+#[test]
+fn ready_takes_pbis_and_bugs_without_a_hold_label() -> TestResult {
+    let root = TempDir::new()?;
+    let mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            pbi(1),
+            issue(2, "[Bug] fix: crash"),
+            labeled(issue(3, "no level"), &["Bug"]),
+            issue(4, "[Feature] a capability"),
+            labeled(pbi(5), &["needs-decision"]),
+            labeled(pbi(6), &["needs-refinement"]),
+            labeled(pbi(7), &["interactive"]),
+            labeled(pbi(8), &["release-test"]),
+            labeled(pbi(9), &["Decision:store"]),
+            closed(pbi(10), "completed"),
+            labeled(pbi(11), &["agent:handover"]),
+        ],
+    )?;
+
+    let ready = mirror.ready(&ReadyFilter::default())?;
+
+    assert_eq!(numbers(&ready.result), [1, 2, 3, 11]);
+    Ok(())
+}
+
+#[test]
+fn ready_of_a_milestone_includes_the_work_below_its_open_features() -> TestResult {
+    let root = TempDir::new()?;
+    let mut feature = in_milestone(issue(1, "[Feature] mirror"), "M011 Mirror");
+    feature.sub_issues = vec![reference("pinax", 2), reference("poimen", 3)];
+    let mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            feature,
+            pbi(2),
+            pbi(3),
+            in_milestone(pbi(4), "M011 Mirror"),
+            in_milestone(pbi(5), "M012"),
+        ],
+    )?;
+    let of = |name: &str| {
+        mirror.ready(&ReadyFilter {
+            ready_label: false,
+            milestone: Some(name.to_owned()),
+        })
+    };
+
+    assert_eq!(numbers(&of("M11")?.result), [2, 4]);
+    assert_eq!(numbers(&of("M13")?.result), [0_u64; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_milestone_is_found_as_github_milestone_finds_it() -> TestResult {
+    let root = TempDir::new()?;
+    let titles = [
+        "M001 (0.2.0)",
+        "M001.1",
+        "M011 Market data",
+        "M012 Terminal (0.2.0)",
+        "0.1.0",
+    ];
+    let issues = (1..)
+        .zip(titles)
+        .map(|(number, title)| in_milestone(closed(pbi(number), "completed"), title))
+        .collect();
+    let mirror = store(&root.0, "pinax", Some(NOW), issues)?;
+
+    for (name, title) in [
+        ("M1", Some("M001 (0.2.0)")),
+        ("M1.1", Some("M001.1")),
+        ("M11", Some("M011 Market data")),
+        ("M0011", Some("M011 Market data")),
+        ("M11 Other topic", Some("M011 Market data")),
+        ("m011 market data", Some("M011 Market data")),
+        ("M12", Some("M012 Terminal (0.2.0)")),
+        ("v0.2.0", Some("M001 (0.2.0)")),
+        ("0.1.0", Some("0.1.0")),
+        ("M11 (9.9.9)", None),
+        ("M2", None),
+        ("Market data", None),
+        ("", None),
+    ] {
+        let answer = mirror.milestone(name)?;
+        let found = answer.result.map(|milestone| milestone.title);
+        assert_eq!(found.as_deref(), title, "{name}");
+    }
+    let found = mirror.milestone("M11")?.result.ok_or("no milestone")?;
+    assert_eq!(numbers(&found.issues), [3]);
+    Ok(())
+}
+
+#[test]
+fn the_tree_follows_sub_issues_into_other_stores() -> TestResult {
+    let root = TempDir::new()?;
+    let mut child = issue(2, "[Feature] child");
+    child.sub_issues = vec![reference("poimen", 7), reference("elsewhere", 8)];
+    let mut parent = issue(1, "[Epic] parent");
+    parent.sub_issues = vec![reference("pinax", 2)];
+    let mut looping = closed(issue(7, "[PBI] far"), "completed");
+    looping.sub_issues = vec![reference("pinax", 1)];
+    store(&root.0, "poimen", None, vec![looping])?;
+    let mirror = store(&root.0, "pinax", Some(NOW), vec![parent, child])?;
+
+    let answer = mirror.tree(1)?;
+
+    let expected = json!({
+        "issue": "gravionlabs/pinax#1", "title": "[Epic] parent", "level": "Epic", "state": "open",
+        "sub_issues": [{
+            "issue": "gravionlabs/pinax#2", "title": "[Feature] child", "level": "Feature",
+            "state": "open",
+            "sub_issues": [
+                {
+                    "issue": "gravionlabs/elsewhere#8", "title": null, "level": null,
+                    "state": null, "sub_issues": [],
+                },
+                {
+                    "issue": "gravionlabs/poimen#7", "title": "[PBI] far", "level": "PBI",
+                    "state": "closed",
+                    "sub_issues": [{
+                        "issue": "gravionlabs/pinax#1", "title": "[Epic] parent", "level": "Epic",
+                        "state": "open", "sub_issues": [],
+                    }],
+                },
+            ],
+        }],
+    });
+    assert_eq!(serde_json::to_value(&answer.result)?, expected);
+    // The other store was never refreshed, so the answer has no age.
+    assert_eq!(answer.as_of, None);
+    assert_eq!(mirror.tree(99)?.result, None);
+    Ok(())
+}
+
+#[test]
+fn every_answer_carries_the_age_of_the_store() -> TestResult {
+    let root = TempDir::new()?;
+    let mirror = store(&root.0, "pinax", Some(NOW), vec![pbi(1)])?;
+    let as_of = json!("2026-12-20T10:00:00Z");
+
+    for answer in [
+        serde_json::to_value(mirror.ready(&ReadyFilter::default())?)?,
+        serde_json::to_value(mirror.blocked()?)?,
+        serde_json::to_value(mirror.tree(1)?)?,
+        serde_json::to_value(mirror.milestone("M1")?)?,
+    ] {
+        assert_eq!(answer["as_of"], as_of);
+    }
+
+    let never = store(&root.0, "new", None, Vec::new())?;
+    assert_eq!(never.blocked()?.as_of, None);
+    Ok(())
+}
