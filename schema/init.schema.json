@@ -35,7 +35,7 @@
         "required": ["harness", "state", "message", "commands"],
         "additionalProperties": false,
         "properties": {
-          "harness": { "enum": ["claude", "codex", "opencode"] },
+          "harness": { "enum": ["claude", "codex", "copilot", "opencode"] },
           "state": { "$ref": "#/$defs/state" },
           "message": { "type": ["string", "null"] },
           "commands": { "$ref": "#/$defs/texts" }

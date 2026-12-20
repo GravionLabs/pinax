@@ -27,12 +27,14 @@ cargo install --git https://github.com/GravionLabs/pinax --locked pinax-cli
 In a clone of a repository, signed in with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-pinax init            # first sync; offers the gh wrapper and the MCP server
+pinax init            # optional: first sync; offers the gh wrapper and the MCP server
 pinax list            # all open issues, most recently updated first
 pinax ready           # open PBIs and Bugs that nothing holds back
 pinax show 12 --json  # one issue as JSON
 pinax config set max-age 60  # settings, without editing config.toml
 ```
+
+`pinax init` is optional: queries sync by themselves. The `gh` wrapper it offers is installed once per machine. It registers the MCP server in Claude Code, Codex, GitHub Copilot CLI and OpenCode (`--harness` names some of them). In Claude Code the server is for the project `init` ran in; `pinax init --global` registers it for the user, in all projects. Codex and Copilot CLI always use the user configuration. Details: [scope](https://gravionlabs.github.io/pinax/commands#scope).
 
 ## Accounts
 

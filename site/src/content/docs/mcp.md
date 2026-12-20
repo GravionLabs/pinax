@@ -7,17 +7,18 @@ description: Serve the queries over the Model Context Protocol, with the setup p
 
 ## Setup
 
-First [install pinax](/install), so that the harness finds `pinax` on its `PATH`. [`pinax init`](/commands#init) registers the server in Claude Code and Codex; by hand:
+First [install pinax](/install), so that the harness finds `pinax` on its `PATH`. [`pinax init`](/commands#init) registers the server in Claude Code, Codex, Copilot CLI and OpenCode. It is optional for the command line, where queries sync by themselves. `pinax init --global` registers for the user instead of one project, see [Scope](/commands#scope). By hand:
 
 ### Claude Code
 
 ```sh
-claude mcp add pinax -- pinax mcp
+claude mcp add pinax -- pinax mcp                # this project only
+claude mcp add --scope user pinax -- pinax mcp   # all projects
 ```
 
 ### Codex
 
-In `~/.codex/config.toml`:
+In `~/.codex/config.toml`, which is for the user:
 
 ```toml
 [mcp_servers.pinax]
@@ -25,9 +26,17 @@ command = "pinax"
 args = ["mcp"]
 ```
 
+### GitHub Copilot CLI
+
+For the user:
+
+```sh
+copilot mcp add pinax -- pinax mcp
+```
+
 ### OpenCode
 
-In `opencode.json`:
+In `opencode.json` of the project, or `~/.config/opencode/opencode.json` for the user:
 
 ```json
 {

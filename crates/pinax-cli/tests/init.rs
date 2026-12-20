@@ -1,5 +1,6 @@
 //! `pinax init` and `pinax config` against a fake server, a temporary home and
-//! fake `gh`, `claude`, `codex` and `opencode`, the only programs on `PATH`.
+//! fake `gh`, `claude`, `codex`, `copilot` and `opencode`, the only programs on
+//! `PATH`.
 
 mod common;
 mod fixture;
@@ -17,24 +18,56 @@ type TestResult = Result<(), Box<dyn Error>>;
 const PINAX: &str = env!("CARGO_BIN_EXE_pinax");
 
 /// A fake harness: it records its calls, knows the server once it was added and
-/// fails to add it next to a file `<itself>.broken`.
+/// fails to add it next to a file `<itself>.broken`. As Claude Code, a `claude`
+/// that adds without `--scope user` knows it only in the directory of the call.
+/// Its `mcp add --help` and `mcp list` are those `OpenCode` needs.
 #[cfg(unix)]
 const HARNESS: &str = r#"#!/bin/sh
 echo "$*" >> "$0.calls"
-if [ "$2" = get ]; then [ -f "$0.added" ]; exit; fi
+if [ "$3" = --help ]; then echo "--url --env" >&2; exit; fi
+if [ "$2" = list ]; then
+  if [ -f "$0.added" ]; then echo "●  ✓ pinax connected"; fi
+  exit
+fi
+if [ "$2" = get ]; then
+  if [ -f "$0.added" ]; then exit; fi
+  [ -f "$0.local" ] && read -r directory < "$0.local" && [ "$directory" = "$(pwd -P)" ]
+  exit
+fi
 if [ -f "$0.broken" ]; then echo "harness broke" >&2; exit 3; fi
+case "$0" in
+  *claude) if [ "$3" != --scope ]; then pwd -P > "$0.local"; exit; fi ;;
+esac
 : > "$0.added"
 "#;
 
 #[cfg(windows)]
 const HARNESS: &str = r#"@echo off
+chcp 65001 >nul
 echo %*>>"%~f0.calls"
-if not "%2"=="get" goto add
-if exist "%~f0.added" exit /b 0
-exit /b 1
-:add
+if "%3"=="--help" goto help
+if "%2"=="list" goto list
+if "%2"=="get" goto get
 if exist "%~f0.broken" (echo harness broke 1>&2& exit /b 3)
+if /i not "%~n0"=="claude" goto user
+if "%3"=="--scope" goto user
+cd > "%~f0.local"
+exit /b 0
+:user
 type nul > "%~f0.added"
+exit /b 0
+:help
+echo --url --env
+exit /b 0
+:list
+if exist "%~f0.added" echo • pinax connected
+exit /b 0
+:get
+if exist "%~f0.added" exit /b 0
+if not exist "%~f0.local" exit /b 1
+set /p directory=<"%~f0.local"
+if /i "%directory%"=="%CD%" exit /b 0
+exit /b 1
 "#;
 
 struct Machine(Fixture);
@@ -87,6 +120,14 @@ impl Machine {
             .collect()
     }
 
+    /// The calls of `name` that add the server.
+    fn added(&self, name: &str) -> Vec<String> {
+        self.calls(name)
+            .into_iter()
+            .filter(|call| call.starts_with("mcp add") && !call.ends_with("--help"))
+            .collect()
+    }
+
     fn wrapper(&self) -> PathBuf {
         if cfg!(windows) {
             self.0.root.join("pinax").join("bin").join("gh.exe")
@@ -129,6 +170,16 @@ impl Machine {
 }
 
 const INIT: [&str; 3] = ["init", "--repo", "o/r"];
+
+/// The value of `field` of each registration.
+fn each(done: &Value, field: &str) -> Vec<String> {
+    done["mcp"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|one| one[field].as_str().map(str::to_owned))
+        .collect()
+}
 
 #[test]
 fn init_without_a_terminal_syncs_and_only_prints_the_commands() -> TestResult {
@@ -198,6 +249,135 @@ fn init_with_both_flags_installs_once() -> TestResult {
             .filter(|call| call.starts_with("mcp add"))
             .collect();
         assert_eq!(added, ["mcp add pinax -- pinax mcp --repo github.com/o/r"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn init_global_registers_for_the_user_without_the_repository() -> TestResult {
+    let machine = Machine::new()?;
+    for harness in ["claude", "codex"] {
+        machine.harness(harness)?;
+    }
+    let args = [&INIT[..], &["--mcp", "--global"]].concat();
+
+    let done = machine.json("init", &args)?;
+
+    assert_eq!(each(&done, "state"), ["installed", "installed"]);
+    assert_eq!(
+        machine.added("claude"),
+        ["mcp add --scope user pinax -- pinax mcp"]
+    );
+    assert_eq!(machine.added("codex"), ["mcp add pinax -- pinax mcp"]);
+    Ok(())
+}
+
+#[test]
+fn init_global_adds_the_user_registration_beside_one_of_the_project() -> TestResult {
+    let machine = Machine::new()?;
+    machine.harness("claude")?;
+    let project = [&INIT[..], &["--mcp"]].concat();
+    let global = [&INIT[..], &["--mcp", "-g"]].concat();
+    assert_eq!(
+        each(&machine.json("init", &project)?, "state"),
+        ["installed"]
+    );
+    assert_eq!(each(&machine.json("init", &project)?, "state"), ["present"]);
+
+    let first = machine.json("init", &global)?;
+    let second = machine.json("init", &global)?;
+
+    assert_eq!(each(&first, "state"), ["installed"]);
+    assert_eq!(each(&second, "state"), ["present"]);
+    assert_eq!(
+        machine.added("claude"),
+        [
+            "mcp add pinax -- pinax mcp --repo github.com/o/r",
+            "mcp add --scope user pinax -- pinax mcp"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn init_global_prints_the_commands_of_the_user_scope() -> TestResult {
+    let machine = Machine::new()?;
+
+    let done = machine.json("init", &[&INIT[..], &["--global"]].concat())?;
+
+    assert_eq!(
+        each(&done, "harness"),
+        ["claude", "codex", "copilot", "opencode"]
+    );
+    assert_eq!(
+        done["mcp"][0]["commands"],
+        json!(["claude mcp add --scope user pinax -- pinax mcp"])
+    );
+    assert_eq!(
+        done["mcp"][2]["commands"],
+        json!(["copilot mcp add pinax -- pinax mcp"])
+    );
+    let opencode = done["mcp"][3]["commands"][0].as_str().unwrap_or_default();
+    assert!(
+        opencode.starts_with("# in ~/.config/opencode/opencode.json\n"),
+        "{opencode}"
+    );
+    assert!(opencode.contains(r#"["pinax","mcp"]"#), "{opencode}");
+    Ok(())
+}
+
+#[test]
+fn init_registers_with_the_named_harnesses_only() -> TestResult {
+    let machine = Machine::new()?;
+    for harness in ["claude", "codex"] {
+        machine.harness(harness)?;
+    }
+    let init = [&INIT[..], &["--mcp", "--harness"]].concat();
+
+    let one = machine.json("init", &[&init[..], &["codex"]].concat())?;
+    assert_eq!(each(&one, "harness"), ["codex"]);
+    assert_eq!(each(&one, "state"), ["installed"]);
+    assert_eq!(machine.calls("claude"), Vec::<String>::new());
+
+    // `copilot` is not on PATH: its command is printed.
+    let several = machine.json(
+        "init",
+        &[&init[..], &["copilot,claude", "--harness", "codex"]].concat(),
+    )?;
+    assert_eq!(each(&several, "harness"), ["claude", "codex", "copilot"]);
+    assert_eq!(each(&several, "state"), ["installed", "present", "manual"]);
+    assert_eq!(
+        several["mcp"][2]["commands"],
+        json!(["copilot mcp add pinax -- pinax mcp --repo github.com/o/r"])
+    );
+
+    let unknown = machine.pinax(&[&init[..], &["claude,vim"]].concat())?;
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(unknown.stdout.is_empty());
+    let said = String::from_utf8_lossy(&unknown.stderr);
+    assert!(said.contains("vim"), "{said}");
+    Ok(())
+}
+
+#[test]
+fn init_registers_copilot_and_opencode_once() -> TestResult {
+    let machine = Machine::new()?;
+    for harness in ["copilot", "opencode"] {
+        machine.harness(harness)?;
+    }
+    let args = [&INIT[..], &["--mcp"]].concat();
+
+    let first = machine.json("init", &args)?;
+    let second = machine.json("init", &args)?;
+
+    assert_eq!(each(&first, "state"), ["installed", "installed"]);
+    assert_eq!(each(&second, "state"), ["present", "present"]);
+    for harness in ["copilot", "opencode"] {
+        assert_eq!(
+            machine.added(harness),
+            ["mcp add pinax -- pinax mcp --repo github.com/o/r"],
+            "{harness}"
+        );
     }
     Ok(())
 }
