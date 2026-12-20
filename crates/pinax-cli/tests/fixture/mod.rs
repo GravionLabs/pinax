@@ -86,6 +86,19 @@ fn comment(id: u64, second: u64) -> Value {
     })
 }
 
+fn milestone(number: u64, title: &str, open: u64) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "description": null,
+        "state": "open",
+        "due_on": null,
+        "html_url": format!("https://github.com/o/r/milestone/{number}"),
+        "open_issues": open,
+        "closed_issues": 0,
+    })
+}
+
 #[derive(Default)]
 struct Log {
     /// The method and path of each request.
@@ -145,6 +158,8 @@ fn serve(stream: TcpStream, log: &Mutex<Log>) -> std::io::Result<()> {
     } else if request.contains("/issues/comments") {
         // Newest first, as GitHub answers.
         json!([comment(12, 2), comment(11, 1)])
+    } else if request.contains("/milestones?") {
+        json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)])
     } else {
         json!([])
     };

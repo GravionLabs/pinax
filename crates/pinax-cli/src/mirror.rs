@@ -73,9 +73,9 @@ enum Verb {
         #[command(flatten)]
         query: Query,
     },
-    /// The issues of a milestone
+    /// One milestone with its issues, or all milestones without a title
     Milestone {
-        title: String,
+        title: Option<String>,
         #[command(flatten)]
         query: Query,
     },
@@ -405,6 +405,60 @@ fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Resul
     render(query.target.json, &answer, || summaries(&answer.result))
 }
 
+/// `milestone <title>`: its fields, then its issues.
+fn milestone(query: &Query, title: &str) -> Result<String, Failure> {
+    let answer = found(of(query)?.milestone(title)?, || {
+        format!("no milestone {title:?}")
+    })?;
+    render(query.target.json, &answer, || {
+        let milestone = &answer.result;
+        let mut text = String::new();
+        line(&mut text, &milestone.title);
+        let number = |value: Option<u64>| value.map(|value| value.to_string());
+        for (name, value) in [
+            ("number", number(milestone.number)),
+            (
+                "state",
+                milestone
+                    .state
+                    .map(|state| state_name(Some(state)).to_owned()),
+            ),
+            ("due", milestone.due_on.clone()),
+            ("url", milestone.html_url.clone()),
+            ("open", number(milestone.open_issues)),
+            ("closed", number(milestone.closed_issues)),
+            ("description", milestone.description.clone()),
+        ] {
+            if let Some(value) = value {
+                line(&mut text, &format!("{name}: {value}"));
+            }
+        }
+        text + &summaries(&milestone.issues)
+    })
+}
+
+/// `milestone` without a title.
+fn milestones(query: &Query) -> Result<String, Failure> {
+    let answer = of(query)?.milestones()?;
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for milestone in &answer.result {
+            line(
+                &mut text,
+                &format!(
+                    "{}  {}  {}  (open {}, closed {})",
+                    milestone.number,
+                    state_name(Some(milestone.state)),
+                    milestone.title,
+                    milestone.open_issues,
+                    milestone.closed_issues
+                ),
+            );
+        }
+        text
+    })
+}
+
 /// `list` with its state and limit.
 fn list(query: &Query, state: ListState, limit: Option<usize>) -> Result<String, Failure> {
     let filter = IssuesFilter {
@@ -466,16 +520,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
                 text
             })
         }
-        Verb::Milestone { title, query } => {
-            let answer = found(of(&query)?.milestone(&title)?, || {
-                format!("no milestone {title:?}")
-            })?;
-            render(query.target.json, &answer, || {
-                let mut text = String::new();
-                line(&mut text, &answer.result.title);
-                text + &summaries(&answer.result.issues)
-            })
-        }
+        Verb::Milestone { title, query } => match title {
+            Some(title) => milestone(&query, &title),
+            None => milestones(&query),
+        },
         Verb::Refresh {
             full,
             target,

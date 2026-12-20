@@ -13,7 +13,7 @@ pinax ready [--labeled-ready] [--milestone <title>]
 pinax blocked                # open issues with an open or unknown blocker
 pinax show <nr>              # one issue with body, links and comments
 pinax tree <nr>              # an issue and its sub-issues
-pinax milestone <title>      # the issues of a milestone
+pinax milestone [<title>]    # one milestone with its issues, or all milestones
 pinax refresh [--full]       # bring the copy up to date now
 pinax status                 # store path, age, last full resync, last quota cost
 pinax mcp                    # serve the queries over MCP on stdio
@@ -60,7 +60,8 @@ Each query refreshes the copy first when it is older than `--max-age`. A query w
 - `blocked` lists the open issues that have an open or unknown blocker, with those blockers. A blocker closed as not planned or as a duplicate is not listed here, but it still keeps its issue out of `ready`.
 - `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, parent, sub-issues, blockers, body and comments (oldest first). In JSON, `parent` is `{\"repo\", \"number\"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync.
 - `tree <nr>` prints the issue and its sub-issues, all levels, with their state.
-- `milestone <title>` prints the open and closed issues of a milestone. The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed.
+- `milestone <title>` prints number, title, description, state, due date, URL, the open and closed counts and the open and closed issues of a milestone. A milestone without issues has an empty list. The counts are those of GitHub, which include pull requests. The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed. The fields other than the title and the issues are `null` while only the issues name the milestone, which is the case in a copy of an older pinax until its next refresh.
+- `milestone` without a title lists all milestones, open and closed, by number, with the same fields and without the issues.
 
 A sub-issue in another repository of the same owner is looked up in the local copy of that repository; without one it is unknown. A [blocker in another repository](/refresh#blockers-in-other-repositories) has the state a refresh read from GitHub, or the newer one of the local copy of that repository. Without either it is unknown, and an unknown blocker counts as open. `show` names a blocker of another owner as `owner/name` in `repo`.
 
@@ -92,7 +93,8 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `blocked` | [`blocked`](https://github.com/GravionLabs/pinax/blob/main/schema/blocked.schema.json) | `{"as_of", "result": [{"issue", "blockers"}, …]}` |
 | `show` | [`show`](https://github.com/GravionLabs/pinax/blob/main/schema/show.schema.json) | `{"as_of", "result": issue with body, parent, links and comments}` |
 | `tree` | [`tree`](https://github.com/GravionLabs/pinax/blob/main/schema/tree.schema.json) | `{"as_of", "result": {"issue", "title", "level", "state", "sub_issues"}}` |
-| `milestone` | [`milestone`](https://github.com/GravionLabs/pinax/blob/main/schema/milestone.schema.json) | `{"as_of", "result": {"title", "issues"}}` |
+| `milestone <title>` | [`milestone`](https://github.com/GravionLabs/pinax/blob/main/schema/milestone.schema.json) | `{"as_of", "result": {"title", "number", "description", "state", "due_on", "html_url", "open_issues", "closed_issues", "issues"}}` |
+| `milestone` | [`milestones`](https://github.com/GravionLabs/pinax/blob/main/schema/milestones.schema.json) | `{"as_of", "result": [milestone without issues, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |

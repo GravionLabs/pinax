@@ -13,9 +13,11 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 ## What a refresh reads
 
-The first refresh reads every issue and every issue comment. Later ones ask three conditional REST requests (changed issues, issue events and changed comments), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored.
+The first refresh reads every issue, issue comment and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored.
 
-All issues and comments are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues and deleted comments, and picks up renamed labels and milestones.
+All issues and comments are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues and deleted comments, and picks up renamed labels.
+
+Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 
 A failed refresh leaves the copy unchanged.
 

@@ -18,7 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::store::{Comment, Issue, IssueRef, Mirror, Result, Snapshot, State};
+use crate::store::{Comment, Issue, IssueRef, MilestoneInfo, Mirror, Result, Snapshot, State};
 use crate::sync::rfc3339;
 
 /// Labels that hold an issue back, as in the deliver loop.
@@ -159,11 +159,22 @@ pub struct TreeNode {
     pub sub_issues: Vec<TreeNode>,
 }
 
-/// A milestone and its issues, open and closed.
+/// A milestone and its issues, open and closed. The fields of
+/// [`MilestoneInfo`] are `None` for a milestone only the issues name: the store
+/// has not read the milestones yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Milestone {
     /// The full title, which may differ from the name asked for.
     pub title: String,
+    pub number: Option<u64>,
+    pub description: Option<String>,
+    pub state: Option<State>,
+    /// RFC 3339; `None` also without a due date.
+    pub due_on: Option<String>,
+    pub html_url: Option<String>,
+    /// As GitHub counts them, with pull requests.
+    pub open_issues: Option<u64>,
+    pub closed_issues: Option<u64>,
     pub issues: Vec<IssueSummary>,
 }
 
@@ -320,25 +331,50 @@ impl Mirror {
 
     /// The issues of the milestone `name`, found as the skill `github-milestone`
     /// finds it: by its title, by `M<n>` with or without topic, version and
-    /// leading zeros, or by the version in the parentheses. `None` when no
-    /// stored issue has such a milestone.
+    /// leading zeros, or by the version in the parentheses. `None` when there
+    /// is no such milestone.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read.
     pub fn milestone(&self, name: &str) -> Result<Answer<Option<Milestone>>> {
         let stores = Stores::new(self)?;
-        let milestone = stores.milestone_title(name).map(|title| Milestone {
-            issues: stores
+        let milestone = stores.milestone_title(name).map(|title| {
+            let info = stores
                 .own
-                .issues
-                .values()
-                .filter(|issue| issue.milestone.as_deref() == Some(title))
-                .map(IssueSummary::from)
-                .collect(),
-            title: title.to_owned(),
+                .milestones
+                .iter()
+                .find(|milestone| milestone.title == title);
+            Milestone {
+                title: title.to_owned(),
+                number: info.map(|info| info.number),
+                description: info.and_then(|info| info.description.clone()),
+                state: info.map(|info| info.state),
+                due_on: info.and_then(|info| info.due_on.clone()),
+                html_url: info.map(|info| info.html_url.clone()),
+                open_issues: info.map(|info| info.open_issues),
+                closed_issues: info.map(|info| info.closed_issues),
+                issues: stores
+                    .own
+                    .issues
+                    .values()
+                    .filter(|issue| issue.milestone.as_deref() == Some(title))
+                    .map(IssueSummary::from)
+                    .collect(),
+            }
         });
         Ok(stores.answer(milestone))
+    }
+
+    /// Every milestone of the repository, open and closed, by number.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn milestones(&self) -> Result<Answer<Vec<MilestoneInfo>>> {
+        let stores = Stores::new(self)?;
+        let milestones = stores.own.milestones.clone();
+        Ok(stores.answer(milestones))
     }
 }
 
@@ -512,12 +548,17 @@ impl<'a> Stores<'a> {
     }
 
     fn milestone_title(&self, name: &str) -> Option<&str> {
-        let titles = self
+        let listed = self
+            .own
+            .milestones
+            .iter()
+            .map(|milestone| milestone.title.as_str());
+        let named = self
             .own
             .issues
             .values()
-            .filter_map(|issue| issue.milestone.as_deref())
-            .collect();
+            .filter_map(|issue| issue.milestone.as_deref());
+        let titles = listed.chain(named).collect();
         milestone::find(&titles, name)
     }
 

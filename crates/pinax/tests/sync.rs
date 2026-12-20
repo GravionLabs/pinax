@@ -13,7 +13,8 @@ use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
-    Comment, Cost, IssueRef, Mirror, Outcome, ReadyFilter, Refresh, RefreshOptions, State,
+    Comment, Cost, IssueRef, MilestoneInfo, Mirror, Outcome, ReadyFilter, Refresh, RefreshOptions,
+    State,
 };
 use serde_json::{Value, json};
 
@@ -112,6 +113,8 @@ struct Data {
     elsewhere: BTreeMap<String, (&'static str, Option<&'static str>)>,
     /// The status and message of every request for one of those.
     elsewhere_refusal: Option<(u16, &'static str)>,
+    /// The REST list of milestones.
+    milestones: Vec<Value>,
 }
 
 struct FakeGitHub {
@@ -199,6 +202,13 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
             extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
         }
         (200, items.to_string())
+    } else if path.contains("/milestones?") {
+        let page: usize = path
+            .split_once("&page=")
+            .and_then(|(_, page)| page.parse().ok())
+            .unwrap_or(1);
+        let items = data.milestones.iter().skip((page - 1) * 100).take(100);
+        (200, Value::Array(items.cloned().collect()).to_string())
     } else if !path.contains('?') {
         single(&data, &path)
     } else {
@@ -606,7 +616,7 @@ fn the_first_refresh_stores_every_issue_with_its_links() -> TestResult {
 }
 
 #[test]
-fn nothing_changed_costs_three_conditional_calls_and_no_query() -> TestResult {
+fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
     let fixture = Fixture::synced()?;
 
     let refresh = fixture.refresh()?;
@@ -614,7 +624,7 @@ fn nothing_changed_costs_three_conditional_calls_and_no_query() -> TestResult {
     let requests = fixture.server.take_requests();
     assert_eq!(
         methods(&requests),
-        [("GET", 304), ("GET", 304), ("GET", 304)]
+        [("GET", 304), ("GET", 304), ("GET", 304), ("GET", 304)]
     );
     assert!(
         requests
@@ -633,11 +643,15 @@ fn nothing_changed_costs_three_conditional_calls_and_no_query() -> TestResult {
         "{}",
         requests[2].path
     );
+    assert_eq!(
+        requests[3].path,
+        "/repos/o/r/milestones?state=all&per_page=100&page=1"
+    );
     assert_eq!(refresh.outcome, Outcome::Incremental);
     assert_eq!(
         refresh.cost,
         Cost {
-            rest_calls: 3,
+            rest_calls: 4,
             graphql_points: 0
         }
     );
@@ -645,7 +659,7 @@ fn nothing_changed_costs_three_conditional_calls_and_no_query() -> TestResult {
 }
 
 #[test]
-fn two_changed_issues_cost_three_calls_and_one_query() -> TestResult {
+fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
     let fixture = Fixture::synced()?;
     for number in [1, 2] {
         if let Some(issue) = fixture.server.data().issues.get_mut(&number) {
@@ -661,12 +675,18 @@ fn two_changed_issues_cost_three_calls_and_one_query() -> TestResult {
     let requests = fixture.server.take_requests();
     assert_eq!(
         methods(&requests),
-        [("GET", 304), ("GET", 200), ("POST", 200), ("GET", 304)]
+        [
+            ("GET", 304),
+            ("GET", 200),
+            ("POST", 200),
+            ("GET", 304),
+            ("GET", 304)
+        ]
     );
     assert_eq!(
         refresh.cost,
         Cost {
-            rest_calls: 3,
+            rest_calls: 4,
             graphql_points: 1
         }
     );
@@ -755,7 +775,8 @@ fn a_store_of_schema_version_5_gets_the_parents_with_its_next_refresh() -> TestR
     }
     let path = fixture.mirror()?.path().to_owned();
     rusqlite::Connection::open(path)?.execute_batch(
-        "ALTER TABLE issue DROP COLUMN parent_repo;
+        "DROP TABLE milestone;
+         ALTER TABLE issue DROP COLUMN parent_repo;
          ALTER TABLE issue DROP COLUMN parent_number;
          PRAGMA user_version = 5;",
     )?;
@@ -785,8 +806,9 @@ fn new_events_are_read_over_pages_down_to_the_last_one_seen() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    // Three event pages, down to event 10, the issues and the comments.
-    assert_eq!(refresh.cost.rest_calls, 5);
+    // Three event pages, down to event 10, the issues, the comments and the
+    // milestones.
+    assert_eq!(refresh.cost.rest_calls, 6);
     let mirror = fixture.mirror()?;
     for number in [2, 3] {
         assert_eq!(mirror.issue(number)?.ok_or("missing")?.body, "by event");
@@ -900,12 +922,12 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     fixture.refresh()?;
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    // Full: the events and the comments, three pages of issues and three further
-    // pages of labels.
+    // Full: the events, the comments and the milestones, three pages of issues
+    // and three further pages of labels.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t2\t6\n\
-         2026-12-20T00:01:02Z\tgithub.com/o/r\t3\t0\n"
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t6\n\
+         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\n"
     );
     Ok(())
 }
@@ -1536,5 +1558,154 @@ fn a_blocker_that_is_forbidden_is_unknown_but_a_spent_quota_fails_the_refresh() 
         Some((403, "Resource protected by organization SAML enforcement."));
     fixture.refresh()?;
     assert_eq!(ready(&fixture)?, [0_u64; 0]);
+    Ok(())
+}
+
+fn fake_milestone(number: u64, title: &str) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "description": format!("about {number}"),
+        "state": "open",
+        "due_on": "2027-01-31T08:00:00Z",
+        "html_url": format!("https://github.com/o/r/milestone/{number}"),
+        "open_issues": 2,
+        "closed_issues": 1,
+    })
+}
+
+/// The number, title and state of each stored milestone.
+fn milestones(fixture: &Fixture) -> pinax::Result<Vec<(u64, String, State)>> {
+    let answer = fixture.mirror()?.milestones()?;
+    Ok(answer
+        .result
+        .into_iter()
+        .map(|milestone| (milestone.number, milestone.title, milestone.state))
+        .collect())
+}
+
+/// The status of each request for the milestones.
+fn milestone_requests(fixture: &Fixture) -> Vec<u16> {
+    fixture
+        .server
+        .take_requests()
+        .iter()
+        .filter(|request| request.path.contains("/milestones?"))
+        .map(|request| request.status)
+        .collect()
+}
+
+#[test]
+fn a_new_changed_closed_and_deleted_milestone_is_followed() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let open = |number, title: &str| (number, title.to_owned(), State::Open);
+
+    fixture.server.data().milestones = vec![fake_milestone(1, "M001")];
+    fixture.refresh()?;
+    assert_eq!(milestone_requests(&fixture), [200]);
+    assert_eq!(
+        fixture.mirror()?.milestones()?.result,
+        [MilestoneInfo {
+            number: 1,
+            title: "M001".to_owned(),
+            description: Some("about 1".to_owned()),
+            state: State::Open,
+            due_on: Some("2027-01-31T08:00:00Z".to_owned()),
+            html_url: "https://github.com/o/r/milestone/1".to_owned(),
+            open_issues: 2,
+            closed_issues: 1,
+        }]
+    );
+
+    fixture.refresh()?;
+    assert_eq!(milestone_requests(&fixture), [304]);
+    assert_eq!(milestones(&fixture)?, [open(1, "M001")]);
+
+    // A rename changes no issue on GitHub, but the stored ones follow it.
+    fixture.server.data().milestones = vec![fake_milestone(1, "M001 renamed")];
+    fixture.refresh()?;
+    assert_eq!(milestones(&fixture)?, [open(1, "M001 renamed")]);
+    let renamed = fixture.mirror()?.milestone("M001 renamed")?.result;
+    assert_eq!(renamed.ok_or("not found")?.issues.len(), 3);
+
+    fixture.server.data().milestones[0]["state"] = json!("closed");
+    fixture.refresh()?;
+    assert_eq!(
+        milestones(&fixture)?,
+        [(1, "M001 renamed".to_owned(), State::Closed)]
+    );
+
+    fixture.server.data().milestones.clear();
+    fixture.refresh()?;
+    assert_eq!(milestones(&fixture)?, []);
+    assert_eq!(fixture.mirror()?.milestone("M001 renamed")?.result, None);
+    assert_eq!(
+        fixture.mirror()?.issue(1)?.ok_or("no issue")?.milestone,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_milestone_without_issues_is_found() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().milestones = vec![fake_milestone(2, "M002 empty (1.2.0)")];
+
+    fixture.refresh()?;
+
+    let found = fixture.mirror()?.milestone("M2")?.result;
+    let found = found.ok_or("not found")?;
+    assert_eq!(found.title, "M002 empty (1.2.0)");
+    assert_eq!(found.number, Some(2));
+    assert_eq!(found.issues, []);
+    Ok(())
+}
+
+#[test]
+fn milestones_over_several_pages_are_all_read_and_a_later_one_is_seen() -> TestResult {
+    let fixture = Fixture::new()?;
+    let add = |numbers: std::ops::RangeInclusive<u64>| {
+        let more = numbers.map(|number| fake_milestone(number, &format!("M{number}")));
+        fixture.server.data().milestones.extend(more);
+    };
+    let count = || -> pinax::Result<usize> { Ok(milestones(&fixture)?.len()) };
+    add(1..=100);
+    fixture.refresh()?;
+    assert_eq!(count()?, 100);
+    fixture.server.take_requests();
+
+    fixture.refresh()?;
+    assert_eq!(milestone_requests(&fixture), [304, 304]);
+
+    // The first page stays as it was.
+    add(101..=101);
+    fixture.refresh()?;
+    assert_eq!(count()?, 101);
+    fixture.server.take_requests();
+
+    fixture.server.data().milestones[100]["title"] = json!("changed");
+    fixture.refresh()?;
+    assert_eq!(milestone_requests(&fixture), [304, 200, 200, 200]);
+    assert_eq!(count()?, 101);
+    assert_eq!(milestones(&fixture)?[100].1, "changed");
+    Ok(())
+}
+
+#[test]
+fn a_store_of_schema_version_6_gets_the_milestones_with_its_next_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().milestones = vec![fake_milestone(1, "M001")];
+    fixture.refresh()?;
+    let path = fixture.mirror()?.path().to_owned();
+    // A store of that version has no `ETag` of the milestones.
+    rusqlite::Connection::open(path)?.execute_batch(
+        "DROP TABLE milestone;
+         DELETE FROM etag WHERE url LIKE '%/milestones?%';
+         PRAGMA user_version = 6;",
+    )?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    assert_eq!(milestones(&fixture)?, [(1, "M001".to_owned(), State::Open)]);
     Ok(())
 }

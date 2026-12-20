@@ -42,13 +42,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
 | `show` | One issue with links and comments. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
-| `milestone` | The issues of a milestone, found by title, `M<n>` or version. |
+| `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
+| `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
 | `status` | Store path, age, last full resync and last quota cost. |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
 
-The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
+The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone`, `milestones` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
 
 ## List the issues
 
