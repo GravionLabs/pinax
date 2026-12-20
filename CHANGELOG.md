@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.13.1] — 2026-12-20
+
+### Bug Fixes
+- **wrapper**: Every issue write through gh marks the copy stale
+
+
 ## [0.13.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.13.0 [skip ci]
+
 
 ### Features
 - **cli**: Pinax list and the MCP tool list
