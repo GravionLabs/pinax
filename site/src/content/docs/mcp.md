@@ -46,7 +46,8 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 
 | Tool | Arguments | Answer |
 | --- | --- | --- |
-| `ready`, `blocked` | | as the command with `--json` |
+| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional) | as the command with `--json` and the same options |
+| `blocked` | | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
 | `milestone` | `title` | as the command with `--json` |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |

@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use pinax::{report, wrapper};
 
 const USAGE: &str = "usage: pinax --version
-       pinax ready|blocked|show <nr>|tree <nr>|milestone <title>
+       pinax ready [--labeled-ready] [--milestone <title>]
+             [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
+       pinax blocked|show <nr>|tree <nr>|milestone <title>
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax refresh [--full] [--repo [host/]owner/repo] [--account <name>] [--json]
        pinax status [--repo [host/]owner/repo] [--json]

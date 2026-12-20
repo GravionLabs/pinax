@@ -167,6 +167,53 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
 }
 
 #[test]
+fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let numbers = |result: &Value| -> Vec<u64> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect()
+    };
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let ready = tools
+        .iter()
+        .find(|tool| tool["name"] == "ready")
+        .ok_or("no ready")?;
+    let properties = &ready["inputSchema"]["properties"];
+    assert_eq!(properties["labeled_ready"]["type"], "boolean");
+    assert_eq!(properties["milestone"]["type"], "string");
+    assert_eq!(ready["inputSchema"]["required"], json!([]));
+
+    assert_eq!(numbers(&server.call("ready", &json!({}))?), [2, 4]);
+    assert_eq!(
+        numbers(&server.call("ready", &json!({ "labeled_ready": true }))?),
+        [2]
+    );
+    assert_eq!(
+        numbers(&server.call("ready", &json!({ "milestone": "M2" }))?),
+        [4]
+    );
+    let both = server.call(
+        "ready",
+        &json!({ "labeled_ready": true, "milestone": "M2" }),
+    )?;
+    assert_eq!(numbers(&both), Vec::<u64>::new());
+    assert_eq!(both["isError"], Value::Null);
+
+    let unknown = server.call("ready", &json!({ "milestone": "M9" }))?;
+    assert_eq!(unknown["isError"], true);
+    let text = unknown["content"][0]["text"].as_str().ok_or("no text")?;
+    assert_eq!(text, "no milestone \"M9\"");
+    Ok(())
+}
+
+#[test]
 fn closing_stdin_ends_the_process_within_one_second() -> TestResult {
     let fixture = Fixture::new()?;
     let mut idle = Server::start(&fixture, &REPOSITORY, None)?;

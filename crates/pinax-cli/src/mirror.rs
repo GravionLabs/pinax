@@ -38,7 +38,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Verb {
     /// Open PBIs and Bugs that nothing holds back
-    Ready(Query),
+    Ready {
+        /// Only issues with the label `ready`
+        #[arg(long)]
+        labeled_ready: bool,
+        /// Only issues of this milestone, found as by `milestone`
+        #[arg(long, value_name = "TITLE")]
+        milestone: Option<String>,
+        #[command(flatten)]
+        query: Query,
+    },
     /// Open issues with an open or unknown blocker
     Blocked(Query),
     /// One issue with body, links and comments
@@ -349,13 +358,30 @@ fn of(query: &Query) -> Result<Mirror, Failure> {
     current(mirror, query.account.account.clone(), query.max_age)
 }
 
+/// `ready` with its two filters; an unknown milestone is an error.
+fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Result<String, Failure> {
+    let mirror = of(query)?;
+    if let Some(title) = &milestone {
+        found(mirror.milestone(title)?, || {
+            format!("no milestone {title:?}")
+        })?;
+    }
+    let filter = ReadyFilter {
+        ready_label: labeled_ready,
+        milestone,
+    };
+    let answer = mirror.ready(&filter)?;
+    render(query.target.json, &answer, || summaries(&answer.result))
+}
+
 /// The text a command prints.
 fn answer(command: Verb) -> Result<String, Failure> {
     match command {
-        Verb::Ready(query) => {
-            let answer = of(&query)?.ready(&ReadyFilter::default())?;
-            render(query.target.json, &answer, || summaries(&answer.result))
-        }
+        Verb::Ready {
+            labeled_ready,
+            milestone,
+            query,
+        } => ready(&query, labeled_ready, milestone),
         Verb::Blocked(query) => {
             let answer = of(&query)?.blocked()?;
             render(query.target.json, &answer, || {

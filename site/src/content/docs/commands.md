@@ -6,7 +6,8 @@ description: Every command and option of pinax, its output and its exit codes.
 ## Commands
 
 ```sh
-pinax ready                  # open PBIs and Bugs that nothing holds back
+pinax ready [--labeled-ready] [--milestone <title>]
+                             # open PBIs and Bugs that nothing holds back
 pinax blocked                # open issues with an open or unknown blocker
 pinax show <nr>              # one issue with body, links and comments
 pinax tree <nr>              # an issue and its sub-issues
@@ -50,7 +51,7 @@ The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is des
 
 Each query refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
 
-- `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines.
+- `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines. Two options narrow the list: `--labeled-ready` keeps only the issues with the label `ready`, and `--milestone <title>` keeps only the issues of that milestone and those below its open Features. The milestone is found as by `milestone`; an unknown one exits 1. Both options together keep the issues that meet both.
 - `blocked` lists the open issues that have an open or unknown blocker, with those blockers. A blocker closed as not planned or as a duplicate is not listed here, but it still keeps its issue out of `ready`.
 - `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, sub-issues, blockers, body and comments (oldest first).
 - `tree <nr>` prints the issue and its sub-issues, all levels, with their state.
