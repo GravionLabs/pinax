@@ -17,7 +17,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use setup::{default_directory, remove, setup, status};
+pub use setup::{default_directory, is_installed, remove, setup, status};
 
 /// The directory of the call log.
 pub(crate) fn log_directory() -> Option<PathBuf> {

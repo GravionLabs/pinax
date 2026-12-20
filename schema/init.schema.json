@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/init.schema.json",
+  "title": "pinax init --json",
+  "description": "The first sync of a repository and what was set up.",
+  "type": "object",
+  "required": ["repository", "sync", "wrapper", "mcp", "hints"],
+  "additionalProperties": false,
+  "properties": {
+    "repository": { "type": "string", "description": "host/owner/repo" },
+    "sync": {
+      "type": "object",
+      "required": ["outcome", "rest_calls", "graphql_points"],
+      "additionalProperties": false,
+      "properties": {
+        "outcome": { "enum": ["skipped", "incremental", "full"] },
+        "rest_calls": { "type": "integer", "minimum": 0 },
+        "graphql_points": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "wrapper": {
+      "type": "object",
+      "required": ["state", "message", "commands"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "$ref": "#/$defs/state" },
+        "message": { "type": ["string", "null"] },
+        "commands": { "$ref": "#/$defs/texts" }
+      }
+    },
+    "mcp": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["harness", "state", "message", "commands"],
+        "additionalProperties": false,
+        "properties": {
+          "harness": { "enum": ["claude", "codex", "opencode"] },
+          "state": { "$ref": "#/$defs/state" },
+          "message": { "type": ["string", "null"] },
+          "commands": { "$ref": "#/$defs/texts" }
+        }
+      }
+    },
+    "hints": { "$ref": "#/$defs/texts" }
+  },
+  "$defs": {
+    "state": {
+      "description": "installed: by this run; present: before it; failed: tried; manual: left to the user.",
+      "enum": ["installed", "present", "failed", "manual"]
+    },
+    "texts": { "type": "array", "items": { "type": "string" } }
+  }
+}

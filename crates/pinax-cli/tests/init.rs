@@ -1,0 +1,328 @@
+//! `pinax init` and `pinax config` against a fake server, a temporary home and
+//! fake `gh`, `claude`, `codex` and `opencode`, the only programs on `PATH`.
+
+mod common;
+mod fixture;
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use fixture::{Fixture, check};
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const PINAX: &str = env!("CARGO_BIN_EXE_pinax");
+
+/// A fake harness: it records its calls, knows the server once it was added and
+/// fails to add it next to a file `<itself>.broken`.
+#[cfg(unix)]
+const HARNESS: &str = r#"#!/bin/sh
+echo "$*" >> "$0.calls"
+if [ "$2" = get ]; then [ -f "$0.added" ]; exit; fi
+if [ -f "$0.broken" ]; then echo "harness broke" >&2; exit 3; fi
+: > "$0.added"
+"#;
+
+#[cfg(windows)]
+const HARNESS: &str = r#"@echo off
+echo %*>>"%~f0.calls"
+if not "%2"=="get" goto add
+if exist "%~f0.added" exit /b 0
+exit /b 1
+:add
+if exist "%~f0.broken" (echo harness broke 1>&2& exit /b 3)
+type nul > "%~f0.added"
+"#;
+
+struct Machine(Fixture);
+
+impl Machine {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let fixture = Fixture::new()?;
+        let bin = fixture.root.join("bin");
+        fs::create_dir_all(&bin)?;
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let fake = Path::new(PINAX)
+            .with_file_name("examples")
+            .join(format!("fake_gh{suffix}"));
+        let gh = bin.join(format!("gh{suffix}"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fake, gh)?;
+        #[cfg(not(unix))]
+        fs::copy(fake, gh)?;
+        Ok(Self(fixture))
+    }
+
+    fn harness_file(&self, name: &str) -> PathBuf {
+        let extension = if cfg!(windows) { ".cmd" } else { "" };
+        self.0.root.join("bin").join(format!("{name}{extension}"))
+    }
+
+    /// Puts the fake harness `name` on `PATH`.
+    fn harness(&self, name: &str) -> TestResult {
+        let file = self.harness_file(name);
+        fs::write(&file, HARNESS)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    fn beside(&self, name: &str, what: &str) -> PathBuf {
+        let mut file = self.harness_file(name).into_os_string();
+        file.push(what);
+        file.into()
+    }
+
+    fn calls(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.beside(name, ".calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .collect()
+    }
+
+    fn wrapper(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.0.root.join("pinax").join("bin").join("gh.exe")
+        } else {
+            self.0.root.join(".local").join("bin").join("gh")
+        }
+    }
+
+    fn config_file(&self) -> PathBuf {
+        self.0.root.join("config").join("pinax").join("config.toml")
+    }
+
+    fn pinax(&self, args: &[&str]) -> std::io::Result<Output> {
+        self.0
+            .command(PINAX)
+            .args(args)
+            .env("PATH", self.0.root.join("bin"))
+            .env("XDG_CONFIG_HOME", self.0.root.join("config"))
+            .env("APPDATA", self.0.root.join("config"))
+            .output()
+    }
+
+    /// The output of a command that has to succeed.
+    fn text(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let out = self.pinax(args)?;
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    /// The JSON of a command, checked against the schema `name`.
+    fn json(&self, name: &str, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+        let value: Value = serde_json::from_str(&self.text(&[args, &["--json"]].concat())?)?;
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schema")
+            .join(format!("{name}.schema.json"));
+        check(&value, &serde_json::from_str(&fs::read_to_string(file)?)?)?;
+        Ok(value)
+    }
+}
+
+const INIT: [&str; 3] = ["init", "--repo", "o/r"];
+
+#[test]
+fn init_without_a_terminal_syncs_and_only_prints_the_commands() -> TestResult {
+    let machine = Machine::new()?;
+    for harness in ["claude", "codex", "opencode"] {
+        machine.harness(harness)?;
+    }
+
+    let done = machine.json("init", &INIT)?;
+
+    assert_eq!(done["repository"], "github.com/o/r");
+    assert_eq!(done["sync"]["outcome"], "full");
+    assert_eq!(done["wrapper"]["state"], "manual");
+    assert_eq!(done["wrapper"]["commands"], json!(["pinax setup-wrapper"]));
+    assert_eq!(
+        done["mcp"][0]["commands"],
+        json!(["claude mcp add pinax -- pinax mcp --repo github.com/o/r"])
+    );
+    assert_eq!(
+        done["mcp"][1]["commands"],
+        json!(["codex mcp add pinax -- pinax mcp --repo github.com/o/r"])
+    );
+    let opencode = done["mcp"][2]["commands"][0].as_str().unwrap_or_default();
+    assert!(
+        opencode.contains(r#"["pinax","mcp","--repo","github.com/o/r"]"#),
+        "{opencode}"
+    );
+    let text = machine.text(&INIT)?;
+    assert!(text.contains("    pinax setup-wrapper\n"), "{text}");
+    for harness in ["claude", "codex", "opencode"] {
+        assert_eq!(machine.calls(harness), Vec::<String>::new(), "{harness}");
+    }
+    assert!(!machine.wrapper().exists());
+    assert!(!machine.config_file().exists());
+    assert_eq!(fs::read_dir(machine.0.root.join("work"))?.count(), 0);
+    assert_eq!(machine.0.writes(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn init_with_both_flags_installs_once() -> TestResult {
+    let machine = Machine::new()?;
+    machine.harness("claude")?;
+    machine.harness("codex")?;
+    let args = [&INIT[..], &["--wrapper", "--mcp"]].concat();
+
+    let first = machine.json("init", &args)?;
+    assert_eq!(first["wrapper"]["state"], "installed");
+    assert!(machine.wrapper().is_file());
+    let states = |done: &Value| {
+        done["mcp"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|one| one["state"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(&first), ["installed", "installed"]);
+
+    let second = machine.json("init", &args)?;
+    assert_eq!(second["wrapper"]["state"], "present");
+    assert_eq!(states(&second), ["present", "present"]);
+    for harness in ["claude", "codex"] {
+        let added: Vec<_> = machine
+            .calls(harness)
+            .into_iter()
+            .filter(|call| call.starts_with("mcp add"))
+            .collect();
+        assert_eq!(added, ["mcp add pinax -- pinax mcp --repo github.com/o/r"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failing_harness_is_reported_and_the_sync_stays() -> TestResult {
+    let machine = Machine::new()?;
+    machine.harness("claude")?;
+    fs::write(machine.beside("claude", ".broken"), "")?;
+
+    let done = machine.json("init", &[&INIT[..], &["--mcp"]].concat())?;
+
+    assert_eq!(done["mcp"][0]["state"], "failed");
+    let message = done["mcp"][0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("harness broke"), "{message}");
+    assert_eq!(
+        done["mcp"][0]["commands"],
+        json!(["claude mcp add pinax -- pinax mcp --repo github.com/o/r"])
+    );
+    assert_eq!(done["wrapper"]["state"], "manual");
+    let status: Value =
+        serde_json::from_str(&machine.text(&["status", "--repo", "o/r", "--json"])?)?;
+    assert!(status["last_full_resync"].is_string());
+    Ok(())
+}
+
+#[test]
+fn init_refuses_an_unknown_account_and_names_how_to_keep_a_known_one() -> TestResult {
+    let machine = Machine::new()?;
+
+    let refused = machine.pinax(&[&INIT[..], &["--account", "nobody", "--mcp"]].concat())?;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+
+    // The fake server knows only one token, the fake gh prints another.
+    let known = machine.pinax(&[&INIT[..], &["--account", "jdoe"]].concat())?;
+    let message = String::from_utf8_lossy(&known.stderr);
+    assert!(message.contains("401"), "{message}");
+    assert!(!message.contains("gho_login1"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn config_creates_the_file_and_keeps_what_it_holds() -> TestResult {
+    let machine = Machine::new()?;
+    let file = machine.config_file();
+
+    assert_eq!(machine.text(&["config", "list"])?, "");
+    machine.json("config", &["config", "unset", "max-age"])?;
+    assert!(!file.exists());
+
+    machine.text(&["config", "set", "accounts.github.com/o", "jdoe"])?;
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        "[accounts]\n\"github.com/o\" = \"jdoe\"\n"
+    );
+    let kept = "# mine\n[accounts]\n\"github.com/o\" = \"jdoe\" # work\n";
+    fs::write(&file, kept)?;
+
+    let set = machine.json("config", &["config", "set", "max-age", "60"])?;
+    assert_eq!(set["settings"], json!([{ "key": "max-age", "value": 60 }]));
+    let listed = machine.json("config", &["config", "list"])?;
+    assert_eq!(
+        listed["settings"],
+        json!([
+            { "key": "max-age", "value": 60 },
+            { "key": "accounts.github.com/o", "value": "jdoe" },
+        ])
+    );
+    assert_eq!(machine.text(&["config", "get", "max-age"])?, "60\n");
+    assert_eq!(
+        machine.text(&["config", "list"])?,
+        "max-age = 60\naccounts.github.com/o = jdoe\n"
+    );
+
+    let unset = machine.json("config", &["config", "unset", "max-age"])?;
+    assert_eq!(
+        unset["settings"],
+        json!([{ "key": "max-age", "value": null }])
+    );
+    assert_eq!(fs::read_to_string(&file)?, kept);
+    let path = machine.json("config", &["config", "path"])?;
+    assert_eq!(path["path"].as_str().map(PathBuf::from), Some(file));
+    Ok(())
+}
+
+#[test]
+fn config_refuses_what_it_cannot_set() -> TestResult {
+    let machine = Machine::new()?;
+    for (args, message) in [
+        (&["get", "max-age"][..], "max-age is not set"),
+        (&["get", "color"], "unknown key"),
+        (&["set", "color", "red"], "unknown key"),
+        (&["unset", "accounts"], "unknown key"),
+        (&["set", "max-age", "soon"], "invalid value"),
+        (
+            &["set", "accounts.github.com", "nobody"],
+            "no token for the account \"nobody\"",
+        ),
+    ] {
+        let out = machine.pinax(&[&["config"], args].concat())?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(message), "{args:?}: {said}");
+    }
+    assert!(!machine.config_file().exists());
+    Ok(())
+}
+
+#[test]
+fn a_query_without_max_age_uses_the_one_of_the_file() -> TestResult {
+    let machine = Machine::new()?;
+    let ready = ["ready", "--repo", "o/r"];
+    machine.text(&ready)?;
+    let first = machine.0.requests().len();
+    machine.text(&ready)?;
+    assert_eq!(machine.0.requests().len(), first, "30 s without a file");
+
+    machine.text(&["config", "set", "max-age", "0"])?;
+    machine.text(&ready)?;
+    let second = machine.0.requests().len();
+    assert!(second > first);
+
+    machine.text(&[&ready[..], &["--max-age", "3600"]].concat())?;
+    assert_eq!(machine.0.requests().len(), second, "the flag wins");
+    Ok(())
+}

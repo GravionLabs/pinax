@@ -22,6 +22,10 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .as_slice()
     {
         ["--version"] => writeln!(stdout, "gh version 9.9.9")?,
+        ["auth", "token", .., "--user", "nobody"] => {
+            eprintln!("no oauth token found for nobody");
+            return Ok(ExitCode::FAILURE);
+        }
         ["auth", "token", ..] => writeln!(stdout, "gho_login1")?,
         _ if std::env::var_os("FAKE_GH_FAIL").is_some() => {
             eprintln!("boom");

@@ -18,9 +18,6 @@ use crate::mirror::{Failure, Refreshed, Repository, current, found, open, refres
 /// The protocol revisions this server speaks, the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// A query refreshes first when the copy is older, as on the command line.
-const MAX_AGE: u64 = 30;
-
 /// How long a call in progress may still run after stdin has closed.
 const GRACE: Duration = Duration::from_millis(500);
 
@@ -197,7 +194,8 @@ impl Server {
     }
 
     fn current(&self) -> Result<Mirror, Failure> {
-        current(self.open()?, self.account.clone(), MAX_AGE)
+        // The age of the copy that needs a refresh is that of the command line.
+        current(self.open()?, self.account.clone(), None)
     }
 
     fn refresh(&self, full: bool) -> Result<Value, Failure> {

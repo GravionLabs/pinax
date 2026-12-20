@@ -14,6 +14,12 @@ pinax milestone <title>      # the issues of a milestone
 pinax refresh [--full]       # bring the copy up to date now
 pinax status                 # store path, age, last full resync, last quota cost
 pinax mcp                    # serve the queries over MCP on stdio
+pinax init                   # first sync, then gh wrapper and MCP server
+pinax config list            # the settings of the configuration file
+pinax config get <key>       # one setting
+pinax config set <key> <value>
+pinax config unset <key>
+pinax config path            # where the configuration file is
 pinax gh [<gh argument>...]  # run gh through the wrapper
 pinax report                 # who uses the quota on one day
 pinax setup-wrapper          # place a gh wrapper
@@ -22,18 +28,20 @@ pinax remove-wrapper         # delete the wrapper
 pinax --version              # pinax <version>; also -V
 ```
 
-`pinax` without arguments prints the usage and exits 2. The mirror commands (`ready` to `mcp`) print their own help with `--help` or `-h`.
+`pinax` without arguments prints the usage and exits 2. The mirror commands (`ready` to `config`) print their own help with `--help` or `-h`.
 
-The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is described under [MCP server](/mcp), `gh` and the wrapper commands under [gh wrapper](/gh-wrapper) and `report` under [Report](/report).
+The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is described under [MCP server](/mcp), `gh` and the wrapper commands under [gh wrapper](/gh-wrapper) `report` under [Report](/report) and `config` under [Configuration](/configuration#configuration-file). `init` is described [below](#init).
 
 ## Options
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
-| `--account <name>` | queries, `refresh`, `mcp` | The `gh` account, see [Accounts](/configuration#accounts). |
-| `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default 30), see [Refresh and freshness](/refresh). |
-| `--json` | queries, `refresh`, `status`, `report` | Print one JSON object instead of text. |
+| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
+| `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
+| `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
+| `--json` | queries, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
+| `--wrapper` | `init` | Install the gh wrapper without asking. |
+| `--mcp` | `init` | Register the MCP server without asking. |
 | `--full` | `refresh` | Read all issues and comments again. |
 | `--day <YYYY-MM-DD>` | `report` | The UTC day of the report (default: today). |
 | `--dir <dir>` | `setup-wrapper`, `wrapper-status`, `remove-wrapper` | The directory of the wrapper. |
@@ -56,6 +64,17 @@ In the text output, control characters in text from GitHub are replaced by space
 
 `refresh` always asks GitHub and prints what it did (`full` or `incremental`) with the REST calls and GraphQL points it cost. `status` asks nothing; it prints the repository, the database file, the age of the copy, the last full resync and the last quota cost.
 
+## Init
+
+`pinax init` sets up pinax for one repository. It asks GitHub for the repository, which checks the access, and runs the first sync. Then it offers two things that change files outside pinax:
+
+- the [gh wrapper](/gh-wrapper), as `pinax setup-wrapper` installs it;
+- the [MCP server](/mcp), with `claude mcp add` and `codex mcp add` for those found on `PATH`. For OpenCode it prints the lines to add.
+
+On a terminal it asks before each of the two and installs nothing without a yes. Without a terminal, or with `--json`, it asks nothing and prints the commands. `--wrapper` and `--mcp` answer with yes, for scripts.
+
+Running it again is safe: what is installed already stays as it is. A wrapper or a harness call that fails is reported with the commands to run; the sync stays and the exit code is 0. With `--json`, check the `state` of each entry. When `--repo` names another repository than the `origin` of the current directory, the registered server gets `--repo` too. `--account` is used for this run only; `init` prints the `pinax config set` call that keeps it.
+
 ## JSON output
 
 With `--json` a command prints one JSON object. Each one follows a schema in [`schema/`](https://github.com/GravionLabs/pinax/tree/main/schema):
@@ -69,6 +88,8 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `milestone` | [`milestone`](https://github.com/GravionLabs/pinax/blob/main/schema/milestone.schema.json) | `{"as_of", "result": {"title", "issues"}}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost"}` |
+| `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
+| `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
 | `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "hours"}` |
 
 `as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). For example:
@@ -82,7 +103,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | Code | Meaning |
 | --- | --- |
 | 0 | ok |
-| 1 | Error, with a message on stderr; also an unknown issue or milestone. |
+| 1 | Error, with a message on stderr; also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
 | 2 | Usage error; also no `--repo` outside a repository with an `origin`, and a `--day` that is no date. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).
