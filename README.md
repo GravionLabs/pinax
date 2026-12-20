@@ -12,6 +12,27 @@ Agents ask the same questions of GitHub over and over: which issues are ready, w
 
 Status: early. The library stores, refreshes and queries the mirror; the CLI has the queries, the MCP server, the `gh` wrapper and the report. See the issues and the milestones.
 
+## Install
+
+Download the archive for your system from the [latest release](https://github.com/GravionLabs/pinax/releases/latest) and put `pinax` on your `PATH`:
+
+| System | Archive |
+| --- | --- |
+| Linux (x86_64) | `pinax-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS (Apple silicon) | `pinax-aarch64-apple-darwin.tar.gz` |
+| macOS (Intel) | `pinax-x86_64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `pinax-x86_64-pc-windows-msvc.zip` |
+
+Each archive has a `.sha256` file to check the download.
+
+From source, with a Rust toolchain:
+
+```sh
+cargo install --git https://github.com/GravionLabs/pinax --locked pinax-cli
+```
+
+pinax reads GitHub with the token of the [GitHub CLI](https://cli.github.com) `gh` or of `GH_TOKEN`, see [Accounts](#accounts).
+
 ## Commands
 
 ```sh
