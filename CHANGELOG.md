@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.3.0] — 2026-12-20
+
+### Features
+- **sync**: Incremental refresh with ETag checks and a daily full resync
+
+
 ## [0.2.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.2.0 [skip ci]
+
 
 ### Features
 - **store**: SQLite store per repository with a versioned schema
