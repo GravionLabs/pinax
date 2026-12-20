@@ -1,0 +1,172 @@
+# ADR 0001: pinax is a one-way read mirror of GitHub issues
+
+- Status: Proposed
+- Date: 2026-12-20
+- Issues: #3
+
+## Context
+
+Coding agents ask GitHub the same questions again and again: which issues are ready, what blocks what, what belongs to a milestone. Each question costs API quota. A local copy answers most of them for free, but only if it is clear which side is right, how the copy learns about changes, and when it must not be used.
+
+pinax runs next to short-lived agent sessions, often several checkouts and worktrees of one repository at once, on macOS, Linux and Windows. [poimen](https://github.com/GravionLabs/poimen) embeds it.
+
+## Decision
+
+### Source of truth
+
+GitHub is the only source of truth. pinax never writes through its copy; every write goes to GitHub.
+
+### Change detection by pull
+
+A refresh does this:
+
+1. Ask `GET /repos/{owner}/{repo}/issues?state=all&since=<watermark>` and `GET /repos/{owner}/{repo}/issues/events` with their stored ETags. A `304` costs no quota. pinax respects `X-Poll-Interval` when GitHub sends it; these two endpoints did not send it on 2026-12-20.
+2. Read all changed issues (those listed and those named by new events) with one GraphQL query.
+
+A full resync runs once a day, or on `--full`, to catch deletions, transfers and every change that neither request reports.
+
+pinax uses no webhooks: they need a reachable endpoint or a running process.
+
+### Refresh on demand only
+
+A read checks GitHub when the last check is older than N = 30 s (configurable); otherwise it answers from the copy. Without a reader nothing happens: nothing is scheduled and there is no daemon. The daily full resync therefore runs with the first read after it is due.
+
+A read that decides a write (a claim, a milestone assignment, a ready mark) reads GitHub live, not the copy.
+
+### Implementation
+
+- pinax is written in Rust, so poimen can embed it as a library.
+- The store is SQLite, through `rusqlite` with the bundled build.
+- There is one store per repository, shared by all checkouts and worktrees, never inside `.git/`:
+  - macOS and Linux: `${XDG_STATE_HOME:-~/.local/state}/pinax/<host>/<owner>/<repo>`
+  - Windows: `%LOCALAPPDATA%\pinax\<host>\<owner>\<repo>`
+- The store key and the sync take a host. Only github.com is tested in v1.
+- macOS, Linux and Windows are supported from the start.
+- Project fields (Project #17 Status) are not mirrored in v1.
+
+## Consequences
+
+- Reads are cheap and can be up to 30 s old. A caller that cannot accept that reads live.
+- There is nothing to install, keep running or expose to the network.
+- A change that only shows in events must be picked up from `issues/events`: the `since=` list alone misses sub-issue and blocked-by changes.
+- Renaming a label or a milestone shows in neither request, so the copy can hold the old name until the next full resync (see Open points).
+- Deletions and transfers stay visible in the copy until the next full resync.
+- Several processes share one store, so the store must handle concurrent access.
+- GitHub Enterprise Server may work, but nothing promises it in v1.
+
+## Alternatives
+
+- **Webhooks:** fresher, but need a reachable endpoint or a running process.
+- **A daemon that polls:** fresher for the first read, but spends effort with no reader and is one more thing to run on three platforms.
+- **Write-through or two-way sync:** needs conflict handling and gives the copy a say in what is true.
+- **A store in the checkout's `.git/`:** every clone would sync on its own.
+
+## Spike: which changes bump `updatedAt`
+
+Measured on 2026-12-20 in `GravionLabs/delivery-sandbox` with two test issues, A (#72) and B (#73). Both were closed afterwards; the temporary label, milestone and Project were deleted. The Project rows use a temporary Project, not Project #17.
+
+`updatedAt` was read before each change and 8 s after it. "Events" lists the new entries of `GET /repos/{owner}/{repo}/issues/events`.
+
+| Change | Bumps `updatedAt` | Events |
+| --- | --- | --- |
+| Nothing (control) | no | none |
+| Title edited (control) | yes | `renamed` |
+| Comment added, edited, deleted | yes | none |
+| Label added | yes | `labeled` |
+| Label removed | yes | `unlabeled` |
+| Label deleted from the repository while on the issue | yes | `unlabeled` |
+| Label renamed in the repository | **no** | **none** |
+| Assignee added, removed | yes | `assigned`, `unassigned` |
+| Milestone set | yes | `milestoned` |
+| Milestone removed | yes | `demilestoned` |
+| Milestone renamed | **no** | **none** |
+| Sub-issue added (parent and child) | **no** | `sub_issue_added` on the parent, `parent_issue_added` on the child |
+| Sub-issue removed (parent and child) | **no** | `sub_issue_removed`, `parent_issue_removed` |
+| Blocked-by added (both issues) | **no** | `blocked_by_added`, `blocking_added` |
+| Blocked-by removed (both issues) | **no** | `blocked_by_removed`, `blocking_removed` |
+| Added to a Project | **no** | `added_to_project_v2`, `project_v2_item_status_changed` |
+| Project field (Status) changed | **no** | `project_v2_item_status_changed` |
+| Removed from the Project | **no** | `removed_from_project_v2` |
+| Blocker or child B closed, reopened: on B | yes | `closed`, `reopened` |
+| Blocker or child B closed, reopened: on A, which it blocks and is a child of | **no** | none on A |
+
+Only the Status field of a Project was measured. Sub-issues and dependencies across repositories, deletions and transfers were not measured.
+
+Conditional requests on the same day: with `If-None-Match`, both endpoints answered `304` three times in a row, `X-RateLimit-Used` did not move, and neither response had `X-Poll-Interval`.
+
+### Commands
+
+`R=repos/GravionLabs/delivery-sandbox`; `$A`, `$B` are issue numbers, `$B_ID` is B's database id (`id` of the REST issue), `$M` a milestone number.
+
+```sh
+# read updatedAt (before and after each change)
+gh api graphql -f query='query { repository(owner: "GravionLabs", name: "delivery-sandbox") {
+  a: issue(number: 72) { updatedAt } b: issue(number: 73) { updatedAt } } }'
+# read events
+gh api "$R/issues/events?per_page=40"
+
+# setup
+gh api $R/issues -f title="pinax spike A" -f body="Test issue"    # same for B
+gh api -X POST $R/labels -f name=pinax-spike -f color=ededed
+gh api $R/milestones -f title="pinax spike"
+gh project create --owner GravionLabs --title "pinax spike (temporary)" --format json
+
+# title, comments
+gh api -X PATCH $R/issues/$A -f title="pinax spike A edited"
+gh api $R/issues/$A/comments -f body=spike
+gh api -X PATCH $R/issues/comments/$COMMENT_ID -f body="spike edited"
+gh api -X DELETE $R/issues/comments/$COMMENT_ID
+
+# labels
+gh api $R/issues/$A/labels -f "labels[]=pinax-spike"
+gh api -X PATCH $R/labels/pinax-spike -f new_name=pinax-spike-2
+gh api -X DELETE $R/issues/$A/labels/pinax-spike-2
+gh api $R/issues/$A/labels -f "labels[]=pinax-spike-2"
+gh api -X DELETE $R/labels/pinax-spike-2
+
+# assignee, milestone
+gh api $R/issues/$A/assignees -f "assignees[]=GravionLabs"
+gh api -X DELETE $R/issues/$A/assignees -f "assignees[]=GravionLabs"
+gh api -X PATCH $R/issues/$A -F milestone=$M
+gh api -X PATCH $R/milestones/$M -f title="pinax spike renamed"
+gh api -X PATCH $R/issues/$A -F milestone=null
+
+# sub-issue, blocked-by
+gh api $R/issues/$A/sub_issues -F sub_issue_id=$B_ID
+gh api -X DELETE $R/issues/$A/sub_issue -F sub_issue_id=$B_ID
+gh api $R/issues/$A/dependencies/blocked_by -F issue_id=$B_ID
+gh api -X DELETE $R/issues/$A/dependencies/blocked_by/$B_ID
+
+# Project
+gh project item-add $PROJECT --owner GravionLabs --url $A_URL --format json
+gh project field-list $PROJECT --owner GravionLabs --format json
+gh project item-edit --project-id $PROJECT_ID --id $ITEM_ID --field-id $FIELD_ID --single-select-option-id $OPTION_ID
+gh project item-delete $PROJECT --owner GravionLabs --id $ITEM_ID
+
+# close and reopen B (after adding sub-issue and blocked-by again)
+gh api -X PATCH $R/issues/$B -f state=closed
+gh api -X PATCH $R/issues/$B -f state=open
+
+# conditional requests
+gh api -i "$R/issues?state=all&since=2026-12-20T00:00:00Z"
+gh api -i "$R/issues?state=all&since=2026-12-20T00:00:00Z" -H "If-None-Match: $ETAG"
+gh api -i $R/issues/events
+gh api -i $R/issues/events -H "If-None-Match: $ETAG"
+
+# cleanup
+gh api -X PATCH $R/issues/$A -f state=closed -f state_reason=not_planned    # same for B
+gh api -X DELETE $R/milestones/$M
+gh project delete $PROJECT --owner GravionLabs
+```
+
+## Open points
+
+Found while writing; each has a recommendation and is not yet decided.
+
+1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them.
+2. **`issues/events` has no `since=`.** Recommendation: read pages newest first down to the last event id seen; if it is not within a fixed number of pages, run a full resync.
+3. **An ETag belongs to one URL, and `since=` is part of it.** Recommendation: move the watermark only when a response holds changes, to the newest `updated_at` received.
+4. **A check fails (offline, rate limit).** Recommendation: a normal read answers from the copy and reports its age; a live read fails.
+5. **Concurrent access to the store.** Recommendation: SQLite in WAL mode with a busy timeout.
+6. **Letter case in the store key.** GitHub ignores case in owner and repository names. Recommendation: lower-case host, owner and repository.
+7. **Sub-issues and blockers in another repository.** Recommendation: keep them as references; a read that decides a write reads them live.
