@@ -1,10 +1,11 @@
 //! Brings the store up to date with as little API quota as possible (ADR 0001).
 //!
-//! A refresh asks for the issues changed since the watermark and for the issue
-//! events, both with their `ETag`: a `304` costs no quota. The events name the
-//! changes that do not bump `updatedAt` (sub-issues, blockers). Once a day all
-//! issues are read again, which also covers what neither request reports
-//! (deletions, transfers, renamed labels and milestones).
+//! A refresh asks for the issues and the comments changed since their watermarks
+//! and for the issue events, each with its `ETag`: a `304` costs no quota. The
+//! events name the changes that do not bump `updatedAt` (sub-issues, blockers).
+//! Once a day all issues and comments are read again, which also covers what
+//! these requests do not report (deletions, transfers, renamed labels and
+//! milestones).
 
 mod account;
 mod github;
@@ -21,7 +22,7 @@ use serde_json::Value;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
-use crate::store::{self, Mirror, RefreshState, SyncState, Update};
+use crate::store::{self, Comment, Mirror, RefreshState, SyncState, Update};
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
@@ -224,8 +225,11 @@ impl Mirror {
 
         if full || !events.complete {
             let (issues, newest) = client.all_issues()?;
+            let (comments, comments_since) = all_comments(client)?;
+            refresh.comments_since = comments_since;
             let update = Update {
                 issues,
+                comments,
                 replace_all: true,
                 state: SyncState {
                     since: newest,
@@ -240,8 +244,11 @@ impl Mirror {
         let mut numbers = events.numbers;
         let since = self.read_changed(client, &state, &mut numbers, &mut etags)?;
         let numbers: Vec<u64> = numbers.into_iter().collect();
+        let issues = client.issues(&numbers)?;
+        let comments = read_changed_comments(client, &state, &mut refresh, &mut etags)?;
         let update = Update {
-            issues: client.issues(&numbers)?,
+            issues,
+            comments,
             replace_all: false,
             state: SyncState {
                 since,
@@ -271,25 +278,14 @@ impl Mirror {
         let url = client.repository_url(&path);
         let stored = state.etags.get(&url);
         let mut since = state.since.clone();
-        let (mut items, etag, mut next) = match client.get(&url, stored.map(String::as_str))? {
+        let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
             Page::NotModified => {
                 etags.extend(stored.map(|etag| (url, etag.clone())));
                 return Ok(since);
             }
             Page::Modified { items, etag, next } => (items, etag, next),
         };
-        while let Some(page) = next {
-            let Page::Modified {
-                items: more,
-                next: following,
-                ..
-            } = client.get(&page, None)?
-            else {
-                return Err(Error::Response(format!("{page} answered 304 unasked")));
-            };
-            items.extend(more);
-            next = following;
-        }
+        client.rest_of(&mut items, next)?;
         for item in items.iter().filter(|item| !is_pull_request(item)) {
             let (Some(number), Some(updated_at)) =
                 (item["number"].as_u64(), item["updated_at"].as_str())
@@ -392,6 +388,71 @@ fn read_events(
         }
     }
     Ok(events)
+}
+
+/// All comments of the issues, and the watermark for the next refresh.
+fn all_comments(client: &mut Client<'_>) -> Result<(Vec<Comment>, Option<String>)> {
+    // Newest first, so that a comment written meanwhile shifts none past a page.
+    let url = client.repository_url("issues/comments?sort=created&direction=desc&per_page=100");
+    let Page::Modified {
+        mut items, next, ..
+    } = client.get(&url, None)?
+    else {
+        return Err(Error::Response(format!("{url} answered 304 unasked")));
+    };
+    // Of the first page only: a later page may hold an edit made during the
+    // listing, and a newer watermark would skip other edits made until then.
+    let since = newest_update(&items).map(str::to_owned);
+    client.rest_of(&mut items, next)?;
+    Ok((issue_comments(&items)?, since))
+}
+
+/// The comments written or edited since the watermark, which it moves.
+fn read_changed_comments(
+    client: &mut Client<'_>,
+    state: &SyncState,
+    refresh: &mut RefreshState,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Vec<Comment>> {
+    // Newest first: any change shows on the first page, which has the ETag.
+    let mut path = "issues/comments?sort=updated&direction=desc&per_page=100".to_owned();
+    if let Some(since) = &refresh.comments_since {
+        path.push_str("&since=");
+        path.push_str(since);
+    }
+    let url = client.repository_url(&path);
+    let stored = state.etags.get(&url);
+    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
+        Page::NotModified => {
+            etags.extend(stored.map(|etag| (url, etag.clone())));
+            return Ok(Vec::new());
+        }
+        Page::Modified { items, etag, next } => (items, etag, next),
+    };
+    client.rest_of(&mut items, next)?;
+    let newest = newest_update(&items);
+    if newest > refresh.comments_since.as_deref() {
+        // An ETag belongs to one URL: a moved watermark asks another one.
+        refresh.comments_since = newest.map(str::to_owned);
+    } else {
+        etags.extend(etag.map(|etag| (url, etag)));
+    }
+    issue_comments(&items)
+}
+
+fn newest_update(items: &[Value]) -> Option<&str> {
+    items
+        .iter()
+        .filter_map(|item| item["updated_at"].as_str())
+        .max()
+}
+
+/// The comments of `items`, without those of pull requests.
+fn issue_comments(items: &[Value]) -> Result<Vec<Comment>> {
+    items
+        .iter()
+        .filter_map(|item| github::comment(item).transpose())
+        .collect()
 }
 
 fn is_pull_request(issue: &Value) -> bool {

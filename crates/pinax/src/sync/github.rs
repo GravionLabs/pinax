@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::account::{Api, Token};
 use super::{Cost, Error, Result};
-use crate::store::{Issue, IssueRef, State};
+use crate::store::{Comment, Issue, IssueRef, State};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
@@ -118,6 +118,27 @@ impl<'a> Client<'a> {
             Value::Array(items) => Ok(Page::Modified { items, etag, next }),
             _ => Err(Error::Response(format!("{url} did not return a list"))),
         }
+    }
+
+    /// Adds the items of the page `next` and of every page after it.
+    pub(super) fn rest_of(
+        &mut self,
+        items: &mut Vec<Value>,
+        mut next: Option<String>,
+    ) -> Result<()> {
+        while let Some(page) = next {
+            let Page::Modified {
+                items: more,
+                next: following,
+                ..
+            } = self.get(&page, None)?
+            else {
+                return Err(Error::Response(format!("{page} answered 304 unasked")));
+            };
+            items.extend(more);
+            next = following;
+        }
+        Ok(())
     }
 
     /// Runs a query; returns its data and errors.
@@ -311,6 +332,33 @@ impl<'a> Client<'a> {
             })
             .collect()
     }
+}
+
+/// A comment of the REST list of a repository; `None` for one of a pull request.
+pub(super) fn comment(item: &Value) -> Result<Option<Comment>> {
+    let incomplete = || Error::Response("an incomplete comment was listed".to_owned());
+    let text = |field: &str| {
+        item[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(incomplete)
+    };
+    // `…/issues/<n>#issuecomment-<id>`, or `…/pull/<n>#…` for a pull request.
+    let page = text("html_url")?;
+    let mut segments = page.split('#').next().unwrap_or_default().rsplit('/');
+    let number = segments.next().and_then(|number| number.parse().ok());
+    if segments.next() == Some("pull") {
+        return Ok(None);
+    }
+    Ok(Some(Comment {
+        id: item["id"].as_u64().ok_or_else(incomplete)?,
+        issue: number.ok_or_else(incomplete)?,
+        author: item["user"]["login"].as_str().map(str::to_owned),
+        author_association: text("author_association")?,
+        created_at: text("created_at")?,
+        updated_at: text("updated_at")?,
+        body: text("body")?,
+    }))
 }
 
 fn issue_fields() -> String {

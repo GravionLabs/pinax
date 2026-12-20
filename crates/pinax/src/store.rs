@@ -74,6 +74,22 @@ const MIGRATIONS: &[&str] = &[
         last_event_id INTEGER
     );
 ",
+    "
+    -- No reference to the issue: storing an issue again deletes and inserts its row.
+    CREATE TABLE comment (
+        id                 INTEGER PRIMARY KEY,
+        issue              INTEGER NOT NULL,
+        author             TEXT,
+        author_association TEXT NOT NULL,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        body               TEXT NOT NULL
+    );
+    CREATE INDEX comment_of_issue ON comment (issue, created_at, id);
+    ALTER TABLE refresh_state ADD COLUMN comments_since TEXT;
+    -- The next refresh is a full resync, which reads the comments.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Why the store could not be opened, read or written.
@@ -179,6 +195,21 @@ impl Issue {
     }
 }
 
+/// A comment of an issue. Timestamps are kept as GitHub sends them (RFC 3339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Comment {
+    pub id: u64,
+    /// The number of the issue.
+    pub issue: u64,
+    /// `None` when GitHub names no author.
+    pub author: Option<String>,
+    /// What GitHub says the author is to the repository, for example `MEMBER`.
+    pub author_association: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub body: String,
+}
+
 /// How far the copy has followed GitHub.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncState {
@@ -189,20 +220,23 @@ pub struct SyncState {
 }
 
 /// What a refresh remembers beside the [`SyncState`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct RefreshState {
     /// Seconds since the Unix epoch.
     pub(crate) last_refresh: Option<u64>,
     /// Seconds GitHub asked to wait between requests.
     pub(crate) poll_interval: Option<u64>,
     pub(crate) last_event_id: Option<u64>,
+    /// The newest `updated_at` of the comments read.
+    pub(crate) comments_since: Option<String>,
 }
 
 /// What a refresh writes, all or nothing.
 #[derive(Debug)]
 pub(crate) struct Update {
     pub(crate) issues: Vec<Issue>,
-    /// `issues` are all there are: every other copy is removed.
+    pub(crate) comments: Vec<Comment>,
+    /// `issues` and `comments` are all there are: every other copy is removed.
     pub(crate) replace_all: bool,
     pub(crate) state: SyncState,
     pub(crate) refresh: RefreshState,
@@ -302,6 +336,34 @@ impl Mirror {
         read_issue(&transaction, &self.repo, number)
     }
 
+    /// The stored comments of issue `number`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn comments(&self, number: u64) -> Result<Vec<Comment>> {
+        let comments = self
+            .connection
+            .prepare(
+                "SELECT id, author, author_association, created_at, updated_at, body
+                 FROM comment WHERE issue = ?1 ORDER BY created_at, id",
+            )?
+            .query_map([sql_number(number)?], |row| {
+                let id: i64 = row.get(0)?;
+                Ok(Comment {
+                    id: id.unsigned_abs(),
+                    issue: number,
+                    author: row.get(1)?,
+                    author_association: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    body: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(comments)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         let transaction = self.connection.unchecked_transaction()?;
         let numbers: Vec<i64> = transaction
@@ -390,7 +452,7 @@ impl Mirror {
         let state = self
             .connection
             .query_row(
-                "SELECT last_refresh, poll_interval, last_event_id
+                "SELECT last_refresh, poll_interval, last_event_id, comments_since
                  FROM refresh_state WHERE id = 1",
                 [],
                 |row| {
@@ -398,6 +460,7 @@ impl Mirror {
                         last_refresh: number(row, 0)?,
                         poll_interval: number(row, 1)?,
                         last_event_id: number(row, 2)?,
+                        comments_since: row.get(3)?,
                     })
                 },
             )
@@ -422,21 +485,27 @@ impl Mirror {
         let transaction = self.write_transaction()?;
         if update.replace_all {
             transaction.execute("DELETE FROM issue", [])?;
+            transaction.execute("DELETE FROM comment", [])?;
             transaction.execute("DELETE FROM sub_issue WHERE parent_repo = ?1", [&repo])?;
             transaction.execute("DELETE FROM blocked_by WHERE repo = ?1", [&repo])?;
         }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
         }
+        for comment in &update.comments {
+            insert_comment(&transaction, comment)?;
+        }
         replace_sync_state(&transaction, &update.state)?;
         let number = |value: Option<u64>| value.map(sql_number).transpose();
         transaction.execute(
-            "INSERT OR REPLACE INTO refresh_state (id, last_refresh, poll_interval, last_event_id)
-             VALUES (1, ?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO refresh_state
+                 (id, last_refresh, poll_interval, last_event_id, comments_since)
+             VALUES (1, ?1, ?2, ?3, ?4)",
             params![
                 number(update.refresh.last_refresh)?,
                 number(update.refresh.poll_interval)?,
                 number(update.refresh.last_event_id)?,
+                update.refresh.comments_since,
             ],
         )?;
         Ok(transaction.commit()?)
@@ -563,6 +632,25 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
         "INSERT OR IGNORE INTO blocked_by VALUES (?1, ?2, ?3, ?4)",
         (repo, number),
         &issue.blocked_by,
+    )?;
+    Ok(())
+}
+
+/// Stores `comment` in place of an earlier copy.
+fn insert_comment(transaction: &Transaction<'_>, comment: &Comment) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO comment
+             (id, issue, author, author_association, created_at, updated_at, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            sql_number(comment.id)?,
+            sql_number(comment.issue)?,
+            comment.author,
+            comment.author_association,
+            comment.created_at,
+            comment.updated_at,
+            comment.body,
+        ],
     )?;
     Ok(())
 }
@@ -726,4 +814,43 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction.pragma_update(None, "user_version", target)?;
     }
     Ok(transaction.commit()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_of_version_2_keeps_its_issues_and_is_due_for_a_full_resync()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("pinax-migration-{}", std::process::id()));
+        let directory = root.join("github.com/o/r");
+        fs::create_dir_all(&directory)?;
+        let old = Connection::open(directory.join(DATABASE_FILE))?;
+        for migration in &MIGRATIONS[..2] {
+            old.execute_batch(migration)?;
+        }
+        old.execute_batch(
+            "INSERT INTO issue (number, title, body, state, created_at, updated_at)
+             VALUES (7, 'kept', 'text', 'open', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+             INSERT INTO sync_state VALUES
+                 (1, '2026-12-01T00:00:00Z', '2026-12-19T00:00:00Z');
+             PRAGMA user_version = 2;",
+        )?;
+        drop(old);
+
+        let mirror = Mirror::open_in(&root, "github.com", "o", "r")?;
+
+        assert_eq!(
+            mirror.issue(7)?.map(|issue| issue.title),
+            Some("kept".to_owned())
+        );
+        assert_eq!(mirror.comments(7)?, []);
+        let state = mirror.sync_state()?;
+        assert_eq!(state.since.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(state.last_full_resync, None);
+        drop(mirror);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }
