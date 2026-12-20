@@ -10,7 +10,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::state_home;
@@ -81,9 +81,16 @@ pub(super) fn append(line: &str, cache: &str) {
     }
 }
 
-/// Removes the daily files older than 14 days.
+/// Removes the daily files of the call log older than 14 days.
 pub(super) fn prune(now: SystemTime) {
-    let Some(entries) = directory().and_then(|directory| fs::read_dir(directory).ok()) else {
+    if let Some(directory) = directory() {
+        prune_in(&directory, now);
+    }
+}
+
+/// Removes the daily files older than 14 days in `directory`.
+pub(super) fn prune_in(directory: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     let Some(cutoff) = now.checked_sub(RETENTION).map(rfc3339) else {

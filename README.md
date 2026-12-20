@@ -10,7 +10,7 @@ Agents ask the same questions of GitHub over and over: which issues are ready, w
 - **Interfaces:** a CLI with JSON output, an MCP server over stdio, and a Rust library that other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
 - **gh wrapper:** an optional `gh` wrapper with an ETag cache and a call log, and a report of who uses the quota.
 
-Status: early. The library stores, refreshes and queries the mirror; of the CLI only the `gh` wrapper is there, the MCP server is not. See the issues and the milestones.
+Status: early. The library stores, refreshes and queries the mirror; of the CLI only the `gh` wrapper and the report are there, the MCP server is not. See the issues and the milestones.
 
 ## gh wrapper
 
@@ -28,6 +28,14 @@ pinax remove-wrapper [--dir <dir>]
 - Cached: `gh api <route>` with `GET`, at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no own `If-*` header and no `{placeholder}`, with a stdout that is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and any error, runs the real `gh`. `GITHUB_QUOTA_CACHE=off` turns the cache off.
 - Entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token, unused for 7 days or beyond 64 MiB they go on the next store.
 - The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too: time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call, cache (`hit`, `miss` or `pass`). It holds no token, header or field value. On Windows the two process names are `-`. `setup-wrapper` removes files older than 14 days.
+
+## Report
+
+```sh
+pinax report [--day <YYYY-MM-DD>] [--json]   # default: today, UTC
+```
+
+Who uses the quota on one day: per UTC hour the calls split into REST, GraphQL and other and by cache result (`hit`, `miss`, `pass`), per working directory and agent, per call, and the polls (the same call from the same directory, with the shortest gap between two). The refreshes of the mirror, with their REST calls and GraphQL points, are a row of their own and not part of the calls. `--json` follows [`schema/report.schema.json`](schema/report.schema.json). Each run removes the files of both logs that are older than 14 days.
 
 ## Queries
 
