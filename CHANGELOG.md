@@ -5,6 +5,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.13.0] — 2026-12-20
+
+### Features
+- **cli**: Pinax list and the MCP tool list
+
+
+## [0.12.1] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.12.1 [skip ci]
+
+
 ## [0.12.0] — 2026-12-20
 
 ### Bug Fixes
