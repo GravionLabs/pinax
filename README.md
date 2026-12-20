@@ -10,7 +10,36 @@ Agents ask the same questions of GitHub over and over: which issues are ready, w
 - **Interfaces:** a CLI with JSON output, an MCP server over stdio, and a Rust library that other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
 - **gh wrapper:** an optional `gh` wrapper with an ETag cache and a call log, and a report of who uses the quota.
 
-Status: early. The library stores, refreshes and queries the mirror; of the CLI only the `gh` wrapper and the report are there, the MCP server is not. See the issues and the milestones.
+Status: early. The library stores, refreshes and queries the mirror; the CLI has the queries, the `gh` wrapper and the report; the MCP server is not there yet. See the issues and the milestones.
+
+## Commands
+
+```sh
+pinax ready                  # open PBIs and Bugs that nothing holds back
+pinax blocked                # open issues with an open or unknown blocker
+pinax show <nr>              # one issue: title, state, labels, milestone, assignees,
+                             # author, timestamps, body, links, comments (oldest first)
+pinax tree <nr>              # an issue and its sub-issues
+pinax milestone <title>      # the issues of a milestone: title, M<n> or version
+pinax refresh [--full]       # bring the copy up to date now; --full reads everything
+pinax status                 # store path, age, last full resync, last quota cost
+pinax --version              # pinax <version>
+```
+
+| Option | Commands | Meaning |
+| --- | --- | --- |
+| `--repo [host/]owner/repo` | all but `--version` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
+| `--account <name>` | queries, `refresh` | The `gh` account, see [Accounts](#accounts). |
+| `--max-age <s>` | queries | Refresh first when the copy is older (default 30). The `X-Poll-Interval` of GitHub, when longer, wins. |
+| `--json` | all but `--version` | One JSON object instead of the short table. |
+
+The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. A query whose refresh fails answers nothing and exits 1. `refresh` always asks GitHub.
+
+Each `--json` object follows [`schema/<command>.schema.json`](schema). Those of the queries are `{"as_of": …, "result": …}`.
+
+Exit codes: 0 ok; 1 error, with a message on stderr (also an unknown issue or milestone); 2 usage (also no `--repo` outside a repository with an `origin`).
+
+The `gh` wrapper and the report have their own commands below.
 
 ## gh wrapper
 
@@ -39,12 +68,15 @@ Who uses the quota on one day: per UTC hour the calls split into REST, GraphQL a
 
 ## Queries
 
-The library answers from the store alone. Each answer has `as_of`, the time of the last refresh of the oldest store it read (`null`: never refreshed).
+The [commands](#commands) refresh first; the library answers from the store alone. Each answer has `as_of`, the time of the last refresh of the oldest store it read (`null`: never refreshed).
 
 - `Mirror::ready`: open PBIs and Bugs without a hold label (`needs-decision`, `needs-refinement`, `interactive`, `release-test`, `decision:*`) and without a blocker that holds, optionally with the label `ready` and of one milestone (with the work below its open Features). A blocker holds until it is closed as completed. The ready mark and `Requires:` lines are not checked.
 - `Mirror::blocked`: open issues with their open blockers, as `owner/repo#n`.
 - `Mirror::tree`: an issue and its sub-issues with state and level.
 - `Mirror::milestone`: the issues of a milestone, found by its title, `M<n>` or version.
+- `Mirror::show`: one issue with its links and comments.
+
+`Mirror::status` reports the store path, age, last full resync and last quota cost.
 
 A blocker or sub-issue in another repository of the same owner is looked up in the store of that repository. Without one it is unknown, and an unknown blocker counts as open.
 

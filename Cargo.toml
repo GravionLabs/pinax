@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/GravionLabs/pinax"
 
 [workspace.dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 pinax = { path = "crates/pinax" }
 ring = "0.17.14"
 rusqlite ={ version = "0.44",default-features = false, features = ["bundled"] }

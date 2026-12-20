@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/tree.schema.json",
+  "title": "pinax tree <nr> --json",
+  "description": "An issue and its sub-issues.",
+  "type": "object",
+  "required": [
+    "as_of",
+    "result"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "as_of": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "When the oldest store the answer read was last refreshed, RFC 3339."
+    },
+    "result": {
+      "$ref": "#/$defs/node"
+    }
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": [
+        "issue",
+        "title",
+        "level",
+        "state",
+        "sub_issues"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "issue": {
+          "type": "string",
+          "description": "owner/repo#n"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "enum": [
+            "open",
+            "closed",
+            null
+          ]
+        },
+        "sub_issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        }
+      }
+    }
+  }
+}

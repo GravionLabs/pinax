@@ -17,7 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::store::{Issue, IssueRef, Mirror, Result, Snapshot, State};
+use crate::store::{Comment, Issue, IssueRef, Mirror, Result, Snapshot, State};
 use crate::sync::rfc3339;
 
 /// Labels that hold an issue back, as in the deliver loop.
@@ -111,7 +111,37 @@ pub struct Milestone {
     pub issues: Vec<IssueSummary>,
 }
 
+/// Everything the store holds about one issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueDetail {
+    #[serde(flatten)]
+    pub issue: Issue,
+    /// The level of a `[Level] …` title.
+    pub level: Option<String>,
+    /// Oldest first.
+    pub comments: Vec<Comment>,
+}
+
 impl Mirror {
+    /// Issue `number` with its links and comments; `None` when the store has no
+    /// such issue.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn show(&self, number: u64) -> Result<Answer<Option<IssueDetail>>> {
+        let stores = Stores::new(self)?;
+        let detail = match stores.own.issues.get(&number) {
+            Some(issue) => Some(IssueDetail {
+                level: issue.level().map(str::to_owned),
+                comments: self.comments(number)?,
+                issue: issue.clone(),
+            }),
+            None => None,
+        };
+        Ok(stores.answer(detail))
+    }
+
     /// The open PBIs and Bugs without a hold label and without a blocker that
     /// holds, by number. A blocker holds until it is closed as completed: one
     /// closed as not planned or as a duplicate still holds, as in the deliver

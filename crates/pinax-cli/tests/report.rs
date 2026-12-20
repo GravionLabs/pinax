@@ -1,12 +1,15 @@
 //! `pinax report` on log fixtures; the call log tests are those of
 //! `github-quota report`.
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::validate;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -164,68 +167,6 @@ const REFRESH_LOG: &str = "2026-12-19T07:05:00Z\tgithub.com/o/r\t2\t1
 a broken line
 2026-12-19T11:00:00Z\tgithub.com/o/r\t3\t5
 ";
-
-/// The keywords of JSON Schema the report schema uses; any other one fails, so
-/// that no part of the schema goes unchecked.
-fn validate(value: &Value, schema: &Value, root: &Value, at: &str) -> Result<(), String> {
-    let keywords = schema
-        .as_object()
-        .ok_or_else(|| format!("{at}: no schema"))?;
-    for (keyword, rule) in keywords {
-        let holds = match keyword.as_str() {
-            "$schema" | "$id" | "$defs" | "title" | "description" => true,
-            "$ref" => {
-                let pointer = rule.as_str().and_then(|name| name.strip_prefix('#'));
-                let target = pointer
-                    .and_then(|pointer| root.pointer(pointer))
-                    .ok_or_else(|| format!("{at}: unknown reference {rule}"))?;
-                validate(value, target, root, at)?;
-                true
-            }
-            "type" => match rule.as_str() {
-                Some("object") => value.is_object(),
-                Some("array") => value.is_array(),
-                Some("string") => value.is_string(),
-                Some("integer") => value.is_u64() || value.is_i64(),
-                _ => return Err(format!("{at}: unknown type {rule}")),
-            },
-            "minimum" => value.as_i64() >= rule.as_i64(),
-            "enum" => rule.as_array().is_some_and(|all| all.contains(value)),
-            "required" => rule.as_array().is_some_and(|names| {
-                names
-                    .iter()
-                    .all(|name| name.as_str().is_some_and(|name| value.get(name).is_some()))
-            }),
-            "additionalProperties" => {
-                rule == &Value::Bool(false)
-                    && value.as_object().is_none_or(|object| {
-                        object
-                            .keys()
-                            .all(|name| schema["properties"].get(name).is_some())
-                    })
-            }
-            "properties" => {
-                for (name, property) in rule.as_object().into_iter().flatten() {
-                    if let Some(value) = value.get(name) {
-                        validate(value, property, root, &format!("{at}.{name}"))?;
-                    }
-                }
-                true
-            }
-            "items" => {
-                for (index, item) in value.as_array().into_iter().flatten().enumerate() {
-                    validate(item, rule, root, &format!("{at}[{index}]"))?;
-                }
-                true
-            }
-            _ => return Err(format!("{at}: unknown keyword {keyword}")),
-        };
-        if !holds {
-            return Err(format!("{at}: {value} breaks {keyword} {rule}"));
-        }
-    }
-    Ok(())
-}
 
 #[test]
 fn lists_hours_callers_calls_and_polls_of_a_day_from_a_fixed_log() -> TestResult {
