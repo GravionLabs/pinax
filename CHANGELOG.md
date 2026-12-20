@@ -5,7 +5,25 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.9.1] — 2026-12-20
+
+### Bug Fixes
+- **wrapper**: Read pr merge --squash and --rebase as flags without a value
+
+
+### Documentation
+- **site**: Add the GitHub Pages site and install instructions
+
+
+### Features
+- **wrapper**: Writes through gh mark the affected issues stale
+
+
 ## [0.9.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.9.0 [skip ci]
+
 
 ### Features
 - **mcp**: Pinax mcp serves the queries over stdio
