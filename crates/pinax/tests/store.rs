@@ -1,0 +1,281 @@
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::{env, fs, process, thread};
+
+use pinax::{Issue, IssueRef, Mirror, State, SyncState};
+
+type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = env::temp_dir().join(format!(
+            "pinax-test-{}-{}",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(root: &Path) -> pinax::Result<Mirror> {
+    Mirror::open_in(root, "github.com", "GravionLabs", "pinax")
+}
+
+fn reference(repo: &str, number: u64) -> IssueRef {
+    IssueRef {
+        repo: repo.to_owned(),
+        number,
+    }
+}
+
+fn issue(number: u64) -> Issue {
+    Issue {
+        number,
+        title: "[PBI] feat(store): a store".to_owned(),
+        body: "## Overview\n\nText with ümlauts.".to_owned(),
+        author: Some("octocat".to_owned()),
+        state: State::Closed,
+        state_reason: Some("completed".to_owned()),
+        milestone: Some("M001".to_owned()),
+        labels: vec!["area:store".to_owned(), "size:S".to_owned()],
+        assignees: vec!["hubot".to_owned(), "octocat".to_owned()],
+        created_at: "2026-12-01T10:00:00Z".to_owned(),
+        updated_at: "2026-12-03T10:00:00Z".to_owned(),
+        closed_at: Some("2026-12-02T10:00:00Z".to_owned()),
+        sub_issues: vec![reference("pinax", 7), reference("poimen", 7)],
+        blocked_by: vec![reference("pinax", 3), reference("skills", 12)],
+    }
+}
+
+#[test]
+fn an_issue_is_read_back_after_reopening_the_store() -> TestResult {
+    let root = TempDir::new()?;
+    open(root.path())?.write_issue(&issue(5))?;
+
+    let mirror = open(root.path())?;
+
+    assert_eq!(mirror.issue(5)?, Some(issue(5)));
+    assert_eq!(mirror.issue(6)?, None);
+    Ok(())
+}
+
+#[test]
+fn writing_an_issue_again_replaces_its_lists_and_links() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    mirror.write_issue(&issue(5))?;
+    let changed = Issue {
+        title: "No level".to_owned(),
+        body: String::new(),
+        author: None,
+        state: State::Open,
+        state_reason: None,
+        milestone: None,
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        closed_at: None,
+        sub_issues: Vec::new(),
+        blocked_by: Vec::new(),
+        ..issue(5)
+    };
+
+    mirror.write_issue(&changed)?;
+
+    assert_eq!(mirror.issue(5)?, Some(changed));
+    Ok(())
+}
+
+#[test]
+fn the_level_is_the_title_prefix_in_brackets() {
+    let level = |title: &str| {
+        Issue {
+            title: title.to_owned(),
+            ..issue(1)
+        }
+        .level()
+        .map(str::to_owned)
+    };
+
+    assert_eq!(level("[Epic] a"), Some("Epic".to_owned()));
+    assert_eq!(level("[PBI] feat(x): y"), Some("PBI".to_owned()));
+    assert_eq!(level("fix [PBI]"), None);
+    assert_eq!(level("[] empty"), None);
+    assert_eq!(level("[open"), None);
+}
+
+#[test]
+fn the_sync_state_is_empty_at_first_and_then_replaced() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    assert_eq!(mirror.sync_state()?, SyncState::default());
+    let mut state = SyncState {
+        since: Some("2026-12-20T00:00:00Z".to_owned()),
+        etags: [("issues".to_owned(), "\"a\"".to_owned())].into(),
+        last_full_resync: Some("2026-12-19T00:00:00Z".to_owned()),
+    };
+    mirror.write_sync_state(&state)?;
+    state.etags = [("events".to_owned(), "\"b\"".to_owned())].into();
+
+    mirror.write_sync_state(&state)?;
+
+    assert_eq!(open(root.path())?.sync_state()?, state);
+    Ok(())
+}
+
+#[test]
+fn names_that_differ_in_case_share_one_store() -> TestResult {
+    let root = TempDir::new()?;
+    let upper = Mirror::open_in(root.path(), "GitHub.com", "GRAVIONLABS", "Pinax")?;
+
+    assert_eq!(upper.path(), open(root.path())?.path());
+    Ok(())
+}
+
+#[test]
+fn a_name_that_leaves_the_store_directory_is_refused() -> TestResult {
+    let root = TempDir::new()?;
+
+    for name in ["", ".", "..", "a/b", "a\\b", "c:"] {
+        let result = Mirror::open_in(root.path(), "github.com", "GravionLabs", name);
+
+        assert!(
+            matches!(result, Err(pinax::Error::InvalidName(_))),
+            "{name:?}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
+    let root = TempDir::new()?;
+    let path = open(root.path())?.path().to_owned();
+    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 9)?;
+
+    let result = open(root.path());
+
+    let Err(error) = result else {
+        return Err("a newer store was opened".into());
+    };
+    assert_eq!(
+        error.to_string(),
+        "the store has schema version 9, this pinax supports up to version 1; update pinax"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_older_store_is_migrated() -> TestResult {
+    let root = TempDir::new()?;
+    let directory = root.path().join("github.com/gravionlabs/pinax");
+    fs::create_dir_all(&directory)?;
+    rusqlite::Connection::open(directory.join("store.db"))?.execute_batch("VACUUM")?;
+
+    open(root.path())?.write_issue(&issue(1))?;
+
+    assert_eq!(open(root.path())?.issue(1)?, Some(issue(1)));
+    Ok(())
+}
+
+#[test]
+fn two_writers_that_create_the_store_together_lose_no_row() -> TestResult {
+    const ROWS: u64 = 50;
+    // Several rounds, because the race is in creating the store.
+    for _ in 0..10 {
+        let root = TempDir::new()?;
+        let barrier = Barrier::new(2);
+
+        thread::scope(|scope| {
+            let writers = [0, ROWS].map(|first| {
+                let (root, barrier) = (root.path(), &barrier);
+                scope.spawn(move || -> pinax::Result<()> {
+                    barrier.wait();
+                    let mut mirror = open(root)?;
+                    for number in first..first + ROWS {
+                        mirror.write_issue(&issue(number))?;
+                    }
+                    Ok(())
+                })
+            });
+            writers.map(thread::ScopedJoinHandle::join)
+        })
+        .into_iter()
+        .try_for_each(|joined| -> TestResult {
+            joined.map_err(|_| "a writer panicked")??;
+            Ok(())
+        })?;
+
+        let mirror = open(root.path())?;
+        for number in 0..2 * ROWS {
+            assert_eq!(mirror.issue(number)?, Some(issue(number)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_store_files_are_for_the_owner_only() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    mirror.write_issue(&issue(1))?;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = mirror.path().as_os_str().to_owned();
+        file.push(suffix);
+        let mode = fs::metadata(&file)?.permissions().mode();
+
+        assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+    }
+    Ok(())
+}
+
+/// `Mirror::open` reads the environment, which a test cannot change for its own
+/// process without `unsafe`: the test below runs this one in a child process.
+#[test]
+#[ignore = "run by open_uses_the_state_directory_of_the_user"]
+fn open_in_child_process() -> TestResult {
+    Mirror::open("github.com", "GravionLabs", "pinax")?;
+    Ok(())
+}
+
+#[test]
+fn open_uses_the_state_directory_of_the_user() -> TestResult {
+    let root = TempDir::new()?;
+    let variable = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "XDG_STATE_HOME"
+    };
+
+    let status = Command::new(env::current_exe()?)
+        .args(["--exact", "open_in_child_process", "--ignored"])
+        .env(variable, root.path())
+        .status()?;
+
+    assert!(status.success());
+    let store = root
+        .path()
+        .join("pinax/github.com/gravionlabs/pinax/store.db");
+    assert!(store.is_file(), "{}", store.display());
+    Ok(())
+}
