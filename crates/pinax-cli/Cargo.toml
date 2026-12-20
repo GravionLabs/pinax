@@ -1,0 +1,17 @@
+[package]
+name = "pinax-cli"
+description = "Command line of pinax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pinax"
+path = "src/main.rs"
+
+[dependencies]
+pinax.workspace = true
+
+[lints]
+workspace = true

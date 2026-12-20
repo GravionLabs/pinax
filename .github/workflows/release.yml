@@ -1,0 +1,65 @@
+# Release on main (model: GravionLabs/porthmeus). Push to main (the merge of a pull request):
+#   ci.yml -> determine-version (GitVersion.yml) -> gh-release: set-version.sh writes the version into Cargo.toml,
+#   git-cliff writes CHANGELOG.md, both are committed to main in one [skip ci] commit tagged v<version>, then the
+#   GitHub Release is created -> release-binaries.yml builds the tagged commit and attaches the archives.
+# GH_PAT: classic PAT with scope `repo` of a repository admin; it pushes the release commit past the main ruleset.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release
+  # A release in progress is never canceled.
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Release
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.semver }}
+    permissions:
+      contents: write # release commit, tag, GitHub Release
+      issues: write # close-issues
+      pull-requests: read # close-issues reads the release PR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # required by GitVersion
+
+      - name: Determine version
+        id: version
+        uses: GravionLabs/ci/versioning/determine-version@v1
+        with:
+          gitversion-config-file: GitVersion.yml
+
+      - name: Create GitHub Release
+        uses: GravionLabs/ci/versioning/gh-release@v1
+        with:
+          version: ${{ steps.version.outputs.semver }}
+          version-command: bash .github/scripts/set-version.sh
+          changelog-file: CHANGELOG.md
+          cliff-config: cliff.toml
+          update-changelog: "true"
+          close-issues: "true"
+          token: ${{ secrets.GH_PAT }}
+
+  binaries:
+    name: Binaries
+    needs: release
+    permissions:
+      contents: write # gh release upload
+    uses: ./.github/workflows/release-binaries.yml
+    with:
+      tag: v${{ needs.release.outputs.version }}
