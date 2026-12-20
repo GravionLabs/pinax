@@ -1,0 +1,55 @@
+---
+title: MCP server
+description: Serve the queries over the Model Context Protocol, with the setup per harness.
+---
+
+`pinax mcp [--repo [host/]owner/repo] [--account <name>]` speaks MCP over stdio, for harnesses without a shell step. The harness starts it and it ends when stdin closes. Without `--repo` it serves the repository of `origin` in the directory it is started in, and exits 2 when there is none. One server serves one repository.
+
+## Setup
+
+First [install pinax](/install), so that the harness finds `pinax` on its `PATH`.
+
+### Claude Code
+
+```sh
+claude mcp add pinax -- pinax mcp
+```
+
+### Codex
+
+In `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.pinax]
+command = "pinax"
+args = ["mcp"]
+```
+
+### OpenCode
+
+In `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "pinax": { "type": "local", "command": ["pinax", "mcp"], "enabled": true }
+  }
+}
+```
+
+### Another harness
+
+Register a stdio server with the command `pinax` and the argument `mcp`. Add `--repo` when the harness does not start it in a clone of the repository.
+
+## Tools
+
+| Tool | Arguments | Answer |
+| --- | --- | --- |
+| `ready`, `blocked` | | as the command with `--json` |
+| `show`, `tree` | `nr` | as the command with `--json` |
+| `milestone` | `title` | as the command with `--json` |
+| `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
+| `status` | | as the command with `--json`, plus `as_of` |
+
+The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than 30 seconds. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.

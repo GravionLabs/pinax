@@ -1,0 +1,47 @@
+---
+title: gh wrapper
+description: An optional gh wrapper with an ETag cache and a call log.
+---
+
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+
+## Set up
+
+To send every `gh` call through pinax, place a `gh` in front of the real one:
+
+```sh
+pinax setup-wrapper [--dir <dir>]   # places a gh in <dir>
+pinax wrapper-status [--dir <dir>]  # is it installed and first on PATH?
+pinax remove-wrapper [--dir <dir>]  # delete it; the log stays
+```
+
+- macOS and Linux: `<dir>` is `~/.local/bin`; the `gh` there is a `sh` script that calls this `pinax`. Run `setup-wrapper` again when the binary moves.
+- Windows: `<dir>` is `%LOCALAPPDATA%\pinax\bin`; the `gh.exe` there is a copy of the binary. Run `setup-wrapper` again after an update.
+- `setup-wrapper` needs a real `gh` on `PATH`. It overwrites only its own file and the wrapper of the `github-quota` skill, which it replaces.
+- It changes no shell profile or `PATH` setting: when `<dir>` is not before the real `gh`, it prints what to do.
+
+## Cache
+
+A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and any error of the cache, runs the real `gh`.
+
+`GITHUB_QUOTA_CACHE=off` turns the cache off.
+
+The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token. An entry goes on a later store when it was unused for 7 days or the cache is larger than 64 MiB.
+
+## Log
+
+The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss` or `pass`). It holds no token, header or field value. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
+
+## Writes mark the mirror stale
+
+When a call that writes issues succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
+
+- `gh issue create`, `edit`, `close` and `reopen`
+- `gh pr merge`
+- `gh api` with `POST`, `PATCH` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
+
+A call whose issues the wrapper cannot name, such as a merge, marks the whole repository. A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
+
+## Exit code
+
+`pinax gh` returns the exit code of `gh`. It returns 127 when there is no `gh` on `PATH` and 126 when `gh` cannot be run.

@@ -1,0 +1,61 @@
+---
+title: Rust library
+description: Embed the mirror in another tool.
+---
+
+The CLI is a thin shell over the library `pinax`, which other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
+
+```sh
+cargo add pinax --git https://github.com/GravionLabs/pinax
+```
+
+## Example
+
+```rust
+use pinax::{Mirror, ReadyFilter, RefreshOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mirror = Mirror::open("github.com", "GravionLabs", "pinax")?;
+    mirror.refresh(&RefreshOptions::default())?;
+
+    let filter = ReadyFilter {
+        ready_label: true,
+        milestone: None,
+    };
+    let answer = mirror.ready(&filter)?;
+    println!("as of {:?}", answer.as_of);
+    for issue in answer.result {
+        println!("#{}  {}", issue.number, issue.title);
+    }
+    Ok(())
+}
+```
+
+## Mirror
+
+`Mirror` is the local copy of one repository. `Mirror::open` uses the [state directory](/configuration#where-the-data-is) of the user, `Mirror::open_in` a directory you choose.
+
+| Method | Answer |
+| --- | --- |
+| `refresh` | Brings the copy up to date, see [Refresh and freshness](/refresh). Returns the outcome and the cost. |
+| `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features). |
+| `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
+| `show` | One issue with links and comments. |
+| `tree` | An issue and its sub-issues with state and level. |
+| `milestone` | The issues of a milestone, found by title, `M<n>` or version. |
+| `status` | Store path, age, last full resync and last quota cost. |
+| `issue`, `comments` | One stored issue; its comments, oldest first. |
+| `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
+
+The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree` and `milestone` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
+
+`RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
+
+## Token and environment
+
+`refresh` chooses the token by the [account rules](/configuration#accounts). `Mirror::refresh_in` takes an implementation of `pinax::sync::Environment` instead of the process environment: variables, `gh` tokens, the configuration file, the API endpoints and the clock.
+
+## Other modules
+
+- `pinax::report::report`: the [report](/report) of one day.
+- `pinax::wrapper`: run, set up, remove and check the [gh wrapper](/gh-wrapper).

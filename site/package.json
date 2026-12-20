@@ -4,8 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "predev": "node scripts/guide.mjs",
-    "prebuild": "node scripts/guide.mjs",
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
