@@ -5,10 +5,24 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.12.0] — 2026-12-20
+
+### Bug Fixes
+- **query**: Blockers in other repositories have their real state
+- **auth**: A token variable wins over the configured account
+
+
+### Features
+- **cli**: Pinax ready filters by label and milestone
+- **sync**: Mirror the parent of each issue
+- **query**: List issues with parent and blockers
+
+
 ## [0.11.1] — 2026-12-20
 
 ### Documentation
 - **brand**: The tree icon as logo and favicon of pinax
+- Update CHANGELOG.md for v0.11.1 [skip ci]
 
 
 ## [0.11.0] — 2026-12-20
