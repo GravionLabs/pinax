@@ -13,7 +13,9 @@ use pinax::{
 };
 use serde::Serialize;
 
-const COMMANDS: [&str; 7] = [
+use crate::mcp;
+
+const COMMANDS: [&str; 8] = [
     "ready",
     "blocked",
     "show",
@@ -21,6 +23,7 @@ const COMMANDS: [&str; 7] = [
     "milestone",
     "refresh",
     "status",
+    "mcp",
 ];
 
 #[derive(Parser)]
@@ -66,6 +69,14 @@ enum Verb {
     },
     /// Store path, age, last full resync and last quota cost
     Status(Target),
+    /// Serve the queries over MCP on stdio until stdin closes
+    Mcp {
+        /// Default: the git remote `origin` of the current directory
+        #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
+        repo: Option<Repository>,
+        #[command(flatten)]
+        account: Account,
+    },
 }
 
 #[derive(Args)]
@@ -97,7 +108,7 @@ struct Query {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Repository {
+pub(crate) struct Repository {
     host: String,
     owner: String,
     name: String,
@@ -162,7 +173,7 @@ impl Repository {
 
     /// The repository of `origin` in the current directory. The URL is never
     /// printed: it may hold a token.
-    fn of_origin() -> Result<Self, &'static str> {
+    pub(crate) fn of_origin() -> Result<Self, &'static str> {
         let output = Command::new("git")
             .args(["remote", "get-url", "origin"])
             .output()
@@ -176,7 +187,7 @@ impl Repository {
 }
 
 /// Why a command fails.
-enum Failure {
+pub(crate) enum Failure {
     /// The command line does not say what to do: exit 2.
     Usage(String),
     /// Exit 1.
@@ -252,8 +263,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     }
 }
 
-fn open(target: &Target) -> Result<Mirror, Failure> {
-    let repository = match &target.repo {
+pub(crate) fn open(repository: Option<&Repository>) -> Result<Mirror, Failure> {
+    let repository = match repository {
         Some(repository) => repository.clone(),
         None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned()))?,
     };
@@ -264,33 +275,45 @@ fn open(target: &Target) -> Result<Mirror, Failure> {
     )?)
 }
 
-fn refresh(mirror: &mut Mirror, options: &RefreshOptions) -> Result<pinax::Refresh, Failure> {
+pub(crate) fn refresh(
+    mirror: &mut Mirror,
+    options: &RefreshOptions,
+) -> Result<pinax::Refresh, Failure> {
     mirror
         .refresh_in(&Process, options)
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
 /// The store, refreshed first when it is older than `--max-age`.
-fn current(query: &Query) -> Result<Mirror, Failure> {
-    let mut mirror = open(&query.target)?;
+pub(crate) fn current(
+    mut mirror: Mirror,
+    account: Option<String>,
+    max_age: u64,
+) -> Result<Mirror, Failure> {
     let options = RefreshOptions {
-        account: query.account.account.clone(),
-        min_age: Duration::from_secs(query.max_age),
+        account,
+        min_age: Duration::from_secs(max_age),
         ..RefreshOptions::default()
     };
     refresh(&mut mirror, &options)?;
     Ok(mirror)
 }
 
+/// The store of a query, up to date.
+fn of(query: &Query) -> Result<Mirror, Failure> {
+    let mirror = open(query.target.repo.as_ref())?;
+    current(mirror, query.account.account.clone(), query.max_age)
+}
+
 /// The text a command prints.
 fn answer(command: Verb) -> Result<String, Failure> {
     match command {
         Verb::Ready(query) => {
-            let answer = current(&query)?.ready(&ReadyFilter::default())?;
+            let answer = of(&query)?.ready(&ReadyFilter::default())?;
             render(query.target.json, &answer, || summaries(&answer.result))
         }
         Verb::Blocked(query) => {
-            let answer = current(&query)?.blocked()?;
+            let answer = of(&query)?.blocked()?;
             render(query.target.json, &answer, || {
                 let mut text = String::new();
                 for blocked in &answer.result {
@@ -313,11 +336,11 @@ fn answer(command: Verb) -> Result<String, Failure> {
             })
         }
         Verb::Show { nr, query } => {
-            let answer = found(current(&query)?.show(nr)?, || format!("no issue #{nr}"))?;
+            let answer = found(of(&query)?.show(nr)?, || format!("no issue #{nr}"))?;
             render(query.target.json, &answer, || detail(&answer.result))
         }
         Verb::Tree { nr, query } => {
-            let answer = found(current(&query)?.tree(nr)?, || format!("no issue #{nr}"))?;
+            let answer = found(of(&query)?.tree(nr)?, || format!("no issue #{nr}"))?;
             render(query.target.json, &answer, || {
                 let mut text = String::new();
                 node(&mut text, &answer.result, 0);
@@ -325,7 +348,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             })
         }
         Verb::Milestone { title, query } => {
-            let answer = found(current(&query)?.milestone(&title)?, || {
+            let answer = found(of(&query)?.milestone(&title)?, || {
                 format!("no milestone {title:?}")
             })?;
             render(query.target.json, &answer, || {
@@ -345,16 +368,8 @@ fn answer(command: Verb) -> Result<String, Failure> {
                 force: true,
                 ..RefreshOptions::default()
             };
-            let done = refresh(&mut open(&target)?, &options)?;
-            let done = Refreshed {
-                outcome: match done.outcome {
-                    Outcome::Skipped => "skipped",
-                    Outcome::Incremental => "incremental",
-                    Outcome::Full => "full",
-                },
-                rest_calls: done.cost.rest_calls,
-                graphql_points: done.cost.graphql_points,
-            };
+            let done = refresh(&mut open(target.repo.as_ref())?, &options)?;
+            let done = Refreshed::from(done);
             render(target.json, &done, || {
                 format!(
                     "{}: REST calls {}, GraphQL points {}\n",
@@ -363,22 +378,40 @@ fn answer(command: Verb) -> Result<String, Failure> {
             })
         }
         Verb::Status(target) => {
-            let status = open(&target)?.status()?;
+            let status = open(target.repo.as_ref())?.status()?;
             render(target.json, &status, || status_table(&status))
+        }
+        Verb::Mcp { repo, account } => {
+            mcp::serve(repo, account.account)?;
+            Ok(String::new())
         }
     }
 }
 
 /// What `refresh --json` prints.
 #[derive(Serialize)]
-struct Refreshed {
+pub(crate) struct Refreshed {
     outcome: &'static str,
     rest_calls: u64,
     graphql_points: u64,
 }
 
+impl From<pinax::Refresh> for Refreshed {
+    fn from(done: pinax::Refresh) -> Self {
+        Self {
+            outcome: match done.outcome {
+                Outcome::Skipped => "skipped",
+                Outcome::Incremental => "incremental",
+                Outcome::Full => "full",
+            },
+            rest_calls: done.cost.rest_calls,
+            graphql_points: done.cost.graphql_points,
+        }
+    }
+}
+
 /// An answer without a result is an error.
-fn found<T>(
+pub(crate) fn found<T>(
     answer: Answer<Option<T>>,
     missing: impl FnOnce() -> String,
 ) -> Result<Answer<T>, Failure> {

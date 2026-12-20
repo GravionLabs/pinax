@@ -10,7 +10,7 @@ Agents ask the same questions of GitHub over and over: which issues are ready, w
 - **Interfaces:** a CLI with JSON output, an MCP server over stdio, and a Rust library that other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
 - **gh wrapper:** an optional `gh` wrapper with an ETag cache and a call log, and a report of who uses the quota.
 
-Status: early. The library stores, refreshes and queries the mirror; the CLI has the queries, the `gh` wrapper and the report; the MCP server is not there yet. See the issues and the milestones.
+Status: early. The library stores, refreshes and queries the mirror; the CLI has the queries, the MCP server, the `gh` wrapper and the report. See the issues and the milestones.
 
 ## Commands
 
@@ -23,15 +23,16 @@ pinax tree <nr>              # an issue and its sub-issues
 pinax milestone <title>      # the issues of a milestone: title, M<n> or version
 pinax refresh [--full]       # bring the copy up to date now; --full reads everything
 pinax status                 # store path, age, last full resync, last quota cost
+pinax mcp                    # serve the queries over MCP on stdio
 pinax --version              # pinax <version>
 ```
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
 | `--repo [host/]owner/repo` | all but `--version` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
-| `--account <name>` | queries, `refresh` | The `gh` account, see [Accounts](#accounts). |
+| `--account <name>` | queries, `refresh`, `mcp` | The `gh` account, see [Accounts](#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older (default 30). The `X-Poll-Interval` of GitHub, when longer, wins. |
-| `--json` | all but `--version` | One JSON object instead of the short table. |
+| `--json` | all but `--version` and `mcp` | One JSON object instead of the short table. |
 
 The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. A query whose refresh fails answers nothing and exits 1. `refresh` always asks GitHub.
 
@@ -40,6 +41,45 @@ Each `--json` object follows [`schema/<command>.schema.json`](schema). Those of 
 Exit codes: 0 ok; 1 error, with a message on stderr (also an unknown issue or milestone); 2 usage (also no `--repo` outside a repository with an `origin`).
 
 The `gh` wrapper and the report have their own commands below.
+
+## MCP server
+
+`pinax mcp [--repo [host/]owner/repo] [--account <name>]` speaks MCP over stdio, for harnesses without a shell step. The harness starts it and it ends when stdin closes. Without `--repo` it serves the repository of `origin` in the directory it is started in, and exits 2 when there is none.
+
+| Tool | Arguments | Answer |
+| --- | --- | --- |
+| `ready`, `blocked` | | as the command with `--json` |
+| `show`, `tree` | `nr` | as the command with `--json` |
+| `milestone` | `title` | as the command with `--json` |
+| `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
+| `status` | | as the command with `--json`, plus `as_of` |
+
+The queries refresh first when the copy is older than 30 seconds. No tool writes to GitHub.
+
+Claude Code:
+
+```sh
+claude mcp add pinax -- pinax mcp
+```
+
+Codex, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.pinax]
+command = "pinax"
+args = ["mcp"]
+```
+
+OpenCode, in `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "pinax": { "type": "local", "command": ["pinax", "mcp"], "enabled": true }
+  }
+}
+```
 
 ## gh wrapper
 

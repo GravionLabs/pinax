@@ -1,0 +1,237 @@
+//! A state directory, a current directory and a fake GitHub for the tests of
+//! the binary.
+
+use std::error::Error;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::{env, fs, process, thread};
+
+use serde_json::{Value, json};
+
+use crate::common::validate;
+
+pub const TOKEN: &str = "fake-token";
+const TIME: &str = "2026-12-01T00:00:00Z";
+
+fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: &[u64]) -> Value {
+    let list = |nodes: Vec<Value>| json!({ "nodes": nodes, "pageInfo": { "hasNextPage": false } });
+    let links = |numbers: &[u64]| {
+        list(
+            numbers
+                .iter()
+                .map(|number| {
+                    json!({ "number": number,
+                            "repository": { "name": "r", "owner": { "login": "o" } } })
+                })
+                .collect(),
+        )
+    };
+    json!({
+        "number": number,
+        "title": title,
+        "body": format!("body {number}\nsecond\u{1b}[31m line"),
+        "state": state,
+        "stateReason": null,
+        "createdAt": TIME,
+        "updatedAt": TIME,
+        "closedAt": null,
+        "author": { "login": "octocat" },
+        "milestone": { "title": "M001 first" },
+        "labels": list(vec![json!({ "name": "ready" })]),
+        "assignees": list(vec![json!({ "login": "hubot" })]),
+        "subIssues": links(sub_issues),
+        "blockedBy": links(blocked_by),
+    })
+}
+
+/// Issue 1 is a Feature with the sub-issues 2 and 3; 3 is blocked by 2.
+fn issues() -> Value {
+    json!([
+        issue(1, "[Feature] one", "OPEN", &[], &[2, 3]),
+        issue(2, "[PBI] two", "OPEN", &[], &[]),
+        issue(3, "[PBI] three", "OPEN", &[2], &[]),
+    ])
+}
+
+fn comment(id: u64, second: u64) -> Value {
+    json!({
+        "id": id,
+        "html_url": format!("https://github.com/o/r/issues/2#issuecomment-{id}"),
+        "user": { "login": "octocat" },
+        "author_association": "MEMBER",
+        "created_at": format!("2026-12-01T00:00:{second:02}Z"),
+        "updated_at": format!("2026-12-01T00:00:{second:02}Z"),
+        "body": format!("comment {id}"),
+    })
+}
+
+#[derive(Default)]
+struct Log {
+    /// The method and path of each request.
+    requests: Vec<String>,
+    /// Those that could change something on GitHub.
+    writes: Vec<String>,
+}
+
+/// Anything but a `GET` and a GraphQL query is a write.
+fn is_write(request: &str, body: &[u8]) -> bool {
+    if request.starts_with("GET ") {
+        return false;
+    }
+    let query = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| body["query"].as_str().map(str::to_owned));
+    request != "POST /graphql" || query.is_none_or(|query| !query.trim_start().starts_with("query"))
+}
+
+fn serve(stream: TcpStream, log: &Mutex<Log>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let (mut length, mut access) = (0, false);
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let Some((name, value)) = header.trim_end().split_once(": ") else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse().unwrap_or(0);
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            access = value == format!("Bearer {TOKEN}");
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let request = line.rsplit_once(' ').map_or("", |(request, _)| request);
+    let write = is_write(request, &body);
+    {
+        let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.requests.push(request.to_owned());
+        if write {
+            log.writes.push(request.to_owned());
+        }
+    }
+
+    let answer = if !access {
+        json!({ "message": "Bad credentials" })
+    } else if request.starts_with("POST /graphql") {
+        json!({ "data": { "rateLimit": { "cost": 1 }, "repository": {
+            "newest": { "nodes": [{ "updatedAt": TIME }] },
+            "issues": { "nodes": issues(), "pageInfo": { "hasNextPage": false } },
+        } } })
+    } else if request.contains("/issues/comments") {
+        // Newest first, as GitHub answers.
+        json!([comment(12, 2), comment(11, 1)])
+    } else {
+        json!([])
+    };
+    let status = match (write, access) {
+        (true, _) => 500,
+        (false, true) => 200,
+        (false, false) => 401,
+    };
+    let answer = answer.to_string();
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        answer.len()
+    )
+}
+
+/// Removed on drop.
+pub struct Fixture {
+    pub root: PathBuf,
+    url: String,
+    log: Arc<Mutex<Log>>,
+}
+
+impl Fixture {
+    pub fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = env::temp_dir().join(format!(
+            "pinax-fixture-{}-{}-{}",
+            env!("CARGO_CRATE_NAME"),
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("work"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let log = Arc::<Mutex<Log>>::default();
+        let shared = Arc::clone(&log);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                // A broken connection shows as a failed request in the test.
+                let _ = serve(stream, &shared);
+            }
+        });
+        Ok(Self { root, url, log })
+    }
+
+    /// `program` in the current directory of the fixture, without anything of
+    /// the machine that could reach another store, account or repository.
+    pub fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(self.root.join("work"));
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env_remove(name);
+        }
+        for name in [
+            "HOME",
+            "XDG_STATE_HOME",
+            "XDG_CONFIG_HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            command.env(name, &self.root);
+        }
+        command
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GH_TOKEN", TOKEN)
+            .env("PINAX_TEST_API", &self.url);
+        command
+    }
+
+    pub fn requests(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .requests
+            .clone()
+    }
+
+    pub fn writes(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .writes
+            .clone()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Checks `value` against `schema`, the root of its references.
+pub fn check(value: &Value, schema: &Value) -> Result<(), Box<dyn Error>> {
+    validate(value, schema, schema, "$")?;
+    Ok(())
+}
