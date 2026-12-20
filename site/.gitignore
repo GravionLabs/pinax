@@ -1,5 +1,3 @@
 node_modules/
 dist/
 .astro/
-# generated from the README
-src/content/docs/guide.md

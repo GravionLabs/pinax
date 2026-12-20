@@ -10,7 +10,7 @@ const base = process.env['SITE_BASE'] ?? '/';
 
 export default defineConfig({
   base,
-  // `guide.md` is built as `guide.html` and published as `/guide`.
+  // `install.md` is built as `install.html` and published as `/install`.
   build: { format: 'preserve' },
   trailingSlash: 'never',
   // Adds `base` to the links of a page; Astro 7 needs the unified processor for remark plugins.
@@ -20,12 +20,23 @@ export default defineConfig({
       title: 'pinax',
       description: 'A local read mirror of GitHub issues for coding agents.',
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/GravionLabs/pinax' }],
+      sidebar: [
+        'install',
+        'quick-start',
+        'commands',
+        'mcp',
+        'gh-wrapper',
+        'report',
+        'configuration',
+        'refresh',
+        'library',
+      ],
       plugins: [
         helixStarlight({
           // Placeholders: replace the brand color and the logo with your own.
           brand: '#0f766e',
           logo: './src/assets/logo.svg',
-          nav: [{ text: 'Guide', link: '/guide' }],
+          nav: [{ text: 'Docs', link: '/install' }],
         }),
         // A link that leads nowhere fails the build. The home page keeps its trailing slash.
         starlightLinksValidator({ exclude: [base] }),

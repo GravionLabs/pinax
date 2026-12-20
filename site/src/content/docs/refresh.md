@@ -1,0 +1,30 @@
+---
+title: Refresh and freshness
+description: When pinax asks GitHub, what it costs and how fresh an answer is.
+---
+
+GitHub is the only source of truth; pinax never writes through its copy. There is no daemon or timer: the copy is refreshed on demand, when a command needs it.
+
+## When a query refreshes
+
+A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is.
+
+`pinax refresh` always asks GitHub. When the refresh of a query fails, the query answers nothing.
+
+## What a refresh reads
+
+The first refresh reads every issue and every issue comment. Later ones ask three conditional REST requests (changed issues, issue events and changed comments), which cost no quota when all answer `304`, and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored.
+
+All issues and comments are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues and deleted comments, and picks up renamed labels and milestones.
+
+A failed refresh leaves the copy unchanged.
+
+## How fresh an answer is
+
+Each query answers with `as_of`, the time of the last refresh of the oldest copy it read (`null`: never refreshed). This includes the copy of another repository that a link led into; a query does not refresh that one.
+
+A read that decides a write, for example claiming an issue, should read GitHub live.
+
+## Cost
+
+Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
