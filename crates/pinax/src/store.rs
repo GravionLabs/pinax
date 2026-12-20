@@ -1,0 +1,564 @@
+//! The SQLite store of one repository, shared by all checkouts and worktrees.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{fmt, io, thread};
+
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+
+const DATABASE_FILE: &str = "store.db";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One entry per schema version: entry `n` migrates version `n` to `n + 1`.
+/// A released entry never changes; a schema change appends a new one.
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE issue (
+        number       INTEGER PRIMARY KEY,
+        title        TEXT NOT NULL,
+        level        TEXT,
+        body         TEXT NOT NULL,
+        author       TEXT,
+        state        TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+        state_reason TEXT,
+        milestone    TEXT,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL,
+        closed_at    TEXT
+    );
+    CREATE TABLE issue_label (
+        number INTEGER NOT NULL REFERENCES issue ON DELETE CASCADE,
+        name   TEXT NOT NULL,
+        PRIMARY KEY (number, name)
+    );
+    CREATE TABLE issue_assignee (
+        number INTEGER NOT NULL REFERENCES issue ON DELETE CASCADE,
+        login  TEXT NOT NULL,
+        PRIMARY KEY (number, login)
+    );
+    -- Either end of a link may be an issue of another repository of the same owner.
+    CREATE TABLE sub_issue (
+        parent_repo   TEXT NOT NULL,
+        parent_number INTEGER NOT NULL,
+        child_repo    TEXT NOT NULL,
+        child_number  INTEGER NOT NULL,
+        PRIMARY KEY (parent_repo, parent_number, child_repo, child_number)
+    );
+    CREATE TABLE blocked_by (
+        repo           TEXT NOT NULL,
+        number         INTEGER NOT NULL,
+        blocker_repo   TEXT NOT NULL,
+        blocker_number INTEGER NOT NULL,
+        PRIMARY KEY (repo, number, blocker_repo, blocker_number)
+    );
+    CREATE TABLE sync_state (
+        id               INTEGER PRIMARY KEY CHECK (id = 1),
+        since            TEXT,
+        last_full_resync TEXT
+    );
+    CREATE TABLE etag (
+        url  TEXT PRIMARY KEY,
+        etag TEXT NOT NULL
+    );
+"];
+
+/// Why the store could not be opened, read or written.
+#[derive(Debug)]
+pub enum Error {
+    /// A host, owner or repository name that cannot be part of the store path.
+    InvalidName(String),
+    /// Neither the state directory variable nor a home directory is set.
+    NoStateDirectory,
+    /// The store was written by a newer pinax.
+    NewerSchema {
+        found: i64,
+        supported: i64,
+    },
+    Io(io::Error),
+    Sqlite(rusqlite::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(name) => {
+                write!(f, "invalid host, owner or repository name: {name:?}")
+            }
+            Self::NoStateDirectory => f.write_str("no state directory for the store"),
+            Self::NewerSchema { found, supported } => write!(
+                f,
+                "the store has schema version {found}, this pinax supports up to version \
+                 {supported}; update pinax"
+            ),
+            Self::Io(error) => write!(f, "store file: {error}"),
+            Self::Sqlite(error) => write!(f, "store database: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Sqlite(error) => Some(error),
+            Self::InvalidName(_) | Self::NoStateDirectory | Self::NewerSchema { .. } => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Open,
+    Closed,
+}
+
+/// An issue of this or another repository of the same owner.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IssueRef {
+    /// The repository name without the owner; stored in lower case.
+    pub repo: String,
+    pub number: u64,
+}
+
+/// An issue with its links. Timestamps are kept as GitHub sends them (RFC 3339).
+/// Lists are read back sorted and without duplicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    /// `None` when GitHub names no author.
+    pub author: Option<String>,
+    pub state: State,
+    pub state_reason: Option<String>,
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+    pub sub_issues: Vec<IssueRef>,
+    pub blocked_by: Vec<IssueRef>,
+}
+
+impl Issue {
+    /// The level of a `[Level] …` title, for example `PBI`.
+    #[must_use]
+    pub fn level(&self) -> Option<&str> {
+        let (level, _) = self.title.strip_prefix('[')?.split_once(']')?;
+        (!level.is_empty()).then_some(level)
+    }
+}
+
+/// How far the copy has followed GitHub.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncState {
+    pub since: Option<String>,
+    /// `ETag` per request URL.
+    pub etags: BTreeMap<String, String>,
+    pub last_full_resync: Option<String>,
+}
+
+/// The local copy of one repository.
+#[derive(Debug)]
+pub struct Mirror {
+    connection: Connection,
+    repo: String,
+    path: PathBuf,
+}
+
+impl Mirror {
+    /// Opens or creates the store below the state directory of the user:
+    /// `$XDG_STATE_HOME/pinax` (default `~/.local/state/pinax`) on Unix,
+    /// `%LOCALAPPDATA%\pinax` on Windows.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, without a state directory, for a store with a
+    /// newer schema and when the file or database cannot be used.
+    pub fn open(host: &str, owner: &str, repo: &str) -> Result<Self> {
+        Self::open_in(&state_directory()?, host, owner, repo)
+    }
+
+    /// Like [`Mirror::open`], with `root` instead of the `pinax` state directory.
+    ///
+    /// # Errors
+    ///
+    /// See [`Mirror::open`].
+    pub fn open_in(root: &Path, host: &str, owner: &str, repo: &str) -> Result<Self> {
+        // GitHub ignores case in these names, so one repository has one store.
+        let host = path_segment(host)?;
+        let owner = path_segment(owner)?;
+        let repo = path_segment(repo)?;
+        let directory = root.join(host).join(owner).join(&repo);
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(DATABASE_FILE);
+        create_private(&path)?;
+
+        let mut connection = Connection::open(&path)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        // Before anything is changed: a newer store is left as it is.
+        supported_version(&connection)?;
+        enable_wal(&connection)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        migrate(&mut connection)?;
+        Ok(Self {
+            connection,
+            repo,
+            path,
+        })
+    }
+
+    /// The database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stores `issue`, replacing an earlier copy with its labels, assignees,
+    /// sub-issues and blockers.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be written.
+    pub fn write_issue(&mut self, issue: &Issue) -> Result<()> {
+        let number = sql_number(issue.number)?;
+        let repo = self.repo.clone();
+        let transaction = self.write_transaction()?;
+        // The cascade removes the labels and assignees of the earlier copy.
+        transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
+        transaction.execute(
+            "INSERT INTO issue (number, title, level, body, author, state, state_reason,
+                 milestone, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                number,
+                issue.title,
+                issue.level(),
+                issue.body,
+                issue.author,
+                match issue.state {
+                    State::Open => "open",
+                    State::Closed => "closed",
+                },
+                issue.state_reason,
+                issue.milestone,
+                issue.created_at,
+                issue.updated_at,
+                issue.closed_at,
+            ],
+        )?;
+        for label in &issue.labels {
+            transaction.execute(
+                "INSERT OR IGNORE INTO issue_label (number, name) VALUES (?1, ?2)",
+                params![number, label],
+            )?;
+        }
+        for login in &issue.assignees {
+            transaction.execute(
+                "INSERT OR IGNORE INTO issue_assignee (number, login) VALUES (?1, ?2)",
+                params![number, login],
+            )?;
+        }
+        write_links(
+            &transaction,
+            "DELETE FROM sub_issue WHERE parent_repo = ?1 AND parent_number = ?2",
+            "INSERT OR IGNORE INTO sub_issue VALUES (?1, ?2, ?3, ?4)",
+            (&repo, number),
+            &issue.sub_issues,
+        )?;
+        write_links(
+            &transaction,
+            "DELETE FROM blocked_by WHERE repo = ?1 AND number = ?2",
+            "INSERT OR IGNORE INTO blocked_by VALUES (?1, ?2, ?3, ?4)",
+            (&repo, number),
+            &issue.blocked_by,
+        )?;
+        Ok(transaction.commit()?)
+    }
+
+    /// The stored copy of issue `number`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn issue(&self, number: u64) -> Result<Option<Issue>> {
+        let key = sql_number(number)?;
+        // One transaction, so that no writer changes the issue between the queries.
+        let transaction = self.connection.unchecked_transaction()?;
+        let issue = transaction
+            .query_row(
+                "SELECT title, body, author, state, state_reason, milestone,
+                     created_at, updated_at, closed_at
+                 FROM issue WHERE number = ?1",
+                [key],
+                |row| {
+                    Ok(Issue {
+                        number,
+                        title: row.get(0)?,
+                        body: row.get(1)?,
+                        author: row.get(2)?,
+                        state: if row.get::<_, String>(3)? == "open" {
+                            State::Open
+                        } else {
+                            State::Closed
+                        },
+                        state_reason: row.get(4)?,
+                        milestone: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        closed_at: row.get(8)?,
+                        labels: Vec::new(),
+                        assignees: Vec::new(),
+                        sub_issues: Vec::new(),
+                        blocked_by: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut issue) = issue else {
+            return Ok(None);
+        };
+        issue.labels = read_names(
+            &transaction,
+            "SELECT name FROM issue_label WHERE number = ?1 ORDER BY name",
+            key,
+        )?;
+        issue.assignees = read_names(
+            &transaction,
+            "SELECT login FROM issue_assignee WHERE number = ?1 ORDER BY login",
+            key,
+        )?;
+        issue.sub_issues = read_links(
+            &transaction,
+            "SELECT child_repo, child_number FROM sub_issue
+             WHERE parent_repo = ?1 AND parent_number = ?2 ORDER BY 1, 2",
+            (&self.repo, key),
+        )?;
+        issue.blocked_by = read_links(
+            &transaction,
+            "SELECT blocker_repo, blocker_number FROM blocked_by
+             WHERE repo = ?1 AND number = ?2 ORDER BY 1, 2",
+            (&self.repo, key),
+        )?;
+        Ok(Some(issue))
+    }
+
+    /// Replaces the sync state.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be written.
+    pub fn write_sync_state(&mut self, state: &SyncState) -> Result<()> {
+        let transaction = self.write_transaction()?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO sync_state (id, since, last_full_resync) VALUES (1, ?1, ?2)",
+            params![state.since, state.last_full_resync],
+        )?;
+        transaction.execute("DELETE FROM etag", [])?;
+        for (url, etag) in &state.etags {
+            transaction.execute("INSERT INTO etag (url, etag) VALUES (?1, ?2)", [url, etag])?;
+        }
+        Ok(transaction.commit()?)
+    }
+
+    /// The sync state; empty for a new store.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn sync_state(&self) -> Result<SyncState> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let (since, last_full_resync) = transaction
+            .query_row(
+                "SELECT since, last_full_resync FROM sync_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let etags = transaction
+            .prepare("SELECT url, etag FROM etag")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(SyncState {
+            since,
+            etags,
+            last_full_resync,
+        })
+    }
+
+    /// Takes the write lock at once: the busy timeout does not cover a later
+    /// upgrade from reading to writing.
+    fn write_transaction(&mut self) -> Result<Transaction<'_>> {
+        Ok(self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+/// Replaces the links that start at the issue `from`.
+fn write_links(
+    transaction: &Transaction<'_>,
+    delete: &str,
+    insert: &str,
+    from: (&str, i64),
+    targets: &[IssueRef],
+) -> Result<()> {
+    transaction.execute(delete, params![from.0, from.1])?;
+    for target in targets {
+        transaction.execute(
+            insert,
+            params![
+                from.0,
+                from.1,
+                target.repo.to_ascii_lowercase(),
+                sql_number(target.number)?
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_links(
+    transaction: &Transaction<'_>,
+    query: &str,
+    from: (&str, i64),
+) -> Result<Vec<IssueRef>> {
+    let links = transaction
+        .prepare(query)?
+        .query_map(params![from.0, from.1], |row| {
+            let number: i64 = row.get(1)?;
+            Ok(IssueRef {
+                repo: row.get(0)?,
+                number: number.unsigned_abs(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(links)
+}
+
+fn read_names(transaction: &Transaction<'_>, query: &str, number: i64) -> Result<Vec<String>> {
+    let names = transaction
+        .prepare(query)?
+        .query_map([number], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}
+
+/// SQLite integers are signed.
+fn sql_number(number: u64) -> Result<i64> {
+    i64::try_from(number)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)).into())
+}
+
+/// A name as one directory of the store path, in lower case.
+fn path_segment(name: &str) -> Result<String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.is_empty() || name == "." || name == ".." || !name.chars().all(allowed) {
+        return Err(Error::InvalidName(name.to_owned()));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+#[cfg(not(windows))]
+fn state_directory() -> Result<PathBuf> {
+    // The XDG specification ignores an empty or relative value.
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local").join("state")))
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("pinax"))
+        .ok_or(Error::NoStateDirectory)
+}
+
+#[cfg(windows)]
+fn state_directory() -> Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("pinax"))
+        .ok_or(Error::NoStateDirectory)
+}
+
+/// Creates the database file for the owner only, before SQLite would create it
+/// with the default mode. SQLite gives the WAL files the mode of the database.
+fn create_private(path: &Path) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    drop(file);
+    Ok(())
+}
+
+/// The switch to WAL reports a busy database at once instead of waiting, so two
+/// processes that create a store together have to retry.
+fn enable_wal(connection: &Connection) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match connection.pragma_update(None, "journal_mode", "WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && started.elapsed() < BUSY_TIMEOUT =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
+/// The schema version of the store, refused when this code does not know it.
+fn supported_version(connection: &Connection) -> Result<usize> {
+    let found: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let supported = MIGRATIONS.len();
+    usize::try_from(found)
+        .ok()
+        .filter(|version| *version <= supported)
+        .ok_or(Error::NewerSchema {
+            found,
+            supported: i64::try_from(supported).unwrap_or(i64::MAX),
+        })
+}
+
+fn migrate(connection: &mut Connection) -> Result<()> {
+    if supported_version(connection)? == MIGRATIONS.len() {
+        return Ok(());
+    }
+    // Read the version again under the write lock: another process may have migrated.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = supported_version(&transaction)?;
+    for (target, migration) in (1_i64..).zip(MIGRATIONS).skip(version) {
+        transaction.execute_batch(migration)?;
+        transaction.pragma_update(None, "user_version", target)?;
+    }
+    Ok(transaction.commit()?)
+}
