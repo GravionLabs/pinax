@@ -5,6 +5,7 @@
 //! of 50 changed issues about 2 points, a further page of one connection 1 point.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -53,7 +54,10 @@ pub(super) struct Client<'a> {
 impl<'a> Client<'a> {
     pub(super) fn new(api: Api, token: Token, owner: &'a str, repo: &'a str) -> Self {
         // A redirect is not followed: the token goes to the API of its host only.
+        // The proxy comes from the variables `ureq` reads (`ALL_PROXY`,
+        // `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), the default of the config.
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls_config())
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
@@ -481,6 +485,19 @@ fn next_link(header: &str) -> Option<String> {
                 .to_owned()
         })
     })
+}
+
+/// TLS with the crypto of `ring` that trusts what the system trusts.
+#[expect(
+    deprecated,
+    reason = "ring has no post-quantum key exchange; aws-lc-rs, which has it, needs cmake"
+)]
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .build()
 }
 
 fn transport(url: &str, error: &ureq::Error) -> Error {

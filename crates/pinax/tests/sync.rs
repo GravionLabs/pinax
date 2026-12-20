@@ -1149,6 +1149,63 @@ fn a_next_page_on_another_server_gets_no_request() -> TestResult {
     Ok(())
 }
 
+/// A server on `https://127.0.0.1` with a certificate no system trusts. The
+/// thread answers with the bytes it read after the handshake.
+#[expect(
+    deprecated,
+    reason = "the ring provider, as pinax uses it, lacks post-quantum key exchange"
+)]
+fn untrusted_tls_server() -> std::io::Result<(String, thread::JoinHandle<Vec<u8>>)> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let invalid = |error: &dyn std::fmt::Display| std::io::Error::other(error.to_string());
+    let certificate = CertificateDer::from_pem_slice(include_bytes!("tls/untrusted.crt.pem"))
+        .map_err(|error| invalid(&error))?;
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("tls/untrusted.key.pem"))
+        .map_err(|error| invalid(&error))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| invalid(&error))?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .map_err(|error| invalid(&error))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("https://{}", listener.local_addr()?);
+    let handle = thread::spawn(move || {
+        let mut received = Vec::new();
+        if let Ok((stream, _)) = listener.accept()
+            && let Ok(connection) = rustls::ServerConnection::new(Arc::new(config))
+        {
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            // The handshake fails when the client refuses the certificate.
+            let _ = tls.read_to_end(&mut received);
+        }
+        received
+    });
+    Ok((url, handle))
+}
+
+#[test]
+fn a_certificate_the_system_does_not_trust_is_refused() -> TestResult {
+    let root = TempDir::new()?;
+    let (url, server) = untrusted_tls_server()?;
+    let mut environment = FakeEnvironment::new(&root.0, &[]).set("GH_TOKEN", "secret-token");
+    environment.servers.insert("github.com".to_owned(), url);
+
+    let result = Mirror::open_in(&root.0, "github.com", "o", "r")?
+        .refresh_in(&environment, &RefreshOptions::default());
+
+    let Err(error) = result else {
+        return Err("a refresh against an untrusted certificate succeeded".into());
+    };
+    assert!(error.to_string().contains("certificate"), "{error}");
+    let received = server.join().map_err(|_| "the server panicked")?;
+    assert!(received.is_empty(), "the server read a request");
+    Ok(())
+}
+
 #[test]
 fn an_account_without_access_changes_nothing() -> TestResult {
     let mut fixture = Fixture::synced()?;

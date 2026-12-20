@@ -43,6 +43,30 @@ The keys are `max-age` (seconds), `accounts.<host>` and `accounts.<host>/<owner>
 
 The age a query accepts is `--max-age`, else `max-age` of the file, else 30 seconds. This also applies to the queries of the [MCP server](/mcp).
 
+## Network
+
+### Certificates
+
+pinax trusts the certificates the system trusts, as `gh` and the browser do, so a GitHub Enterprise Server with an internal CA or a proxy that inspects TLS works once its CA is in the trust store of the system:
+
+- Windows: the certificate store of Windows, with the roots an administrator distributes.
+- macOS: the keychains and their trust settings.
+- Linux: the CA bundle of the distribution (for example `/etc/ssl/certs`), or the file `SSL_CERT_FILE` and the directories `SSL_CERT_DIR` name.
+
+A certificate the system does not trust is refused, and pinax has no option to skip the check. pinax brings no list of its own and has no setting for an extra CA or a client certificate: add the CA to the system instead.
+
+### Proxy
+
+pinax reads the proxy from the environment. The first variable that is set and holds a valid URL applies to every request, whatever the scheme of the request:
+
+1. `ALL_PROXY` or `all_proxy`
+2. `HTTPS_PROXY` or `https_proxy`
+3. `HTTP_PROXY` or `http_proxy`
+
+The proxy is an `http://` or `https://` URL, or a bare `host:port`, which means `http://`; a user and password in the URL are sent to the proxy. SOCKS is not supported. `NO_PROXY` or `no_proxy` lists the hosts that go direct, separated by commas: an exact host or IP address (`localhost`, `127.0.0.1`), a suffix with a leading dot or `*.` (`.example.com`, `*.example.com`, which do not match `example.com` itself), or `*` for all hosts. The proxy settings of the system are not read.
+
+The [gh wrapper](/gh-wrapper) leaves the network to `gh`, which has its own rules.
+
 ## Repository
 
 `--repo [host/]owner/repo` names the repository; the host is github.com when left out. Without it pinax reads the remote `origin` of the current directory. For a GitHub Enterprise Server host, name the host: `--repo ghe.example.com/owner/repo`.

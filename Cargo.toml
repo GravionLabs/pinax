@@ -13,11 +13,14 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 pinax = { path = "crates/pinax" }
 ring = "0.17.14"
 rusqlite ={ version = "0.44",default-features = false, features = ["bundled"] }
+# The crypto of TLS is `ring`: `aws-lc-rs` needs a C toolchain with cmake.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "ring", "tls12", "logging"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
-ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# Without a provider and the built-in roots: the system's trust store checks a certificate.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
