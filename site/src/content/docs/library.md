@@ -43,11 +43,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `show` | One issue with links and comments. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
 | `milestone` | The issues of a milestone, found by title, `M<n>` or version. |
+| `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
 | `status` | Store path, age, last full resync and last quota cost. |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
 
-The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree` and `milestone` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
+The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
+
+## List the issues
+
+`Mirror::issues` answers a list view in one call. It reads one snapshot of the store, however many issues there are.
+
+```rust
+use pinax::{IssuesFilter, Mirror, StateFilter};
+
+fn list(mirror: &Mirror) -> pinax::Result<()> {
+    let filter = IssuesFilter {
+        state: StateFilter::All,
+        limit: Some(50),
+    };
+    for issue in mirror.issues(&filter)?.result {
+        println!(
+            "#{}  {}  {}/{}",
+            issue.number, issue.title, issue.sub_issues_completed, issue.sub_issues_total
+        );
+    }
+    Ok(())
+}
+```
+
+`IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`) and the `limit`, the number of the newest issues to keep (default `None`: all).
+
+Each `ListedIssue` has the fields of an `Issue` without body and comments, and:
+
+- `level`: the level of a `[Level] …` title.
+- `parent`: the `IssueRef` of its parent, also in another repository, or `None`.
+- `sub_issues_total` and `sub_issues_completed`: the sub-issues, and those known to be closed as completed (not as not planned or as a duplicate).
+- `blocked_by`: every blocker, closed ones included, as `owner/repo#n` with its `state`; `None` when the copy does not know it.
+
+## Refresh options
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
 

@@ -76,7 +76,61 @@ pub struct ReadyFilter {
     pub milestone: Option<String>,
 }
 
-/// A blocker that is not closed.
+/// Which issues [`Mirror::issues`] lists by their state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StateFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl StateFilter {
+    fn matches(self, state: State) -> bool {
+        match self {
+            Self::Open => state == State::Open,
+            Self::Closed => state == State::Closed,
+            Self::All => true,
+        }
+    }
+}
+
+/// What narrows [`Mirror::issues`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IssuesFilter {
+    pub state: StateFilter,
+    /// At most this many, the newest; all without one.
+    pub limit: Option<usize>,
+}
+
+/// An issue of this repository with its links, without its body and comments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedIssue {
+    pub number: u64,
+    pub title: String,
+    /// The level of a `[Level] …` title.
+    pub level: Option<String>,
+    /// `None` when GitHub names no author.
+    pub author: Option<String>,
+    pub state: State,
+    pub state_reason: Option<String>,
+    pub milestone: Option<String>,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+    pub parent: Option<IssueRef>,
+    pub sub_issues: Vec<IssueRef>,
+    pub sub_issues_total: usize,
+    /// The sub-issues known to be closed as completed, not as not planned or as
+    /// a duplicate.
+    pub sub_issues_completed: usize,
+    /// Every blocker, closed ones included.
+    pub blocked_by: Vec<Blocker>,
+}
+
+/// A blocker of an issue and its state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Blocker {
     /// `owner/repo#n`.
@@ -125,6 +179,30 @@ pub struct IssueDetail {
 }
 
 impl Mirror {
+    /// The issues the `filter` selects, the most recently updated first; of two
+    /// updated at the same time, the higher number first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a store cannot be read.
+    pub fn issues(&self, filter: &IssuesFilter) -> Result<Answer<Vec<ListedIssue>>> {
+        let mut stores = Stores::new(self)?;
+        let mut selected: Vec<&Issue> = stores
+            .own
+            .issues
+            .values()
+            .filter(|issue| filter.state.matches(issue.state))
+            .collect();
+        selected.sort_by(|a, b| (&b.updated_at, b.number).cmp(&(&a.updated_at, a.number)));
+        selected.truncate(filter.limit.unwrap_or(usize::MAX));
+        let selected: Vec<Issue> = selected.into_iter().cloned().collect();
+        let mut issues = Vec::with_capacity(selected.len());
+        for issue in selected {
+            issues.push(stores.listed(issue)?);
+        }
+        Ok(stores.answer(issues))
+    }
+
     /// Issue `number` with its links and comments; `None` when the store has no
     /// such issue.
     ///
@@ -366,6 +444,42 @@ impl<'a> Stores<'a> {
         } else {
             format!("{owner}/{}#{}", reference.repo, reference.number)
         }
+    }
+
+    /// `issue` of this repository with the states of its links.
+    fn listed(&mut self, issue: Issue) -> Result<ListedIssue> {
+        let mut completed = 0;
+        for child in &issue.sub_issues {
+            if self.state(child)?.is_some_and(|known| known.is_completed()) {
+                completed += 1;
+            }
+        }
+        let mut blocked_by = Vec::with_capacity(issue.blocked_by.len());
+        for reference in &issue.blocked_by {
+            blocked_by.push(Blocker {
+                state: self.state(reference)?.map(|known| known.state),
+                issue: self.name(reference),
+            });
+        }
+        Ok(ListedIssue {
+            level: issue.level().map(str::to_owned),
+            sub_issues_total: issue.sub_issues.len(),
+            sub_issues_completed: completed,
+            blocked_by,
+            number: issue.number,
+            title: issue.title,
+            author: issue.author,
+            state: issue.state,
+            state_reason: issue.state_reason,
+            milestone: issue.milestone,
+            labels: issue.labels,
+            assignees: issue.assignees,
+            created_at: issue.created_at,
+            updated_at: issue.updated_at,
+            closed_at: issue.closed_at,
+            parent: issue.parent,
+            sub_issues: issue.sub_issues,
+        })
     }
 
     fn node(&mut self, reference: &IssueRef, seen: &mut BTreeSet<IssueRef>) -> Result<TreeNode> {

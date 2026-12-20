@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 use serde::Serialize;
 
@@ -445,16 +445,7 @@ impl Mirror {
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         let transaction = self.connection.unchecked_transaction()?;
-        let numbers: Vec<i64> = transaction
-            .prepare("SELECT number FROM issue")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut issues = BTreeMap::new();
-        for number in numbers.into_iter().map(i64::unsigned_abs) {
-            if let Some(issue) = read_issue(&transaction, &self.repo, number)? {
-                issues.insert(number, issue);
-            }
-        }
+        let issues = read_issues(&transaction, &self.repo)?;
         let last_refresh: Option<i64> = transaction
             .query_row(
                 "SELECT last_refresh FROM refresh_state WHERE id = 1",
@@ -559,6 +550,12 @@ impl Mirror {
     /// The state directory, and the names of the repository in lower case.
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// To watch the statements a query runs.
+    #[cfg(test)]
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
     }
 
     pub(crate) fn names(&self) -> (&str, &str, &str) {
@@ -672,44 +669,130 @@ impl Mirror {
     }
 }
 
+const SELECT_ISSUE: &str = "SELECT number, title, body, author, state, state_reason,
+    milestone, created_at, updated_at, closed_at, parent_repo, parent_number FROM issue";
+
+/// An issue without its labels, assignees and links to other issues but the
+/// parent, from a row of [`SELECT_ISSUE`].
+fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
+    Ok(Issue {
+        number: row.get::<_, i64>(0)?.unsigned_abs(),
+        title: row.get(1)?,
+        body: row.get(2)?,
+        author: row.get(3)?,
+        state: if row.get::<_, String>(4)? == "open" {
+            State::Open
+        } else {
+            State::Closed
+        },
+        state_reason: row.get(5)?,
+        milestone: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        closed_at: row.get(9)?,
+        parent: row
+            .get::<_, Option<String>>(10)?
+            .zip(row.get::<_, Option<i64>>(11)?)
+            .map(|(repo, number)| IssueRef {
+                repo,
+                number: number.unsigned_abs(),
+            }),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        sub_issues: Vec::new(),
+        blocked_by: Vec::new(),
+    })
+}
+
+/// Every stored issue of the repository `repo`, with one query per table.
+fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64, Issue>> {
+    let mut issues: BTreeMap<u64, Issue> = transaction
+        .prepare(SELECT_ISSUE)?
+        .query_map([], issue_from_row)?
+        .map(|issue| issue.map(|issue| (issue.number, issue)))
+        .collect::<rusqlite::Result<_>>()?;
+    for_each_of_issue(
+        transaction,
+        "SELECT number, name FROM issue_label ORDER BY number, name",
+        [],
+        &mut issues,
+        |issue, row| {
+            issue.labels.push(row.get(1)?);
+            Ok(())
+        },
+    )?;
+    for_each_of_issue(
+        transaction,
+        "SELECT number, login FROM issue_assignee ORDER BY number, login",
+        [],
+        &mut issues,
+        |issue, row| {
+            issue.assignees.push(row.get(1)?);
+            Ok(())
+        },
+    )?;
+    for_each_of_issue(
+        transaction,
+        "SELECT parent_number, child_repo, child_number FROM sub_issue
+         WHERE parent_repo = ?1 ORDER BY 1, 2, 3",
+        [repo],
+        &mut issues,
+        |issue, row| {
+            issue.sub_issues.push(link_from_row(row, 1)?);
+            Ok(())
+        },
+    )?;
+    for_each_of_issue(
+        transaction,
+        "SELECT number, blocker_repo, blocker_number FROM blocked_by
+         WHERE repo = ?1 ORDER BY 1, 2, 3",
+        [repo],
+        &mut issues,
+        |issue, row| {
+            issue.blocked_by.push(link_from_row(row, 1)?);
+            Ok(())
+        },
+    )?;
+    Ok(issues)
+}
+
+/// Hands each row of `query`, which starts with an issue number, to `add` with
+/// that issue; a row of an issue that is not stored is skipped.
+fn for_each_of_issue(
+    transaction: &Transaction<'_>,
+    query: &str,
+    parameters: impl Params,
+    issues: &mut BTreeMap<u64, Issue>,
+    add: impl Fn(&mut Issue, &Row<'_>) -> rusqlite::Result<()>,
+) -> Result<()> {
+    let mut statement = transaction.prepare(query)?;
+    let mut rows = statement.query(parameters)?;
+    while let Some(row) = rows.next()? {
+        let number: i64 = row.get(0)?;
+        if let Some(issue) = issues.get_mut(&number.unsigned_abs()) {
+            add(issue, row)?;
+        }
+    }
+    Ok(())
+}
+
+/// The issue named by the repository in `column` and the number after it.
+fn link_from_row(row: &Row<'_>, column: usize) -> rusqlite::Result<IssueRef> {
+    let number: i64 = row.get(column + 1)?;
+    Ok(IssueRef {
+        repo: row.get(column)?,
+        number: number.unsigned_abs(),
+    })
+}
+
 /// The stored copy of issue `number` of the repository `repo`.
 fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<Option<Issue>> {
     let key = sql_number(number)?;
     let issue = transaction
         .query_row(
-            "SELECT title, body, author, state, state_reason, milestone,
-                 created_at, updated_at, closed_at, parent_repo, parent_number
-             FROM issue WHERE number = ?1",
+            &format!("{SELECT_ISSUE} WHERE number = ?1"),
             [key],
-            |row| {
-                Ok(Issue {
-                    number,
-                    title: row.get(0)?,
-                    body: row.get(1)?,
-                    author: row.get(2)?,
-                    state: if row.get::<_, String>(3)? == "open" {
-                        State::Open
-                    } else {
-                        State::Closed
-                    },
-                    state_reason: row.get(4)?,
-                    milestone: row.get(5)?,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    closed_at: row.get(8)?,
-                    parent: row
-                        .get::<_, Option<String>>(9)?
-                        .zip(row.get::<_, Option<i64>>(10)?)
-                        .map(|(repo, number)| IssueRef {
-                            repo,
-                            number: number.unsigned_abs(),
-                        }),
-                    labels: Vec::new(),
-                    assignees: Vec::new(),
-                    sub_issues: Vec::new(),
-                    blocked_by: Vec::new(),
-                })
-            },
+            issue_from_row,
         )
         .optional()?;
     let Some(mut issue) = issue else {
@@ -916,13 +999,7 @@ fn read_links(
 ) -> Result<Vec<IssueRef>> {
     let links = transaction
         .prepare(query)?
-        .query_map(params![from.0, from.1], |row| {
-            let number: i64 = row.get(1)?;
-            Ok(IssueRef {
-                repo: row.get(0)?,
-                number: number.unsigned_abs(),
-            })
-        })?
+        .query_map(params![from.0, from.1], |row| link_from_row(row, 0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(links)
 }

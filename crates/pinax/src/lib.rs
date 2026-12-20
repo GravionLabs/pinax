@@ -11,7 +11,8 @@ pub mod sync;
 pub mod wrapper;
 
 pub use query::{
-    Answer, Blocked, Blocker, IssueDetail, IssueSummary, Milestone, ReadyFilter, TreeNode,
+    Answer, Blocked, Blocker, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Milestone,
+    ReadyFilter, StateFilter, TreeNode,
 };
 pub use status::{LoggedCost, Status};
 pub use store::{Comment, Error, Issue, IssueRef, Mirror, Result, Stale, State, SyncState};
