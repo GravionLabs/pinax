@@ -169,6 +169,7 @@ impl Sandbox {
             return Vec::new();
         };
         days.flatten()
+            .filter(|day| day.path().extension().is_some_and(|kind| kind == "tsv"))
             .map(|day| fs::read_to_string(day.path()).unwrap_or_default())
             .collect::<String>()
             .lines()
@@ -558,6 +559,51 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
             &["api", "-X", "DELETE", "repos/o/r/issues/comments/5"],
             None,
         ),
+        (
+            &["issue", "comment", "13", "-b", "x", "-R", "o/r"],
+            Some(vec![13]),
+        ),
+        (
+            &["issue", "comment", "--edit-last", "14", "-Ro/r"],
+            Some(vec![14]),
+        ),
+        (
+            &["issue", "delete", "--yes", "15", "-R", "o/r"],
+            Some(vec![15]),
+        ),
+        (
+            &["issue", "lock", "16", "-r", "spam", "-R", "o/r"],
+            Some(vec![16]),
+        ),
+        (&["issue", "unlock", "17", "-R", "o/r"], Some(vec![17])),
+        (&["issue", "pin", "18", "-R", "o/r"], Some(vec![18])),
+        (&["issue", "unpin", "19", "-R", "o/r"], Some(vec![19])),
+        (
+            &["issue", "develop", "-c", "20", "-R", "o/r"],
+            Some(vec![20]),
+        ),
+        (
+            &["issue", "artifact", "create", "21", "7.md", "-R", "o/r"],
+            Some(vec![21]),
+        ),
+        (
+            &["issue", "artifact", "edit", "22", "2", "-b", "x", "-Ro/r"],
+            Some(vec![22]),
+        ),
+        (
+            &["issue", "artifact", "delete", "23", "2", "--yes", "-Ro/r"],
+            Some(vec![23]),
+        ),
+        (
+            &["issue", "transfer", "24", "o/other", "-R", "o/r"],
+            Some(vec![24]),
+        ),
+        (&["issue", "transfer", "24", "o/r", "-R", "o/other"], None),
+        (
+            &["api", "-X", "PUT", "repos/o/r/issues/25/labels"],
+            Some(vec![25]),
+        ),
+        (&["api", "-X", "PUT", "repos/o/r/pulls/26/merge"], None),
     ] {
         let sandbox = Sandbox::new()?;
         let mirror = store(&sandbox, "r")?;
@@ -565,6 +611,127 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         assert_eq!(marked(&mirror)?, expected, "{args:?}");
         assert_eq!(sandbox.calls(), [args], "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "a table of the forms")]
+fn a_graphql_mutation_marks_its_repository_and_a_query_nothing() -> Outcome {
+    let mutation = "mutation($id: ID!) { closeIssue(input: {issueId: $id}) { clientMutationId } }";
+    let query = "query { viewer { login } }";
+    let inline = |document: &str| format!("query={document}");
+    let body = |document: &str, variables: &str| {
+        format!("{{\"query\":\"{document}\",\"variables\":{variables}}}")
+    };
+    // The arguments, stdin, `GH_REPO` and whether the repository is marked.
+    for (args, stdin, repository, expected) in [
+        (vec!["-f".to_owned(), inline(mutation)], "", "o/r", true),
+        (vec![format!("-F{}", inline(mutation))], "", "o/r", true),
+        (
+            vec![format!("--raw-field={}", inline(mutation))],
+            "",
+            "o/r",
+            true,
+        ),
+        (
+            vec!["-F".to_owned(), "query=@mutation.graphql".to_owned()],
+            "",
+            "o/r",
+            true,
+        ),
+        (
+            vec!["-F".to_owned(), "query=@-".to_owned()],
+            mutation,
+            "o/r",
+            true,
+        ),
+        (
+            vec!["--input".to_owned(), "mutation.json".to_owned()],
+            "",
+            "o/other",
+            true,
+        ),
+        (
+            vec!["--input".to_owned(), "-".to_owned()],
+            &body("mutation { a }", "{}"),
+            "o/r",
+            true,
+        ),
+        (
+            vec![
+                "-f".to_owned(),
+                inline(mutation),
+                "-f".to_owned(),
+                "owner=o".to_owned(),
+                "-F".to_owned(),
+                "name=r".to_owned(),
+            ],
+            "",
+            "o/other",
+            true,
+        ),
+        (vec!["-f".to_owned(), inline(query)], "", "o/r", false),
+        (
+            vec!["-F".to_owned(), "query=@query.graphql".to_owned()],
+            "",
+            "o/r",
+            false,
+        ),
+        (
+            vec!["-F".to_owned(), "query=@-".to_owned()],
+            query,
+            "o/r",
+            false,
+        ),
+        (
+            vec!["--input=-".to_owned()],
+            &body(query, "{}"),
+            "o/r",
+            false,
+        ),
+        (
+            vec![
+                "--hostname".to_owned(),
+                "ghe.example.com".to_owned(),
+                "-f".to_owned(),
+                inline(mutation),
+            ],
+            "",
+            "github.com/o/r",
+            false,
+        ),
+    ] {
+        let sandbox = Sandbox::new()?;
+        let mirror = store(&sandbox, "r")?;
+        fs::write(sandbox.root.join("mutation.graphql"), mutation)?;
+        fs::write(sandbox.root.join("query.graphql"), query)?;
+        fs::write(
+            sandbox.root.join("mutation.json"),
+            body("mutation { a }", "{\"owner\":\"o\",\"repo\":\"r\"}"),
+        )?;
+        let mut child = sandbox
+            .command(PINAX)
+            .args(["gh", "api", "graphql"])
+            .args(&args)
+            .env("GH_REPO", repository)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(stdin.as_bytes())?;
+        let output = child.wait_with_output()?;
+        assert_eq!(
+            printed(&output),
+            ok(&format!("graphql {stdin}")),
+            "{args:?}"
+        );
+        assert_eq!(mirror.stale()?.all, expected, "{args:?}");
+        assert!(mirror.stale()?.numbers.is_empty(), "{args:?}");
     }
     Ok(())
 }
@@ -641,6 +808,24 @@ fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
 
     for (args, stdout) in [
         (&["issue", "close", "1", "-R", "o/r"][..], "write ok\n"),
+        (&["issue", "comment", "1", "-R", "o/r"], "write ok\n"),
+        (
+            &["api", "-X", "PUT", "repos/o/r/pulls/1/merge"],
+            "write ok\n",
+        ),
+        (
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation { a }",
+                "-f",
+                "owner=o",
+                "-f",
+                "name=r",
+            ],
+            "graphql ",
+        ),
         (
             &["issue", "create", "-R", "o/r"],
             "https://github.com/o/r/issues/42\n",
@@ -649,7 +834,7 @@ fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
         assert_eq!(printed(&sandbox.gh(args, &[])?), ok(stdout));
     }
     let errors = fs::read_to_string(sandbox.root.join("state/gh-calls/errors.log"))?;
-    assert_eq!(errors.lines().count(), 2, "{errors}");
+    assert_eq!(errors.lines().count(), 5, "{errors}");
     assert!(errors.contains("github.com/o/r"), "{errors}");
     Ok(())
 }
