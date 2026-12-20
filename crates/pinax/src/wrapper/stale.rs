@@ -1,10 +1,12 @@
 //! Marks the issues a `gh` call wrote as stale in their store, so that the next
 //! refresh reads them again although the copy is young.
 //!
-//! The wrapper knows these writes: `gh issue create|edit|close|reopen`,
-//! `gh pr merge` and `gh api` with `POST`, `PATCH` or `DELETE` on an issue
-//! route. A call whose issues it cannot name marks the whole repository.
-//! Marking never changes the call: an error goes to `gh-calls/errors.log`.
+//! The wrapper knows these writes: the writing `gh issue` subcommands,
+//! `gh pr merge`, `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on an issue
+//! route, `gh api -X PUT` on the merge route of a pull request and GraphQL
+//! mutations through `gh api graphql`. A call whose issues it cannot name marks
+//! the whole repository. Marking never changes the call: an error goes to
+//! `gh-calls/errors.log`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -27,21 +29,33 @@ const KEPT_OUTPUT: usize = 64 * 1024;
 pub(super) enum Write {
     /// `gh issue create`: the number is in the output.
     Create { repo: Option<String> },
-    /// `gh issue edit|close|reopen`: the issues named, and those linked by flags.
+    /// Another writing `gh issue` subcommand: the issues named, those linked
+    /// by flags and the repository an issue is transferred to.
     Issues {
         repo: Option<String>,
         issues: Vec<String>,
         linked: Vec<String>,
+        destination: Option<String>,
     },
     /// `gh pr merge`: it closes issues the call does not name.
     Merge {
         repo: Option<String>,
         pull: Option<String>,
     },
-    /// `gh api` on an issue route.
+    /// `gh api` on an issue or merge route.
     Api {
         hostname: Option<String>,
         route: String,
+    },
+    /// `gh api graphql` with a mutation, or with a body that had to be read
+    /// from stdin to see that it is none.
+    Graphql {
+        hostname: Option<String>,
+        /// Owner and name, when the variables of the call hold them.
+        repo: Option<(String, String)>,
+        mutation: bool,
+        /// What was read from stdin, for `gh` to read again.
+        stdin: Option<Vec<u8>>,
     },
 }
 
@@ -79,17 +93,54 @@ fn issue_write(args: &[&str]) -> Option<Write> {
     let (booleans, short): (&[&str], &[char]) = match command {
         "create" | "new" => (&["web", "editor"], &['w', 'e']),
         "edit" => (&["remove-milestone", "remove-parent", "remove-type"], &[]),
-        "close" | "reopen" => (&[], &[]),
+        "comment" => (
+            &[
+                "create-if-none",
+                "delete-last",
+                "edit-last",
+                "editor",
+                "web",
+                "yes",
+            ],
+            &['e', 'w'],
+        ),
+        "delete" => (&["confirm", "yes"], &[]),
+        "develop" => (&["checkout", "list"], &['c', 'l']),
+        "artifact" => (&["yes"], &[]),
+        "close" | "reopen" | "lock" | "unlock" | "pin" | "unpin" | "transfer" => (&[], &[]),
         _ => return None,
     };
     let parsed = parse(args, booleans, short);
-    if parsed.help {
+    let lists = command == "develop"
+        && (parsed
+            .switches
+            .iter()
+            .any(|&name| name == "list" || name == "l")
+            || parsed.last(&["list", "l"]).as_deref() == Some("true"));
+    if parsed.help || lists {
         return None;
     }
     let repo = parsed.last(&["repo", "R"]);
     if matches!(command, "create" | "new") {
         return Some(Write::Create { repo });
     }
+    let mut words = parsed.words.iter().skip(1).map(|&word| word.to_owned());
+    let mut destination = None;
+    let issues = match command {
+        "artifact" => {
+            if !matches!(words.next()?.as_str(), "create" | "new" | "edit" | "delete") {
+                return None;
+            }
+            // What follows the issue are files or artifact numbers.
+            words.take(1).collect()
+        }
+        "transfer" => {
+            let issue = words.next();
+            destination = words.next();
+            issue.into_iter().collect()
+        }
+        _ => words.collect(),
+    };
     let linked = [
         "parent",
         "add-sub-issue",
@@ -102,12 +153,7 @@ fn issue_write(args: &[&str]) -> Option<Write> {
     ];
     Some(Write::Issues {
         repo,
-        issues: parsed
-            .words
-            .iter()
-            .skip(1)
-            .map(|&word| word.to_owned())
-            .collect(),
+        issues,
         linked: parsed
             .flags
             .iter()
@@ -115,34 +161,199 @@ fn issue_write(args: &[&str]) -> Option<Write> {
             .flat_map(|(_, value)| value.split(','))
             .map(str::to_owned)
             .collect(),
+        destination,
     })
 }
 
 fn api_write(args: &[&str], rest: &[&str]) -> Option<Write> {
     let (method, call) = log::method_and_call(args);
-    if !["POST", "PATCH", "DELETE"]
-        .iter()
-        .any(|write| method.eq_ignore_ascii_case(write))
-    {
-        return None;
-    }
     let route = call.strip_prefix("api ")?;
-    repository_route(route)?;
-    let hostname = rest.iter().enumerate().find_map(|(index, arg)| {
-        if *arg == "--hostname" {
-            rest.get(index + 1).copied()
-        } else {
-            arg.strip_prefix("--hostname=")
-        }
-    });
-    Some(Write::Api {
-        hostname: hostname.map(str::to_owned),
+    let hostname = rest
+        .iter()
+        .enumerate()
+        .find_map(|(index, arg)| {
+            if *arg == "--hostname" {
+                rest.get(index + 1).copied()
+            } else {
+                arg.strip_prefix("--hostname=")
+            }
+        })
+        .map(str::to_owned);
+    if route.trim_start_matches('/') == "graphql" {
+        return graphql(rest, hostname);
+    }
+    let is = |name: &str| method.eq_ignore_ascii_case(name);
+    let (_, _, section, below) = repository_route(route)?;
+    let writes = match section {
+        "issues" => ["POST", "PATCH", "PUT", "DELETE"].into_iter().any(is),
+        "pulls" => is("PUT") && matches!(below.as_slice(), [_, "merge"]),
+        _ => false,
+    };
+    writes.then(|| Write::Api {
+        hostname,
         route: route.to_owned(),
     })
 }
 
-/// Owner, repository and the rest of a route below the issues of a repository.
-fn repository_route(route: &str) -> Option<(&str, &str, Vec<&str>)> {
+/// The call of `gh api graphql`, if it has a mutation or its stdin was read.
+fn graphql(args: &[&str], hostname: Option<String>) -> Option<Write> {
+    // The fields by name, and whether `@` names a file in the value.
+    let mut fields = BTreeMap::new();
+    let mut input = None;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let (flag, attached) = if arg.starts_with("--") {
+            match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg, None),
+            }
+        } else if let Some((flag, value)) = arg.split_at_checked(2)
+            && flag.starts_with('-')
+        {
+            let value = value.strip_prefix('=').unwrap_or(value);
+            (flag, Some(value).filter(|value| !value.is_empty()))
+        } else {
+            (arg, None)
+        };
+        let typed = matches!(flag, "-F" | "--field");
+        match flag {
+            "-f" | "--raw-field" | "-F" | "--field" => {
+                if let Some((name, value)) = attached
+                    .or_else(|| args.next())
+                    .and_then(|field| field.split_once('='))
+                {
+                    fields.insert(name, (typed, value));
+                }
+            }
+            "--input" => input = attached.or_else(|| args.next()),
+            "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--hostname" | "--cache"
+            | "-p" | "--preview" | "-X" | "--method"
+                if attached.is_none() =>
+            {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    let mut stdin = None;
+    // `None`: a body that can only be read once, so it may be a mutation.
+    let (document, variables) = if let Some(path) = input {
+        match body(path, &mut stdin) {
+            Some(text) => {
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                let variables = ["owner", "name", "repo"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        let value = body["variables"][name].as_str()?;
+                        Some((name, value.to_owned()))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let query = body["query"].as_str().unwrap_or_default().to_owned();
+                (Some(query), variables)
+            }
+            None => (None, BTreeMap::new()),
+        }
+    } else {
+        let document = match fields.get("query") {
+            Some(&(true, value)) if value.starts_with('@') => body(&value[1..], &mut stdin),
+            Some(&(_, value)) => Some(value.to_owned()),
+            None => Some(String::new()),
+        };
+        let variables = fields
+            .iter()
+            .map(|(&name, &(_, value))| (name, value.to_owned()))
+            .collect();
+        (document, variables)
+    };
+    let mutation = document.is_none_or(|document| is_mutation(&document));
+    // A placeholder or a file stands for a value only `gh` fills in.
+    let variable = |name: &str| {
+        variables
+            .get(name)
+            .filter(|value| !value.is_empty() && !value.starts_with(['{', '@']))
+            .cloned()
+    };
+    let repo = variable("owner").zip(variable("name").or_else(|| variable("repo")));
+    (mutation || stdin.is_some()).then_some(Write::Graphql {
+        hostname,
+        repo,
+        mutation,
+        stdin,
+    })
+}
+
+/// The text of a file `gh` is going to read. Stdin is read into `stdin`, to be
+/// passed on; `None` for another pipe or device, which is left to `gh`.
+fn body(path: &str, stdin: &mut Option<Vec<u8>>) -> Option<String> {
+    if matches!(path, "-" | "/dev/stdin") {
+        let mut read = Vec::new();
+        // After an error `gh` gets what there was.
+        let _ = std::io::stdin().read_to_end(&mut read);
+        let text = String::from_utf8_lossy(&read).into_owned();
+        *stdin = Some(read);
+        return Some(text);
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => None,
+        // A file that is missing fails the call.
+        _ => Some(fs::read_to_string(path).unwrap_or_default()),
+    }
+}
+
+/// Whether a GraphQL document has a mutation: the word `mutation` where an
+/// operation starts, outside of comments, strings and brackets.
+fn is_mutation(document: &str) -> bool {
+    let mut rest = document;
+    let mut depth = 0_usize;
+    let mut starts = true;
+    while let Some(next) = rest.chars().next() {
+        let mut length = next.len_utf8();
+        match next {
+            '#' => length = rest.find(['\n', '\r']).unwrap_or(rest.len()),
+            '"' => length = string_length(rest),
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                starts |= depth == 0 && next == '}';
+            }
+            _ if next.is_ascii_alphabetic() || next == '_' => {
+                length = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len());
+                if depth == 0 && starts {
+                    if &rest[..length] == "mutation" {
+                        return true;
+                    }
+                    starts = false;
+                }
+            }
+            _ => {}
+        }
+        rest = &rest[length..];
+    }
+    false
+}
+
+/// The length of the string or block string at the start of `text`.
+fn string_length(text: &str) -> usize {
+    let quote = if text.starts_with("\"\"\"") {
+        "\"\"\""
+    } else {
+        "\""
+    };
+    let mut escaped = false;
+    for (index, next) in text.char_indices().skip(quote.len()) {
+        if !escaped && text[index..].starts_with(quote) {
+            return index + quote.len();
+        }
+        escaped = !escaped && next == '\\';
+    }
+    text.len()
+}
+
+/// Owner, repository, section (`issues`, `pulls`, …) and the rest of a route
+/// below a repository.
+fn repository_route(route: &str) -> Option<(&str, &str, &str, Vec<&str>)> {
     let path = match route.split_once("://") {
         Some((_, address)) => address.split_once('/')?.1,
         None => route,
@@ -152,7 +363,8 @@ fn repository_route(route: &str) -> Option<(&str, &str, Vec<&str>)> {
     segments.find(|segment| *segment == "repos")?;
     let owner = segments.next()?;
     let repo = segments.next()?;
-    (segments.next()? == "issues").then(|| (owner, repo, segments.collect()))
+    let section = segments.next()?;
+    Some((owner, repo, section, segments.collect()))
 }
 
 /// The arguments of a `gh` command.
@@ -161,6 +373,8 @@ struct Parsed<'a> {
     words: Vec<&'a str>,
     /// The flags with a value, by name without dashes.
     flags: Vec<(&'a str, &'a str)>,
+    /// The flags without a value that were set.
+    switches: Vec<&'a str>,
     help: bool,
 }
 
@@ -187,15 +401,18 @@ fn parse<'a>(args: &[&'a str], booleans: &[&str], short: &[char]) -> Parsed<'a> 
         } else if let Some(long) = arg.strip_prefix("--") {
             if let Some((name, value)) = long.split_once('=') {
                 parsed.flags.push((name, value));
-            } else if !booleans.contains(&long)
-                && let Some(value) = args.next()
-            {
+            } else if booleans.contains(&long) {
+                parsed.switches.push(long);
+            } else if let Some(value) = args.next() {
                 parsed.flags.push((long, value));
             }
         } else if let Some(cluster) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
             // `-ds` is two booleans, `-Ro/r` a flag and its value.
             for (index, flag) in cluster.char_indices() {
                 if short.contains(&flag) {
+                    parsed
+                        .switches
+                        .push(&cluster[index..index + flag.len_utf8()]);
                     continue;
                 }
                 let (name, value) = cluster[index..].split_at(flag.len_utf8());
@@ -220,10 +437,12 @@ impl Write {
         command.args(args);
         // `gh` asks questions on a terminal, so its output is only read without.
         let capture = matches!(self, Self::Create { .. }) && !std::io::stdout().is_terminal();
-        let result = if capture {
-            tee(&mut command)
-        } else {
-            command.status().map(|status| (status, Vec::new()))
+        let result = match self {
+            Self::Graphql {
+                stdin: Some(input), ..
+            } => feed(&mut command, input).map(|status| (status, Vec::new())),
+            _ if capture => tee(&mut command),
+            _ => command.status().map(|status| (status, Vec::new())),
         };
         match result {
             Ok((status, output)) => {
@@ -262,6 +481,7 @@ impl Write {
                 repo,
                 issues,
                 linked,
+                destination,
             } => {
                 let base = repository(repo.as_deref());
                 if issues.is_empty() {
@@ -277,21 +497,31 @@ impl Write {
                         report("no repository for an issue of a gh call");
                     }
                 }
+                if let Some(destination) = destination {
+                    let source = targets.keys().next().map(|(host, ..)| host.clone());
+                    match named_repository(destination) {
+                        // Without a host of its own it is on that of the issue.
+                        Some((host, owner, repo)) => {
+                            let host = source
+                                .filter(|_| destination.split('/').count() == 2)
+                                .unwrap_or(host);
+                            add(&mut targets, (host, owner, repo), None);
+                        }
+                        None => report("no repository for a transferred issue"),
+                    }
+                }
             }
             Self::Merge { repo, pull } => match pull.as_deref().and_then(issue_url) {
                 Some((repository, _)) => add(&mut targets, repository, None),
                 None => add_all(&mut targets, repo.as_deref()),
             },
             Self::Api { hostname, route } => {
-                if let Some((owner, repo, rest)) = repository_route(route) {
+                if let Some((owner, repo, section, rest)) = repository_route(route) {
                     let placeholder = |name: &str| name.starts_with(['{', ':']);
                     let current = (placeholder(owner) || placeholder(repo))
                         .then(|| repository(None))
                         .flatten();
-                    let host = hostname
-                        .clone()
-                        .or_else(|| variable("GH_HOST"))
-                        .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+                    let host = api_host(hostname.as_deref());
                     let owner = match &current {
                         Some((_, current, _)) if placeholder(owner) => current,
                         _ => owner,
@@ -300,7 +530,11 @@ impl Write {
                         Some((_, _, current)) if placeholder(repo) => current,
                         _ => repo,
                     };
-                    let number = rest.first().and_then(|number| number.parse().ok());
+                    // A merge closes issues the route does not name.
+                    let number = rest
+                        .first()
+                        .filter(|_| section == "issues")
+                        .and_then(|number| number.parse().ok());
                     add(
                         &mut targets,
                         (host, owner.to_owned(), repo.to_owned()),
@@ -308,6 +542,26 @@ impl Write {
                     );
                 }
             }
+            // A mutation names nodes by their ID: the whole repository.
+            Self::Graphql {
+                hostname,
+                repo,
+                mutation: true,
+                ..
+            } => {
+                let host = api_host(hostname.as_deref());
+                let repository = match repo {
+                    Some((owner, repo)) => Some((host, owner.clone(), repo.clone())),
+                    None => {
+                        repository(None).filter(|(current, ..)| current.eq_ignore_ascii_case(&host))
+                    }
+                };
+                match repository {
+                    Some(repository) => add(&mut targets, repository, None),
+                    None => report("no repository for a GraphQL mutation"),
+                }
+            }
+            Self::Graphql { .. } => {}
         }
         targets
     }
@@ -361,6 +615,14 @@ fn issue_url(url: &str) -> Option<(Repository, u64)> {
 fn host_of(authority: &str) -> String {
     let host = authority.rsplit('@').next().unwrap_or_default();
     host.split(':').next().unwrap_or_default().to_owned()
+}
+
+/// The host `gh api` asks.
+fn api_host(named: Option<&str>) -> String {
+    named
+        .map(str::to_owned)
+        .or_else(|| variable("GH_HOST"))
+        .unwrap_or_else(|| DEFAULT_HOST.to_owned())
 }
 
 fn variable(name: &str) -> Option<String> {
@@ -517,6 +779,16 @@ fn tee(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
     Ok((child.wait()?, kept))
 }
 
+/// Runs the command with `input` on its stdin.
+fn feed(command: &mut Command, input: &[u8]) -> std::io::Result<ExitStatus> {
+    let mut child = command.stdin(Stdio::piped()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // `gh` may end without reading all of it.
+        let _ = stdin.write_all(input);
+    }
+    child.wait()
+}
+
 /// As a shell reports it, also for a `gh` ended by a signal.
 fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -589,11 +861,43 @@ mod tests {
             &["api", "-X", "GET", "repos/o/r/issues", "-f", "state=all"],
             &["api", "-X", "POST", "repos/o/r/labels"],
             &["api", "graphql", "-f", "query=x"],
+            &["api", "graphql", "-f", "query={ mutation }"],
+            &["api", "-X", "PUT", "repos/o/r/pulls/1/update-branch"],
+            &["api", "repos/o/r/pulls/1/merge"],
+            &["issue", "status"],
+            &["issue", "develop", "1", "--list"],
+            &["issue", "develop", "-l", "1"],
+            &["issue", "artifact", "list", "1"],
             &["repo", "view"],
             &[],
         ] {
             let args: Vec<OsString> = args.iter().map(Into::into).collect();
             assert_eq!(write_of(&args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_document_with_a_mutation_operation_is_one() {
+        for document in [
+            "mutation { a }",
+            "mutation($id: ID!) { a(id: $id) }",
+            "# close it\n  mutation Close { a }",
+            "fragment F on Issue { id } mutation { a { ...F } }",
+            "query($v: I = {a: \"}\"}) { a } mutation { b }",
+        ] {
+            assert!(is_mutation(document), "{document}");
+        }
+        for document in [
+            "",
+            "{ a }",
+            "query mutation { a }",
+            "query { mutation }",
+            "# mutation\n{ a }",
+            "{ a(q: \"} mutation \\\" {\") }",
+            "{ a(q: \"\"\"\n} \" mutation\n\"\"\") }",
+            "query($v: I = {mutation: 1}) { a }",
+        ] {
+            assert!(!is_mutation(document), "{document}");
         }
     }
 }

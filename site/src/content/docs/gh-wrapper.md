@@ -36,9 +36,13 @@ The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Window
 
 When a call that writes issues succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
 
-- `gh issue create`, `edit`, `close` and `reopen`
+- the writing `gh issue` subcommands: `create`, `edit`, `close`, `reopen`, `comment`, `delete`, `lock`, `unlock`, `pin`, `unpin`, `transfer` (also the destination repository), `develop` (not with `--list`) and `artifact create`, `edit` and `delete`
 - `gh pr merge`
-- `gh api` with `POST`, `PATCH` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
+- `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
+- `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`
+- a GraphQL mutation through `gh api graphql`, from a field, a file or stdin
+
+A GraphQL mutation names its targets by ID, so it marks the whole repository: the one of the variables `owner` and `name` (or `repo`), else `GH_REPO` or the git remote, when it is on the host of the call. A GraphQL query marks nothing. A query or body that can only be read once, such as a process substitution, counts as a mutation.
 
 A call whose issues the wrapper cannot name, such as a merge, marks the whole repository. A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
 
