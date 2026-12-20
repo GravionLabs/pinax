@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.6.0] — 2026-12-20
+
+### Features
+- **report**: Pinax report shows who uses the quota
+
+
 ## [0.5.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.5.0 [skip ci]
+
 
 ### Features
 - **wrapper**: Gh wrapper with ETag cache and call log
