@@ -1,4 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <!-- Placeholder logo: replace it with your own. -->
-  <rect width="32" height="32" rx="8" fill="#0f766e" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#115e59"></rect><path d="M10 9v11a3 3 0 0 0 3 3h6M10 15h9" stroke="#fff" stroke-width="2.4" stroke-linecap="round" fill="none"/><circle cx="10" cy="8" r="3.5" fill="#fff"/><circle cx="22" cy="15" r="3.2" fill="#fff"/><circle cx="22" cy="23" r="3.2" fill="#5eead4"/></svg>
