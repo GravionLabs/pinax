@@ -1,3 +1,5 @@
+mod mirror;
+
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -6,6 +8,10 @@ use std::process::ExitCode;
 use pinax::{report, wrapper};
 
 const USAGE: &str = "usage: pinax --version
+       pinax ready|blocked|show <nr>|tree <nr>|milestone <title>
+             [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
+       pinax refresh [--full] [--repo [host/]owner/repo] [--account <name>] [--json]
+       pinax status [--repo [host/]owner/repo] [--json]
        pinax gh [<gh argument>...]
        pinax report [--day <YYYY-MM-DD>] [--json]
        pinax setup-wrapper|remove-wrapper|wrapper-status [--dir <dir>]";
@@ -25,6 +31,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some((command, rest)) if command == "report" => report_command(rest),
+        Some((command, _)) if mirror::is_command(command) => mirror::run(&args),
         Some((command, rest)) => wrapper_command(command, rest),
         None => usage(),
     }
@@ -78,9 +85,12 @@ fn report_command(mut rest: &[OsString]) -> ExitCode {
     } else {
         Ok(report.to_string())
     };
-    let written = text
-        .map_err(std::io::Error::from)
-        .and_then(|text| std::io::stdout().write_all(text.as_bytes()));
+    print(text.map_err(std::io::Error::from))
+}
+
+/// Writes the answer of a command to stdout.
+fn print(text: std::io::Result<String>) -> ExitCode {
+    let written = text.and_then(|text| std::io::stdout().write_all(text.as_bytes()));
     match written {
         // A reader such as `head` may stop early.
         Err(error) if error.kind() != ErrorKind::BrokenPipe => {

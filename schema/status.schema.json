@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/status.schema.json",
+  "title": "pinax status --json",
+  "description": "The state of the local copy of a repository.",
+  "type": "object",
+  "required": [
+    "repository",
+    "store",
+    "last_refresh",
+    "age_seconds",
+    "last_full_resync",
+    "last_cost"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "repository": {
+      "type": "string",
+      "description": "host/owner/repo"
+    },
+    "store": {
+      "type": "string"
+    },
+    "last_refresh": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "age_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "last_full_resync": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "last_cost": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "time",
+        "rest_calls",
+        "graphql_points"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "time": {
+          "type": "string"
+        },
+        "rest_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "graphql_points": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}
