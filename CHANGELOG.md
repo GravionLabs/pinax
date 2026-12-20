@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.5.0] — 2026-12-20
+
+### Features
+- **wrapper**: Gh wrapper with ETag cache and call log
+
+
 ## [0.4.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.4.0 [skip ci]
+
 
 ### Features
 - **query**: Ready, blocked, tree and milestone queries in the library
