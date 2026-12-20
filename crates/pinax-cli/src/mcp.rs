@@ -8,12 +8,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{io, process, thread};
 
-use pinax::{Mirror, ReadyFilter, RefreshOptions};
+use pinax::{IssuesFilter, Mirror, ReadyFilter, RefreshOptions};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::mirror::{Failure, Refreshed, Repository, current, found, open, refresh};
+use crate::mirror::{Failure, ListState, Refreshed, Repository, current, found, open, refresh};
 
 /// The protocol revisions this server speaks, the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -35,7 +35,7 @@ struct Tool {
     schema: &'static str,
 }
 
-const TOOLS: [Tool; 7] = [
+const TOOLS: [Tool; 8] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back",
@@ -81,6 +81,13 @@ const TOOLS: [Tool; 7] = [
         arguments: &[],
         schema: include_str!("../../../schema/status.schema.json"),
     },
+    Tool {
+        name: "list",
+        description: "All issues with parent and blockers, the most recently updated first; \
+                      state is open unless named",
+        arguments: &[("state", "string", false), ("limit", "integer", false)],
+        schema: include_str!("../../../schema/list.schema.json"),
+    },
 ];
 
 impl Tool {
@@ -92,6 +99,9 @@ impl Tool {
             let mut property = json!({ "type": kind });
             if kind == "integer" {
                 property["minimum"] = json!(0);
+            }
+            if name == "state" {
+                property["enum"] = json!(["open", "closed", "all"]);
             }
             properties.insert(name.to_owned(), property);
             if needed {
@@ -149,6 +159,14 @@ struct ReadyArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ListArguments {
+    #[serde(default)]
+    state: ListState,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Title {
     title: String,
 }
@@ -170,6 +188,13 @@ impl Server {
     /// The answer of one tool; `None` for a tool this server does not have.
     fn call(&self, name: &str, arguments: Value) -> Option<Result<Value, Failure>> {
         Some(match name {
+            "list" => arguments_of(arguments).and_then(|ListArguments { state, limit }| {
+                let filter = IssuesFilter {
+                    state: state.into(),
+                    limit,
+                };
+                value(&self.current()?.issues(&filter)?)
+            }),
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
                      labeled_ready,

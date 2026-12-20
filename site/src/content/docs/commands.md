@@ -6,6 +6,8 @@ description: Every command and option of pinax, its output and its exit codes.
 ## Commands
 
 ```sh
+pinax list [--state open|closed|all] [--limit <n>]
+                             # all issues, most recently updated first
 pinax ready [--labeled-ready] [--milestone <title>]
                              # open PBIs and Bugs that nothing holds back
 pinax blocked                # open issues with an open or unknown blocker
@@ -31,7 +33,7 @@ pinax --version              # pinax <version>; also -V
 
 `pinax` without arguments prints the usage and exits 2. The mirror commands (`ready` to `config`) print their own help with `--help` or `-h`.
 
-The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is described under [MCP server](/mcp), `gh` and the wrapper commands under [gh wrapper](/gh-wrapper) `report` under [Report](/report) and `config` under [Configuration](/configuration#configuration-file). `init` is described [below](#init).
+The queries are `list`, `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is described under [MCP server](/mcp), `gh` and the wrapper commands under [gh wrapper](/gh-wrapper) `report` under [Report](/report) and `config` under [Configuration](/configuration#configuration-file). `init` is described [below](#init).
 
 ## Options
 
@@ -40,6 +42,8 @@ The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is des
 | `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
+| `--state open\|closed\|all` | `list` | Which issues by their state (default: `open`). |
+| `--limit <n>` | `list` | At most this many, the most recently updated (default: all). |
 | `--json` | queries, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
 | `--wrapper` | `init` | Install the gh wrapper without asking. |
 | `--mcp` | `init` | Register the MCP server without asking. |
@@ -51,6 +55,7 @@ The queries are `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is des
 
 Each query refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
 
+- `list` lists the issues of the repository, the most recently updated first; of two updated at the same time, the higher number first. `--state` selects `open` (default), `closed` or `all`, and `--limit <n>` keeps the first `n`. In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
 - `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines. Two options narrow the list: `--labeled-ready` keeps only the issues with the label `ready`, and `--milestone <title>` keeps only the issues of that milestone and those below its open Features. The milestone is found as by `milestone`; an unknown one exits 1. Both options together keep the issues that meet both.
 - `blocked` lists the open issues that have an open or unknown blocker, with those blockers. A blocker closed as not planned or as a duplicate is not listed here, but it still keeps its issue out of `ready`.
 - `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, parent, sub-issues, blockers, body and comments (oldest first). In JSON, `parent` is `{\"repo\", \"number\"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync.
@@ -82,6 +87,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 
 | Command | Schema | Shape |
 | --- | --- | --- |
+| `list` | [`list`](https://github.com/GravionLabs/pinax/blob/main/schema/list.schema.json) | `{"as_of", "result": [issue with parent, links and blockers, …]}` |
 | `ready` | [`ready`](https://github.com/GravionLabs/pinax/blob/main/schema/ready.schema.json) | `{"as_of", "result": [issue, …]}` |
 | `blocked` | [`blocked`](https://github.com/GravionLabs/pinax/blob/main/schema/blocked.schema.json) | `{"as_of", "result": [{"issue", "blockers"}, …]}` |
 | `show` | [`show`](https://github.com/GravionLabs/pinax/blob/main/schema/show.schema.json) | `{"as_of", "result": issue with body, parent, links and comments}` |

@@ -5,17 +5,18 @@ use std::fmt::Write as _;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use pinax::sync::{Api, Environment, System, Token};
 use pinax::{
-    Answer, IssueDetail, IssueSummary, Mirror, Outcome, ReadyFilter, RefreshOptions, State, Status,
-    TreeNode,
+    Answer, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Mirror, Outcome, ReadyFilter,
+    RefreshOptions, State, StateFilter, Status, TreeNode,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{config, init, mcp};
 
-const COMMANDS: [&str; 10] = [
+const COMMANDS: [&str; 11] = [
+    "list",
     "ready",
     "blocked",
     "show",
@@ -37,6 +38,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Verb {
+    /// All issues, the most recently updated first
+    List {
+        #[arg(long, value_enum, default_value_t)]
+        state: ListState,
+        /// At most this many, the most recently updated [default: all]
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        #[command(flatten)]
+        query: Query,
+    },
     /// Open PBIs and Bugs that nothing holds back
     Ready {
         /// Only issues with the label `ready`
@@ -106,6 +117,26 @@ enum Verb {
         #[command(subcommand)]
         action: config::Action,
     },
+}
+
+/// Which issues `list` shows by their state, on the command line and over MCP.
+#[derive(Clone, Copy, Default, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ListState {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl From<ListState> for StateFilter {
+    fn from(state: ListState) -> Self {
+        match state {
+            ListState::Open => Self::Open,
+            ListState::Closed => Self::Closed,
+            ListState::All => Self::All,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -374,37 +405,55 @@ fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Resul
     render(query.target.json, &answer, || summaries(&answer.result))
 }
 
+/// `list` with its state and limit.
+fn list(query: &Query, state: ListState, limit: Option<usize>) -> Result<String, Failure> {
+    let filter = IssuesFilter {
+        state: state.into(),
+        limit,
+    };
+    let answer = of(query)?.issues(&filter)?;
+    render(query.target.json, &answer, || listed(&answer.result))
+}
+
+/// `blocked`, each issue with what blocks it.
+fn blocked(query: &Query) -> Result<String, Failure> {
+    let answer = of(query)?.blocked()?;
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for blocked in &answer.result {
+            let blockers: Vec<String> = blocked
+                .blockers
+                .iter()
+                .map(|blocker| format!("{} ({})", blocker.issue, state_name(blocker.state)))
+                .collect();
+            line(
+                &mut text,
+                &format!(
+                    "#{}  {}  <- {}",
+                    blocked.issue.number,
+                    blocked.issue.title,
+                    blockers.join(", ")
+                ),
+            );
+        }
+        text
+    })
+}
+
 /// The text a command prints.
 fn answer(command: Verb) -> Result<String, Failure> {
     match command {
+        Verb::List {
+            state,
+            limit,
+            query,
+        } => list(&query, state, limit),
         Verb::Ready {
             labeled_ready,
             milestone,
             query,
         } => ready(&query, labeled_ready, milestone),
-        Verb::Blocked(query) => {
-            let answer = of(&query)?.blocked()?;
-            render(query.target.json, &answer, || {
-                let mut text = String::new();
-                for blocked in &answer.result {
-                    let blockers: Vec<String> = blocked
-                        .blockers
-                        .iter()
-                        .map(|blocker| format!("{} ({})", blocker.issue, state_name(blocker.state)))
-                        .collect();
-                    line(
-                        &mut text,
-                        &format!(
-                            "#{}  {}  <- {}",
-                            blocked.issue.number,
-                            blocked.issue.title,
-                            blockers.join(", ")
-                        ),
-                    );
-                }
-                text
-            })
-        }
+        Verb::Blocked(query) => blocked(&query),
         Verb::Show { nr, query } => {
             let answer = found(of(&query)?.show(nr)?, || format!("no issue #{nr}"))?;
             render(query.target.json, &answer, || detail(&answer.result))
@@ -554,17 +603,25 @@ fn state_name(state: Option<State>) -> &'static str {
 fn summaries(issues: &[IssueSummary]) -> String {
     let mut text = String::new();
     for issue in issues {
-        line(
-            &mut text,
-            &format!(
-                "#{}  {}  {}",
-                issue.number,
-                state_name(Some(issue.state)),
-                issue.title
-            ),
-        );
+        summary(&mut text, issue.number, issue.state, &issue.title);
     }
     text
+}
+
+fn listed(issues: &[ListedIssue]) -> String {
+    let mut text = String::new();
+    for issue in issues {
+        summary(&mut text, issue.number, issue.state, &issue.title);
+    }
+    text
+}
+
+/// The line of one issue in a list.
+fn summary(text: &mut String, number: u64, state: State, title: &str) {
+    line(
+        text,
+        &format!("#{number}  {}  {title}", state_name(Some(state))),
+    );
 }
 
 fn node(text: &mut String, tree: &TreeNode, depth: usize) {

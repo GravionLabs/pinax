@@ -125,7 +125,8 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "tree",
             "milestone",
             "refresh",
-            "status"
+            "status",
+            "list"
         ]
     );
 
@@ -160,6 +161,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[4]["result"]["title"], "M001 first");
     assert_eq!(answers[5]["outcome"], "full");
     assert_eq!(answers[6]["repository"], "github.com/o/r");
+    assert_eq!(answers[7]["result"][0]["number"], 4);
 
     assert!(!fixture.requests().is_empty());
     assert_eq!(fixture.writes(), Vec::<String>::new());
@@ -210,6 +212,56 @@ fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
     assert_eq!(unknown["isError"], true);
     let text = unknown["content"][0]["text"].as_str().ok_or("no text")?;
     assert_eq!(text, "no milestone \"M9\"");
+    Ok(())
+}
+
+#[test]
+fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let list = tools
+        .iter()
+        .find(|tool| tool["name"] == "list")
+        .ok_or("no list")?;
+    let properties = &list["inputSchema"]["properties"];
+    assert_eq!(
+        properties["state"]["enum"],
+        json!(["open", "closed", "all"])
+    );
+    assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(list["inputSchema"]["required"], json!([]));
+
+    for (arguments, options) in [
+        (json!({}), &[][..]),
+        (json!({ "state": "closed" }), &["--state", "closed"]),
+        (json!({ "state": "all" }), &["--state", "all"]),
+        (json!({ "limit": 2 }), &["--limit", "2"]),
+        (
+            json!({ "state": "all", "limit": 1 }),
+            &["--state", "all", "--limit", "1"],
+        ),
+    ] {
+        let result = server.call("list", &arguments)?;
+        check(&result["structuredContent"], &list["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["list", "--repo", "o/r", "--json"])
+            .args(options)
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{arguments}"
+        );
+    }
+
+    for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
+        let result = server.call("list", &arguments)?;
+        assert_eq!(result["isError"], true, "{arguments}");
+    }
     Ok(())
 }
 
