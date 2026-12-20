@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.7.0] — 2026-12-20
+
+### Features
+- **sync**: Mirror all issue comments
+
+
 ## [0.6.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.6.0 [skip ci]
+
 
 ### Features
 - **report**: Pinax report shows who uses the quota
