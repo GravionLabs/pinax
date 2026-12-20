@@ -12,6 +12,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **auth**: A token variable wins over the configured account
 
 
+### Documentation
+- Update CHANGELOG.md for v0.12.0 [skip ci]
+
+
 ### Features
 - **cli**: Pinax ready filters by label and milestone
 - **sync**: Mirror the parent of each issue
