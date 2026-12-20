@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.4.0] — 2026-12-20
+
+### Features
+- **query**: Ready, blocked, tree and milestone queries in the library
+
+
 ## [0.3.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.3.0 [skip ci]
+
 
 ### Features
 - **sync**: Incremental refresh with ETag checks and a daily full resync
