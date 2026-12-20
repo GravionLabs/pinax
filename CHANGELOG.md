@@ -5,7 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.9.0] — 2026-12-20
+
+### Features
+- **mcp**: Pinax mcp serves the queries over stdio
+
+
 ## [0.8.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.8.0 [skip ci]
+
 
 ### Features
 - **cli**: Pinax refresh, status and the queries with JSON output
