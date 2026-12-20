@@ -1,0 +1,718 @@
+//! `pinax gh` with a fake real `gh` and a fake server: the cases of the
+//! `github-quota` wrapper.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+type Outcome = Result<(), Box<dyn Error>>;
+type Routes = Arc<Mutex<HashMap<String, (String, String)>>>;
+
+const PINAX: &str = env!("CARGO_BIN_EXE_pinax");
+const GH: &str = if cfg!(windows) { "gh.exe" } else { "gh" };
+
+/// A home, a state directory, the fake `gh` and the fake server.
+struct Sandbox {
+    root: PathBuf,
+    routes: Routes,
+    server: String,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn serve(listener: &TcpListener, routes: &Routes) {
+    for stream in listener.incoming().flatten() {
+        let mut lines = BufReader::new(&stream).lines();
+        let (Some(Ok(route)), Some(Ok(condition))) = (lines.next(), lines.next()) else {
+            continue;
+        };
+        let found = routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.get(&route).cloned());
+        let answer = match found {
+            Some((etag, _)) if etag == condition => format!("304 Not Modified\n{etag}\n"),
+            Some((etag, body)) => format!("200 OK\n{etag}\n{body}"),
+            None => "404 Not Found\n\n{\"message\":\"Not Found\"}".to_owned(),
+        };
+        let _ = (&stream).write_all(answer.as_bytes());
+    }
+}
+
+/// Links, not copies, on Unix: a file a test process still writes to cannot be
+/// run on Linux.
+#[cfg(unix)]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(from, to)
+}
+
+#[cfg(not(unix))]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::copy(from, to).map(drop)
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(name))
+        .find(|file| file.is_file())
+}
+
+impl Sandbox {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pinax-wrapper-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("fake"))?;
+        let examples = Path::new(PINAX).with_file_name("examples");
+        let fake = format!("fake_gh{}", std::env::consts::EXE_SUFFIX);
+        link(&examples.join(fake), &root.join("fake").join(GH))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let server = listener.local_addr()?.to_string();
+        let routes = Routes::default();
+        let shared = Arc::clone(&routes);
+        std::thread::spawn(move || serve(&listener, &shared));
+        let sandbox = Self {
+            root,
+            routes,
+            server,
+        };
+        sandbox.upstream("repos/o/r/milestones", "W/\"e1\"", "[{\"title\":\"M1\"}]");
+        Ok(sandbox)
+    }
+
+    fn upstream(&self, route: &str, etag: &str, body: &str) {
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.insert(route.to_owned(), (etag.to_owned(), body.to_owned()));
+        }
+    }
+
+    fn path(&self, directories: &[&str]) -> OsString {
+        std::env::join_paths(directories.iter().map(|name| self.root.join(name)))
+            .unwrap_or_default()
+    }
+
+    /// A command with nothing of the environment of the test that matters.
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(program);
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_HOST",
+            "GH_FORCE_TTY",
+            "CLAUDECODE",
+            "OPENCODE",
+            "DELIVER_RUN",
+            "GITHUB_QUOTA_CACHE",
+            "PINAX_GH_PID",
+            "PINAX_GH_SKIP",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .current_dir(&self.root)
+            .env("HOME", &self.root)
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("FAKE_GH_CALLS", self.root.join("calls"))
+            .env("FAKE_GH_SERVER", &self.server)
+            .env("PATH", self.path(&["fake"]));
+        command
+    }
+
+    fn gh(&self, args: &[&str], variables: &[(&str, &str)]) -> std::io::Result<Output> {
+        self.command(PINAX)
+            .arg("gh")
+            .args(args)
+            .envs(variables.iter().copied())
+            .output()
+    }
+
+    /// The arguments of the calls the fake `gh` got.
+    fn calls(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(self.root.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// The `api` calls after the first `since`.
+    fn api_calls(&self, since: usize) -> Vec<Vec<String>> {
+        let calls = self.calls().into_iter().skip(since);
+        calls
+            .filter(|args| args.first().is_some_and(|arg| arg == "api"))
+            .collect()
+    }
+
+    fn log(&self) -> Vec<Vec<String>> {
+        let Ok(days) = fs::read_dir(self.root.join("state").join("gh-calls")) else {
+            return Vec::new();
+        };
+        days.flatten()
+            .map(|day| fs::read_to_string(day.path()).unwrap_or_default())
+            .collect::<String>()
+            .lines()
+            .map(|line| line.split('\t').map(str::to_owned).collect())
+            .collect()
+    }
+
+    fn outcome(&self) -> String {
+        self.log()
+            .pop()
+            .and_then(|mut line| line.pop())
+            .unwrap_or_default()
+    }
+
+    fn cache_files(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.root.join("state").join("gh-cache"))
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// stdout, stderr and the exit code.
+fn printed(output: &Output) -> (String, String, Option<i32>) {
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code(),
+    )
+}
+
+fn ok(stdout: &str) -> (String, String, Option<i32>) {
+    (stdout.to_owned(), String::new(), Some(0))
+}
+
+#[test]
+fn a_304_prints_the_stored_answer_and_logs_hit() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let args = ["api", "repos/o/r/milestones"];
+    let token = [("GH_TOKEN", "ghp_one")];
+    for outcome in ["miss", "hit"] {
+        let output = sandbox.gh(&args, &token)?;
+        assert_eq!(printed(&output), ok("[{\"title\":\"M1\"}]"), "{outcome}");
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    assert_eq!(
+        sandbox.api_calls(0),
+        [
+            &["api", "repos/o/r/milestones", "-i"][..],
+            &[
+                "api",
+                "repos/o/r/milestones",
+                "-i",
+                "-H",
+                "If-None-Match: W/\"e1\""
+            ],
+        ]
+    );
+    assert_eq!(sandbox.log().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_200_with_a_new_etag_replaces_the_stored_answer() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_change")];
+    sandbox.upstream("repos/o/r/c", "\"c1\"", "{\"v\":1}");
+    sandbox.gh(&["api", "repos/o/r/c"], &token)?;
+    sandbox.upstream("repos/o/r/c", "\"c2\"", "{\"v\":2}");
+    for outcome in ["miss", "hit"] {
+        let output = sandbox.gh(&["api", "repos/o/r/c"], &token)?;
+        assert_eq!(printed(&output), ok("{\"v\":2}"));
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    Ok(())
+}
+
+#[test]
+fn each_token_has_its_own_entry_and_none_holds_it() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let route = ["api", "repos/o/r/milestones"];
+    sandbox.gh(&route, &[("GH_TOKEN", "ghp_tokenA")])?;
+    sandbox.gh(&route, &[("GH_TOKEN", "ghp_tokenB")])?;
+    sandbox.gh(&route, &[])?; // the stored login: gh auth token
+    sandbox.gh(&route, &[("GITHUB_TOKEN", "ghp_tokenA")])?;
+
+    let conditional: Vec<bool> = sandbox
+        .api_calls(0)
+        .iter()
+        .map(|args| args.iter().any(|arg| arg == "-H"))
+        .collect();
+    assert_eq!(conditional, [false, false, false, true]);
+    let files = sandbox.cache_files();
+    assert_eq!(files.len(), 3);
+    for file in files {
+        let text = fs::read_to_string(&file)?;
+        assert!(!text.contains("ghp_token") && !text.contains("gho_login1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+            let directory = sandbox.root.join("state").join("gh-cache");
+            assert_eq!(fs::metadata(directory)?.permissions().mode() & 0o777, 0o700);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn jq_gives_the_output_of_gh_on_a_miss_and_on_a_hit() -> Outcome {
+    let name = if cfg!(windows) { "jq.exe" } else { "jq" };
+    let Some(jq) = which(name) else {
+        eprintln!("skipped: no jq");
+        return Ok(());
+    };
+    let sandbox = Sandbox::new()?;
+    // Output of the real gh 2.108.0 on this body, recorded once by hand.
+    sandbox.upstream(
+        "repos/o/r/jq",
+        "\"j1\"",
+        "[{\"name\":\"M1 <a&b>\",\"number\":1,\"open\":true,\"due\":null,\"labels\":{\"z\":1,\"a\":[2,3],\"10\":0,\"9\":0}},\
+         {\"name\":\"M2\",\"number\":2,\"open\":false,\"due\":\"2026-12-31\",\"labels\":{}}]",
+    );
+    let directory = jq.parent().ok_or("jq has no directory")?;
+    let path = std::env::join_paths([sandbox.root.join("fake"), directory.to_owned()])?;
+    let path = path.to_str().ok_or("PATH is not UTF-8")?;
+    for (filter, expected) in [
+        (".[0].name", "M1 <a&b>\n"),
+        (".[0].number", "1\n"),
+        ("[.[].number]", "[1,2]\n"),
+        (
+            ".[0]",
+            "{\"due\":null,\"labels\":{\"10\":0,\"9\":0,\"a\":[2,3],\"z\":1},\"name\":\"M1 \\u003ca\\u0026b\\u003e\",\"number\":1,\"open\":true}\n",
+        ),
+        (".[] | .name", "M1 <a&b>\nM2\n"),
+        ("length", "2\n"),
+        (".[0].labels | to_entries[0].key", "10\n"),
+        ("[.[0].labels[]]", "[0,0,[2,3],1]\n"),
+        (".[0].due", "\n"),
+    ] {
+        let token = format!("ghp_jq_{filter}");
+        let variables = [("GH_TOKEN", token.as_str()), ("PATH", path)];
+        for (flag, outcome) in [("--jq", "miss"), ("-q", "hit")] {
+            let output = sandbox.gh(&["api", "repos/o/r/jq", flag, filter], &variables)?;
+            assert_eq!(printed(&output), ok(expected), "{filter} {outcome}");
+            assert_eq!(sandbox.outcome(), outcome, "{filter}");
+        }
+    }
+    let silent = ["api", "repos/o/r/jq", "--silent", "--jq", ".[0]"];
+    let output = sandbox.gh(&silent, &[("PATH", path)])?;
+    assert_eq!(printed(&output), ok(""));
+    Ok(())
+}
+
+#[test]
+fn every_other_call_passes_through_unchanged_and_logs_pass() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let labels = "repos/o/r/labels";
+    for args in [
+        &["api", labels, "-f", "name=x"][..],
+        &["api", "-X", "POST", labels],
+        &["api", labels, "--paginate"],
+        &["api", "repos/{owner}/{repo}/milestones", "-X", "GET"],
+        &["pr", "list", "--state", "open"],
+        &["issue", "comment", "12", "--body", "a b\"c"],
+    ] {
+        let before = sandbox.calls().len();
+        sandbox.gh(args, &[("GH_TOKEN", "ghp_pass")])?;
+        let calls: Vec<_> = sandbox.calls().split_off(before);
+        assert_eq!(calls, [args], "{args:?}");
+        assert_eq!(sandbox.outcome(), "pass", "{args:?}");
+    }
+    let output = sandbox.gh(&["api", "-X", "POST", labels], &[])?;
+    assert_eq!(printed(&output), ok("write ok\n"));
+    // Without jq on PATH a --jq read is not cached and asks only once.
+    let before = sandbox.calls().len();
+    sandbox.gh(&["api", "repos/o/r/milestones", "--jq", ".[0]"], &[])?;
+    assert_eq!(sandbox.calls().len(), before + 1);
+    assert_eq!(sandbox.outcome(), "pass");
+    Ok(())
+}
+
+#[test]
+fn stdin_stderr_and_the_exit_code_are_those_of_gh() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let failing = sandbox.gh(&["fail"], &[])?;
+    assert_eq!(
+        printed(&failing),
+        (String::new(), "boom\n".to_owned(), Some(7))
+    );
+    let mut child = sandbox
+        .command(PINAX)
+        .args(["gh", "api", "graphql", "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all(b"{\"query\":\"{a}\"}")?;
+    let output = child.wait_with_output()?;
+    assert_eq!(printed(&output), ok("graphql {\"query\":\"{a}\"}"));
+    Ok(())
+}
+
+#[test]
+fn the_cache_can_be_turned_off_and_an_http_error_is_that_of_gh() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let args = ["api", "repos/o/r/milestones"];
+    sandbox.gh(&args, &[("GITHUB_QUOTA_CACHE", "off")])?;
+    assert_eq!(sandbox.calls(), [args]);
+    assert_eq!(sandbox.outcome(), "pass");
+
+    let missing = sandbox.gh(&["api", "repos/o/r/missing"], &[])?;
+    assert_eq!(
+        printed(&missing),
+        (
+            "{\"message\":\"Not Found\"}".to_owned(),
+            "gh: Not Found (HTTP 404)\n".to_owned(),
+            Some(1)
+        )
+    );
+    assert_eq!(
+        sandbox.calls().pop().unwrap_or_default(),
+        ["api", "repos/o/r/missing"]
+    );
+    assert_eq!(sandbox.outcome(), "pass");
+    Ok(())
+}
+
+#[test]
+fn a_broken_entry_is_a_miss_and_an_unwritable_cache_still_answers() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let args = ["api", "repos/o/r/milestones"];
+    sandbox.gh(&args, &[])?;
+    for file in sandbox.cache_files() {
+        fs::write(file, "{not json")?;
+    }
+    let before = sandbox.calls().len();
+    let output = sandbox.gh(&args, &[])?;
+    assert_eq!(printed(&output), ok("[{\"title\":\"M1\"}]"));
+    assert_eq!(sandbox.outcome(), "miss");
+    assert_eq!(
+        sandbox.api_calls(before),
+        [["api", "repos/o/r/milestones", "-i"]]
+    );
+
+    let blocked = sandbox.root.join("blocked");
+    fs::write(&blocked, "a file, not a directory")?;
+    let blocked = blocked.to_str().ok_or("not UTF-8")?;
+    let output = sandbox.gh(&args, &[("XDG_STATE_HOME", blocked)])?;
+    assert_eq!(printed(&output), ok("[{\"title\":\"M1\"}]"));
+    Ok(())
+}
+
+#[test]
+fn a_line_has_the_columns_of_github_quota_and_no_secret() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.gh(
+        &[
+            "api",
+            "repos/o/r/issues?token=q1",
+            "-f",
+            "title=f1",
+            "-H",
+            "Authorization: token h1",
+        ],
+        &[
+            ("GH_TOKEN", "ghs_app1"),
+            ("CLAUDECODE", "1"),
+            ("DELIVER_RUN", "run\t7"),
+        ],
+    )?;
+    sandbox.gh(
+        &["run", "list"],
+        &[("GITHUB_TOKEN", "ghp_tok1"), ("OPENCODE", "1")],
+    )?;
+
+    let log = sandbox.log();
+    let tail: Vec<Vec<&str>> = log
+        .iter()
+        .map(|line| line.iter().skip(4).map(String::as_str).collect())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            [
+                "run 7",
+                "claude",
+                "app",
+                "POST",
+                "api repos/o/r/issues",
+                "pass"
+            ],
+            ["-", "opencode", "login-env", "-", "run list", "pass"],
+        ]
+    );
+    for line in &log {
+        assert_eq!(line.len(), 10);
+        assert!(line[0].len() == 20 && line[0].ends_with('Z'), "{}", line[0]);
+        #[cfg(unix)]
+        assert_ne!(line[1], "-", "the parent");
+        assert_eq!(
+            fs::canonicalize(&line[3])?,
+            fs::canonicalize(&sandbox.root)?
+        );
+        let text = line.join("\t");
+        for secret in ["ghs_app1", "ghp_tok1", "f1", "h1", "q1", "Authorization"] {
+            assert!(!line[7..].join("\t").contains(secret), "{secret}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_gh_on_path_is_127() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let output = sandbox
+        .command(PINAX)
+        .args(["gh", "--version"])
+        .env("PATH", sandbox.path(&["none"]))
+        .output()?;
+    assert_eq!(output.status.code(), Some(127));
+    assert!(printed(&output).1.contains("no gh on PATH"));
+    Ok(())
+}
+
+#[cfg(unix)]
+mod shim {
+    use super::*;
+
+    fn setup(sandbox: &Sandbox, command: &str, path: &[&str]) -> std::io::Result<Output> {
+        sandbox
+            .command(PINAX)
+            .args([command, "--dir"])
+            .arg(sandbox.root.join("bin"))
+            .env("PATH", sandbox.path(path))
+            .output()
+    }
+
+    fn script(sandbox: &Sandbox, directory: &str, text: &str) -> std::io::Result<()> {
+        let directory = sandbox.root.join(directory);
+        fs::create_dir_all(&directory)?;
+        // Written by a child: a script a test process writes to cannot be run
+        // on Linux while another test forks.
+        let status = Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(text)
+            .arg(directory.join("gh"))
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    }
+
+    /// Runs `gh` as a caller would, found on `path`.
+    fn gh(sandbox: &Sandbox, args: &[&str], path: &[&str]) -> std::io::Result<Output> {
+        sandbox
+            .command("/bin/sh")
+            .args(["-c", "gh \"$@\"", "sh"])
+            .args(args)
+            .env("PATH", sandbox.path(path))
+            .output()
+    }
+
+    const PATH: [&str; 2] = ["bin", "fake"];
+
+    #[test]
+    fn setup_status_and_remove() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let logs = sandbox.root.join("state").join("gh-calls");
+        fs::create_dir_all(&logs)?;
+        fs::write(logs.join("2000-01-01.tsv"), "")?;
+
+        let installed = setup(&sandbox, "setup-wrapper", &PATH)?;
+        let (out, err, code) = printed(&installed);
+        assert_eq!((err.as_str(), code), ("", Some(0)));
+        assert!(out.contains("gh version 9.9.9"), "{out}");
+        assert!(!out.contains("export PATH"), "{out}");
+        assert!(!logs.join("2000-01-01.tsv").exists());
+
+        let before = sandbox.log().len();
+        let output = gh(&sandbox, &["pr", "view", "1"], &PATH)?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(sandbox.log().len(), before + 1);
+
+        let status = printed(&setup(&sandbox, "wrapper-status", &PATH)?).0;
+        let bin = sandbox.root.join("bin").join("gh");
+        assert!(status.starts_with(&format!(
+            "wrapper: {} installed\nfirst on PATH: yes",
+            bin.display()
+        )));
+
+        assert_eq!(
+            setup(&sandbox, "remove-wrapper", &PATH)?.status.code(),
+            Some(0)
+        );
+        assert!(!bin.exists());
+        assert!(logs.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_names_the_path_line_when_the_directory_is_behind_gh() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let out = printed(&setup(&sandbox, "setup-wrapper", &["fake", "bin"])?).0;
+        let bin = sandbox.root.join("bin");
+        let line = format!("export PATH=\"{}:$PATH\"", bin.display());
+        assert!(out.lines().any(|found| found == line), "{out}");
+        Ok(())
+    }
+
+    #[test]
+    fn setup_replaces_the_github_quota_wrapper_and_no_other_file() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let marker = "# github-quota gh wrapper: logs one line per call, then runs the next gh on PATH unchanged";
+        script(&sandbox, "bin", &format!("#!/bin/sh\n{marker}\nexit 3\n"))?;
+        assert_eq!(
+            setup(&sandbox, "setup-wrapper", &PATH)?.status.code(),
+            Some(0)
+        );
+        assert_eq!(gh(&sandbox, &["--version"], &PATH)?.status.code(), Some(0));
+
+        script(&sandbox, "bin", "#!/bin/sh\necho mine\n")?;
+        for command in ["setup-wrapper", "remove-wrapper"] {
+            let output = setup(&sandbox, command, &PATH)?;
+            assert_eq!(output.status.code(), Some(1), "{command}");
+            assert!(printed(&output).1.contains("refusing"), "{command}");
+        }
+        let kept = fs::read_to_string(sandbox.root.join("bin").join("gh"))?;
+        assert_eq!(kept, "#!/bin/sh\necho mine\n");
+        Ok(())
+    }
+
+    #[test]
+    fn setup_without_gh_installs_nothing() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let output = setup(&sandbox, "setup-wrapper", &["bin"])?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!sandbox.root.join("bin").join("gh").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn copies_and_other_wrappers_do_not_loop_or_log_twice() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        setup(&sandbox, "setup-wrapper", &PATH)?;
+        let copy = fs::read_to_string(sandbox.root.join("bin").join("gh"))?;
+        script(&sandbox, "copy", &copy)?;
+        let other = sandbox.root.join("other");
+        script(
+            &sandbox,
+            "other",
+            &format!(
+                "#!/bin/sh\n# a foreign wrapper\nIFS=:\nfor d in $PATH; do [ \"$d\" = '{}' ] && continue; [ -x \"$d/gh\" ] && exec \"$d/gh\" \"$@\"; done\n",
+                other.display()
+            ),
+        )?;
+        for path in [
+            &["bin", "bin", "copy", "fake"][..],
+            &["bin", "other", "fake"],
+        ] {
+            let before = sandbox.log().len();
+            let output = gh(&sandbox, &["repo", "view"], path)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{path:?}");
+            assert_eq!(sandbox.log().len(), before + 1, "{path:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gh_started_by_a_shell_alias_of_gh_runs_and_is_logged() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        setup(&sandbox, "setup-wrapper", &PATH)?;
+        let before = sandbox.log().len();
+        let output = gh(&sandbox, &["co"], &PATH)?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        let calls: Vec<String> = sandbox
+            .log()
+            .split_off(before)
+            .iter()
+            .map(|line| line[8].clone())
+            .collect();
+        assert_eq!(calls, ["co", "pr view"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_named_gh_acts_as_the_wrapper() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        fs::create_dir_all(sandbox.root.join("bin"))?;
+        link(Path::new(PINAX), &sandbox.root.join("bin").join("gh"))?;
+        let output = gh(&sandbox, &["--version"], &PATH)?;
+        assert_eq!(printed(&output), ok("gh version 9.9.9\n"));
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    #[test]
+    fn gh_from_powershell_cmd_and_node_each_write_one_line() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let bin = sandbox.root.join("bin");
+        let output = sandbox
+            .command(PINAX)
+            .args(["setup-wrapper", "--dir"])
+            .arg(&bin)
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{:?}", printed(&output));
+
+        // The test process finds the shells on its own PATH; they find `gh`
+        // on the one of the sandbox.
+        let mut path = sandbox.path(&["bin", "fake"]);
+        path.push(";");
+        path.push(std::env::var_os("SystemRoot").unwrap_or_default());
+        path.push("\\System32");
+        let node = which("node.exe").ok_or("CI has node")?;
+        let script = "require('child_process').execFileSync('gh',['api','repos/o/r/milestones'],{stdio:'inherit'})";
+        for (program, args) in [
+            (
+                which("pwsh.exe").ok_or("CI has pwsh")?,
+                &["-NoProfile", "-Command", "gh api repos/o/r/milestones"][..],
+            ),
+            (node, &["-e", script]),
+            (
+                which("cmd.exe").ok_or("Windows has cmd")?,
+                &["/C", "gh api repos/o/r/milestones"],
+            ),
+        ] {
+            let before = sandbox.log().len();
+            let output = sandbox
+                .command(&program)
+                .args(args)
+                .env("PATH", &path)
+                .output()?;
+            assert_eq!(output.status.code(), Some(0), "{:?}", printed(&output));
+            assert!(printed(&output).0.contains("M1"), "{program:?}");
+            assert_eq!(sandbox.log().len(), before + 1, "{program:?}");
+        }
+
+        let output = sandbox
+            .command(PINAX)
+            .args(["remove-wrapper", "--dir"])
+            .arg(&bin)
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{:?}", printed(&output));
+        assert!(!bin.join("gh.exe").exists());
+        Ok(())
+    }
+}

@@ -10,7 +10,24 @@ Agents ask the same questions of GitHub over and over: which issues are ready, w
 - **Interfaces:** a CLI with JSON output, an MCP server over stdio, and a Rust library that other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
 - **gh wrapper:** an optional `gh` wrapper with an ETag cache and a call log, and a report of who uses the quota.
 
-Status: early. The library stores, refreshes and queries the mirror; the CLI and the MCP server are not there yet. See the issues and the milestones.
+Status: early. The library stores, refreshes and queries the mirror; of the CLI only the `gh` wrapper is there, the MCP server is not. See the issues and the milestones.
+
+## gh wrapper
+
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the mirror do not apply.
+
+```sh
+pinax setup-wrapper [--dir <dir>]   # places a gh in <dir>
+pinax wrapper-status [--dir <dir>]
+pinax remove-wrapper [--dir <dir>]
+```
+
+- macOS and Linux: `<dir>` is `~/.local/bin`; the `gh` there is a `sh` script that calls this `pinax` (run `setup-wrapper` again when the binary moves).
+- Windows: `<dir>` is `%LOCALAPPDATA%\pinax\bin`; the `gh.exe` there is a copy of the binary (run `setup-wrapper` again after an update).
+- `setup-wrapper` overwrites only its own file and the wrapper of the `github-quota` skill, which it replaces. It changes no shell profile or `PATH` setting: when `<dir>` is not before the real `gh`, it prints what to do.
+- Cached: `gh api <route>` with `GET`, at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no own `If-*` header and no `{placeholder}`, with a stdout that is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and any error, runs the real `gh`. `GITHUB_QUOTA_CACHE=off` turns the cache off.
+- Entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token, unused for 7 days or beyond 64 MiB they go on the next store.
+- The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too: time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call, cache (`hit`, `miss` or `pass`). It holds no token, header or field value. On Windows the two process names are `-`. `setup-wrapper` removes files older than 14 days.
 
 ## Queries
 

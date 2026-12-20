@@ -1,0 +1,537 @@
+//! The `ETag` cache: a plain REST read (`gh api <route>`, GET, no field) is
+//! revalidated with `If-None-Match`, so an unchanged answer (`304`) costs no
+//! quota. Anything else, an HTTP error, a `jq` error or a broken cache gives
+//! no answer here, and the caller runs the real `gh` with the call unchanged.
+//!
+//! Entries live in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`, one file per
+//! host, token (hashed, never stored), route and headers, mode 0600. They are
+//! bounded by age and total size and pruned on each store.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Value, json};
+
+use super::{Gh, sha256, state_home};
+
+const MAX_AGE: Duration = Duration::from_hours(7 * 24);
+/// How long a file of an interrupted store stays.
+const MAX_TEMPORARY_AGE: Duration = Duration::from_secs(3600);
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
+/// A cacheable call.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Read<'a> {
+    route: &'a str,
+    headers: Vec<&'a str>,
+    jq: Option<&'a str>,
+    silent: bool,
+}
+
+/// What a call prints when the cache answers it.
+pub(super) struct Answer {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) hit: bool,
+}
+
+/// The read of a `gh api` call on the allow-list: `-X GET`, `-H`, `--jq` and
+/// `--silent`, no own `If-*` header, no placeholder and no GraphQL.
+fn parse_read<'a>(args: &[&'a str]) -> Option<Read<'a>> {
+    let (&"api", rest) = args.split_first()? else {
+        return None;
+    };
+    let mut read = Read::default();
+    let mut rest = rest.iter().copied();
+    while let Some(arg) = rest.next() {
+        match arg {
+            "-X" | "--method" => {
+                if rest.next()? != "GET" {
+                    return None;
+                }
+            }
+            "-XGET" | "--method=GET" => {}
+            "-H" | "--header" => read.headers.push(rest.next()?),
+            "-q" | "--jq" => read.jq = Some(rest.next().filter(|jq| !jq.is_empty())?),
+            "--silent" => read.silent = true,
+            _ => {
+                if let Some(header) = arg
+                    .strip_prefix("--header=")
+                    .or_else(|| arg.strip_prefix("-H"))
+                {
+                    read.headers.push(header);
+                } else if let Some(jq) =
+                    arg.strip_prefix("--jq=").or_else(|| arg.strip_prefix("-q"))
+                {
+                    read.jq = Some(Some(jq).filter(|jq| !jq.is_empty())?);
+                } else if arg.starts_with('-') || !read.route.is_empty() {
+                    return None;
+                } else {
+                    read.route = arg;
+                }
+            }
+        }
+    }
+    let conditional = read
+        .headers
+        .iter()
+        .any(|header| header.to_ascii_lowercase().starts_with("if-"));
+    let route = read.route;
+    let cacheable = !conditional
+        && !route.is_empty()
+        && route != "graphql"
+        && !route.contains(['{', '}'])
+        && !route.contains("://");
+    cacheable.then_some(read)
+}
+
+/// The answer to a call from a revalidated or a new response; `None` when the
+/// call is not cached. Nothing is printed here.
+pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
+    let off = env::var_os("GITHUB_QUOTA_CACHE").is_some_and(|value| value == "off");
+    // `gh` formats for a terminal.
+    let terminal = env::var_os("GH_FORCE_TTY").is_some_and(|value| !value.is_empty())
+        || std::io::stdout().is_terminal();
+    if off || terminal {
+        return None;
+    }
+    let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+    let read = parse_read(&args)?;
+    // Asked before the request, so a missing `jq` does not cost quota twice.
+    let jq = match read.jq {
+        Some(filter) => Some((find_jq()?, filter)),
+        None => None,
+    };
+    let host = env::var("GH_HOST")
+        .ok()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".to_owned());
+    let token = token(gh, &host)?;
+    let directory = state_home()?.join("gh-cache");
+    let id = entry_id(&host, &token, &read);
+    let entry = read_entry(&directory, &id);
+
+    let mut request = gh.command();
+    request.args(["api", read.route]);
+    for header in &read.headers {
+        request.args(["-H", header]);
+    }
+    request.arg("-i");
+    if let Some(entry) = &entry {
+        request.args(["-H", &format!("If-None-Match: {}", entry.etag)]);
+    }
+    let output = request.stdin(Stdio::null()).output().ok()?;
+    let response = parse_include(&output.stdout)?;
+    let (body, hit) = match entry {
+        Some(entry) if response.status == 304 => {
+            // Used now, so it is pruned later.
+            if let Ok(file) = File::options().write(true).open(&entry.file) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+            (entry.body, true)
+        }
+        _ if output.status.success() && (200..300).contains(&response.status) => {
+            if response.status == 200
+                && let Some(etag) = response.etag
+            {
+                store_entry(&directory, &id, etag, response.body);
+            }
+            (response.body.to_vec(), false)
+        }
+        _ => return None,
+    };
+    let mut stdout = match jq {
+        Some((jq, filter)) => apply_jq(&jq, filter, &body)?,
+        None => body,
+    };
+    if read.silent {
+        stdout.clear();
+    }
+    Some(Answer {
+        stdout,
+        stderr: if hit { Vec::new() } else { output.stderr },
+        hit,
+    })
+}
+
+/// The token `gh` will use, only to keep the entries of accounts apart.
+fn token(gh: &Gh, host: &str) -> Option<String> {
+    if host == "github.com" {
+        let variable = ["GH_TOKEN", "GITHUB_TOKEN"]
+            .iter()
+            .filter_map(|name| env::var(name).ok())
+            .find(|value| !value.is_empty());
+        if variable.is_some() {
+            return variable;
+        }
+    }
+    let output = gh
+        .command()
+        .args(["auth", "token", "--hostname", host])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let token = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !token.is_empty()).then_some(token)
+}
+
+fn entry_id(host: &str, token: &str, read: &Read<'_>) -> String {
+    let mut headers: Vec<String> = read
+        .headers
+        .iter()
+        .map(|header| match header.split_once(':') {
+            Some((name, value)) => {
+                format!("{}:{}", name.trim().to_ascii_lowercase(), value.trim())
+            }
+            None => header.trim().to_owned(),
+        })
+        .collect();
+    headers.sort();
+    let key = json!(["v1", host, sha256(token.as_bytes()), read.route, headers]);
+    sha256(key.to_string().as_bytes())
+}
+
+struct Entry {
+    etag: String,
+    body: Vec<u8>,
+    file: PathBuf,
+}
+
+fn is_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+/// An entry is a line of JSON and then the body as it came. A missing or
+/// broken one is a miss.
+fn read_entry(directory: &Path, id: &str) -> Option<Entry> {
+    let file = directory.join(format!("{id}.cache"));
+    let mut bytes = fs::read(&file).ok()?;
+    let end = bytes.iter().position(|byte| *byte == b'\n')?;
+    let header: Value = serde_json::from_slice(bytes.get(..end)?).ok()?;
+    let etag = header.get("etag")?.as_str()?.to_owned();
+    let whole = header.get("length")?.as_u64() == u64::try_from(bytes.len() - end - 1).ok();
+    if header.get("id")?.as_str()? != id || !is_etag(&etag) || !whole {
+        return None;
+    }
+    let body = bytes.split_off(end + 1);
+    Some(Entry { etag, body, file })
+}
+
+/// A cache that cannot be written only costs the next `304`.
+fn store_entry(directory: &Path, id: &str, etag: &str, body: &[u8]) {
+    if body.len() > MAX_ENTRY_BYTES || !is_etag(etag) {
+        return;
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if builder.create(directory).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).is_err() {
+            return;
+        }
+    }
+    let temporary = directory.join(format!(".{id}.{}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let header = json!({ "id": id, "etag": etag, "length": body.len() });
+    let written = options.open(&temporary).and_then(|mut file| {
+        writeln!(file, "{header}")?;
+        file.write_all(body)
+    });
+    if written.is_ok() && fs::rename(&temporary, directory.join(format!("{id}.cache"))).is_ok() {
+        prune(directory, SystemTime::now(), MAX_TOTAL_BYTES);
+    } else {
+        let _ = fs::remove_file(&temporary);
+    }
+}
+
+/// Removes entries unused for 7 days, then the least recently used until the
+/// rest fits `max_total`.
+fn prune(directory: &Path, now: SystemTime, max_total: u64) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let temporary = entry.file_name().to_string_lossy().ends_with(".tmp");
+        let max_age = if temporary {
+            MAX_TEMPORARY_AGE
+        } else {
+            MAX_AGE
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let _ = fs::remove_file(entry.path());
+        } else if !temporary {
+            kept.push((modified, metadata.len(), entry.path()));
+        }
+    }
+    let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
+    kept.sort();
+    for (_, size, path) in kept {
+        if total <= max_total {
+            break;
+        }
+        let _ = fs::remove_file(path);
+        total -= size;
+    }
+}
+
+struct Response<'a> {
+    status: u16,
+    etag: Option<&'a str>,
+    body: &'a [u8],
+}
+
+/// The output of `gh api -i`: a status line, headers, an empty line, the body.
+fn parse_include(output: &[u8]) -> Option<Response<'_>> {
+    let end = output.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let head = output.get(..end)?;
+    let mut lines = head
+        .split(|byte| *byte == b'\n')
+        .map(|line| std::str::from_utf8(line).map_or("", str::trim_end));
+    let mut status = lines.next()?.split(' ');
+    if !status.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    let status = status.next()?.parse().ok()?;
+    let etag = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+        .map(|(_, value)| value.trim())
+        .filter(|etag| !etag.is_empty());
+    Some(Response {
+        status,
+        etag,
+        body: output.get(end + 4..)?,
+    })
+}
+
+fn find_jq() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "jq.exe" } else { "jq" };
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .map(|directory| directory.join(name))
+        .find(|file| super::is_executable(file))
+}
+
+fn run_jq(jq: &Path, args: &[&str], input: &[u8]) -> Option<String> {
+    let mut child = Command::new(jq)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    // Written beside the read, so a large body cannot fill both pipes.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(input));
+        child.wait_with_output()
+    })
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// The output of `gh api --jq <filter>` for a body, by the `jq` binary.
+fn apply_jq(jq: &Path, filter: &str, body: &[u8]) -> Option<Vec<u8>> {
+    // `gh` runs the filter with gojq, which walks and prints the keys of an
+    // object sorted; `-S` does the same, before and after the filter.
+    let sorted = run_jq(jq, &["-S", "-c", "."], body)?;
+    let result = run_jq(jq, &["-S", "-c", filter], sorted.as_bytes())?;
+    let mut out = String::new();
+    for line in result.lines() {
+        if line.starts_with('"') {
+            out.push_str(&serde_json::from_str::<String>(line).ok()?);
+        } else if line != "null" {
+            out.push_str(&like_gh(line));
+        }
+        out.push('\n');
+    }
+    Some(out.into_bytes())
+}
+
+/// Compact JSON of `jq` as `gh` prints it: `<`, `>`, `&` and the line
+/// separators escaped like Go, and fractions in their shortest form. Integers
+/// keep their digits.
+fn like_gh(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut number = String::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for c in json.chars() {
+        if in_string {
+            match c {
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                _ => out.push(c),
+            }
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else if c.is_ascii_digit()
+            || c == '-'
+            || (!number.is_empty() && matches!(c, '.' | '+' | 'e' | 'E'))
+        {
+            number.push(c);
+        } else {
+            push_number(&mut out, &mut number);
+            in_string = c == '"';
+            out.push(c);
+        }
+    }
+    push_number(&mut out, &mut number);
+    out
+}
+
+fn push_number(out: &mut String, number: &mut String) {
+    let fraction = number.contains(['.', 'e', 'E']);
+    match number.parse::<f64>() {
+        Ok(value) if fraction && value.is_finite() => {
+            if value != 0.0 && !(1e-6..1e21).contains(&value.abs()) {
+                let text = format!("{value:e}");
+                if text.contains("e-") {
+                    out.push_str(&text);
+                } else {
+                    out.push_str(&text.replace('e', "e+"));
+                }
+            } else {
+                out.push_str(&value.to_string());
+            }
+        }
+        _ => out.push_str(number),
+    }
+    number.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_read_is_cached() {
+        let plain = parse_read(&[
+            "api",
+            "-X",
+            "GET",
+            "repos/o/r",
+            "-HAccept: a",
+            "--jq=.x",
+            "--silent",
+        ]);
+        assert_eq!(
+            plain,
+            Some(Read {
+                route: "repos/o/r",
+                headers: vec!["Accept: a"],
+                jq: Some(".x"),
+                silent: true,
+            })
+        );
+        for args in [
+            &["pr", "list"][..],
+            &["api"],
+            &["api", "r", "--paginate"],
+            &["api", "r", "--template", "{{.}}"],
+            &["api", "r", "-t", "{{.}}"],
+            &["api", "r", "-i"],
+            &["api", "r", "--include"],
+            &["api", "r", "-f", "name=x"],
+            &["api", "r", "--raw-field=name=x"],
+            &["api", "r", "-F", "n=1", "-X", "GET"],
+            &["api", "r", "--input", "-"],
+            &["api", "-X", "POST", "r"],
+            &["api", "-XPOST", "r"],
+            &["api", "--method=PATCH", "r"],
+            &["api", "graphql"],
+            &["api", "repos/{owner}/{repo}/milestones"],
+            &["api", "https://example.com/x"],
+            &["api", "r", "-H", "If-None-Match: \"x\""],
+            &["api", "r", "--header=if-modified-since: x"],
+            &["api", "r", "--jq"],
+            &["api", "r", "-q", ""],
+            &["api", "r", "s"],
+        ] {
+            assert_eq!(parse_read(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn each_host_token_route_and_header_has_its_own_entry() {
+        let read = |route, headers| Read {
+            route,
+            headers,
+            ..Read::default()
+        };
+        let base = entry_id("h", "t", &read("r", vec!["Accept: a"]));
+
+        assert_eq!(base, entry_id("h", "t", &read("r", vec!["accept:a"])));
+        for other in [
+            entry_id("g", "t", &read("r", vec!["Accept: a"])),
+            entry_id("h", "u", &read("r", vec!["Accept: a"])),
+            entry_id("h", "t", &read("s", vec!["Accept: a"])),
+            entry_id("h", "t", &read("r", vec!["Accept: b"])),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
+    #[test]
+    fn values_are_printed_like_gh() {
+        assert_eq!(
+            like_gh(r#"{"a":"M1 <a&b> \" 1.50","b":[1.50,1e3,1e-7,-2,9007199254740993]}"#),
+            r#"{"a":"M1 \u003ca\u0026b\u003e \" 1.50","b":[1.5,1000,1e-7,-2,9007199254740993]}"#
+        );
+    }
+
+    #[test]
+    fn prunes_old_entries_and_then_the_least_recently_used() -> std::io::Result<()> {
+        let directory = env::temp_dir().join(format!("pinax-prune-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let now = SystemTime::now();
+        for (name, size, days) in [
+            ("old.cache", 10, 8),
+            ("lru.cache", 60, 3),
+            ("mid.cache", 30, 2),
+            ("new.cache", 30, 1),
+        ] {
+            let file = File::create(directory.join(name))?;
+            file.set_len(size)?;
+            file.set_modified(now - Duration::from_secs(days * 86_400))?;
+        }
+
+        prune(&directory, now, 70);
+
+        let mut left = fs::read_dir(&directory)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        left.sort();
+        fs::remove_dir_all(&directory)?;
+        assert_eq!(left, ["mid.cache", "new.cache"]);
+        Ok(())
+    }
+}
