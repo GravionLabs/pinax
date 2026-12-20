@@ -1,0 +1,985 @@
+//! `Mirror::refresh` against a local fake server.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, fs, process, thread};
+
+use pinax::sync::{Api, Environment, Token};
+use pinax::{Cost, IssueRef, Mirror, Outcome, Refresh, RefreshOptions, State};
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = env::temp_dir().join(format!(
+            "pinax-sync-test-{}-{}",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone)]
+struct FakeIssue {
+    title: String,
+    body: String,
+    updated_at: String,
+    labels: Vec<String>,
+    sub_issues: Vec<(String, u64)>,
+    blocked_by: Vec<(String, u64)>,
+}
+
+fn fake_issue(number: u64) -> FakeIssue {
+    FakeIssue {
+        title: format!("[PBI] issue {number}"),
+        body: format!("body {number}"),
+        updated_at: format!("2026-12-01T00:00:{number:02}Z"),
+        labels: vec!["a".to_owned(), "b".to_owned()],
+        sub_issues: Vec::new(),
+        blocked_by: Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Request {
+    method: String,
+    path: String,
+    authorization: String,
+    if_none_match: Option<String>,
+    status: u16,
+}
+
+#[derive(Default)]
+struct Data {
+    /// The only token with access to the repository.
+    token: String,
+    issues: BTreeMap<u64, FakeIssue>,
+    /// (id, issue number), oldest first.
+    events: Vec<(u64, u64)>,
+    events_per_page: usize,
+    poll_interval: Option<u64>,
+    /// Replaces the `Link` header of the events.
+    events_link: Option<String>,
+    requests: Vec<Request>,
+}
+
+struct FakeGitHub {
+    url: String,
+    data: Arc<Mutex<Data>>,
+}
+
+impl FakeGitHub {
+    fn start(token: &str) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let data = Arc::new(Mutex::new(Data {
+            token: token.to_owned(),
+            events_per_page: 100,
+            ..Data::default()
+        }));
+        let (base, shared) = (url.clone(), Arc::clone(&data));
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                // A broken connection shows as a failed request in the test.
+                let _ = serve(stream, &base, &shared);
+            }
+        });
+        Ok(Self { url, data })
+    }
+
+    fn data(&self) -> MutexGuard<'_, Data> {
+        self.data.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_requests(&self) -> Vec<Request> {
+        std::mem::take(&mut self.data().requests)
+    }
+}
+
+fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut words = line.split_whitespace().map(str::to_owned);
+    let (method, path) = (
+        words.next().unwrap_or_default(),
+        words.next().unwrap_or_default(),
+    );
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let Some((name, value)) = header.trim_end().split_once(": ") else {
+            break;
+        };
+        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+    let length = headers
+        .get("content-length")
+        .and_then(|length| length.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+
+    let mut data = data.lock().unwrap_or_else(PoisonError::into_inner);
+    let authorization = headers.get("authorization").cloned().unwrap_or_default();
+    let if_none_match = headers.get("if-none-match").cloned();
+    let access = authorization == format!("Bearer {}", data.token);
+    let mut extra = String::new();
+    let (mut status, mut answer) = if method == "POST" {
+        (200, graphql(&data, access, &body).to_string())
+    } else if !access {
+        (404, json!({ "message": "Not Found" }).to_string())
+    } else if path.contains("/issues/events") {
+        let (items, next) = events(&data, &path);
+        if let Some(link) = &data.events_link {
+            extra = format!("Link: {link}\r\n");
+        } else if let Some(page) = next {
+            extra = format!(
+                "Link: <{base}/repos/o/r/issues/events?per_page=100&page={page}>; rel=\"next\"\r\n"
+            );
+        }
+        (200, items.to_string())
+    } else {
+        (200, listed(&data, &path).to_string())
+    };
+    if method == "GET" && status == 200 {
+        let etag = format!("\"{}\"", checksum(&answer));
+        extra = format!("{extra}ETag: {etag}\r\n");
+        if if_none_match.as_ref() == Some(&etag) {
+            status = 304;
+            answer.clear();
+        }
+    }
+    if let Some(interval) = data.poll_interval {
+        extra = format!("{extra}X-Poll-Interval: {interval}\r\n");
+    }
+    data.requests.push(Request {
+        method,
+        path,
+        authorization,
+        if_none_match,
+        status,
+    });
+    drop(data);
+    let length = answer.len();
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
+    )
+}
+
+fn checksum(text: &str) -> u64 {
+    text.bytes()
+        .fold(17, |sum, byte| sum.wrapping_mul(31) + u64::from(byte))
+}
+
+fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
+    let page: usize = path
+        .split_once("&page=")
+        .and_then(|(_, page)| page.parse().ok())
+        .unwrap_or(1);
+    let items: Vec<_> = data
+        .events
+        .iter()
+        .rev()
+        .skip((page - 1) * data.events_per_page)
+        .take(data.events_per_page)
+        .map(|(id, number)| json!({ "id": id, "issue": { "number": number } }))
+        .collect();
+    let next = (page * data.events_per_page < data.events.len()).then_some(page + 1);
+    (Value::Array(items), next)
+}
+
+fn listed(data: &Data, path: &str) -> Value {
+    let since = path
+        .split_once("&since=")
+        .map_or("", |(_, since)| since)
+        .to_owned();
+    let mut issues: Vec<_> = data
+        .issues
+        .iter()
+        .filter(|(_, issue)| issue.updated_at >= since)
+        .collect();
+    issues.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+    let mut items: Vec<_> = issues
+        .iter()
+        .map(|(number, issue)| json!({ "number": number, "updated_at": issue.updated_at }))
+        .collect();
+    // The REST list holds pull requests too.
+    items.push(json!({ "number": 900, "updated_at": since, "pull_request": {} }));
+    Value::Array(items)
+}
+
+/// One issue per page and one label per page, to exercise the pagination.
+fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
+    let request: Value = serde_json::from_slice(body).unwrap_or_default();
+    let query = request["query"].as_str().unwrap_or_default();
+    let variables = &request["variables"];
+    let rate_limit = json!({ "cost": 1 });
+    if !access {
+        return json!({
+            "data": { "rateLimit": rate_limit, "repository": null },
+            "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository" }],
+        });
+    }
+    let mut errors = Vec::new();
+    let repository = if query.contains("newest:") {
+        let after: usize = variables["after"]
+            .as_str()
+            .and_then(|after| after.parse().ok())
+            .unwrap_or(0);
+        let nodes: Vec<_> = data
+            .issues
+            .iter()
+            .skip(after)
+            .take(1)
+            .map(|(number, issue)| node(*number, issue))
+            .collect();
+        let newest = data.issues.values().map(|issue| &issue.updated_at).max();
+        json!({
+            "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
+            "issues": {
+                "nodes": nodes,
+                "pageInfo": {
+                    "hasNextPage": after + 1 < data.issues.len(),
+                    "endCursor": (after + 1).to_string(),
+                },
+            },
+        })
+    } else if query.contains("page: labels") {
+        let labels = &data.issues[&variables["number"].as_u64().unwrap_or(0)].labels;
+        let after: usize = variables["after"]
+            .as_str()
+            .and_then(|after| after.parse().ok())
+            .unwrap_or(0);
+        json!({ "issue": { "page": label_page(labels, after) } })
+    } else {
+        let mut repository = serde_json::Map::new();
+        for part in query.split("issue(number: ").skip(1) {
+            let number: u64 = part
+                .split_once(')')
+                .and_then(|(number, _)| number.parse().ok())
+                .unwrap_or(0);
+            let value = data.issues.get(&number).map(|issue| node(number, issue));
+            if value.is_none() {
+                errors.push(json!({ "type": "NOT_FOUND", "message": "no issue" }));
+            }
+            repository.insert(format!("i{number}"), json!(value));
+        }
+        Value::Object(repository)
+    };
+    json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
+}
+
+fn label_page(labels: &[String], after: usize) -> Value {
+    let nodes: Vec<_> = labels
+        .iter()
+        .skip(after)
+        .take(1)
+        .map(|name| json!({ "name": name }))
+        .collect();
+    json!({
+        "nodes": nodes,
+        "pageInfo": {
+            "hasNextPage": after + 1 < labels.len(),
+            "endCursor": (after + 1).to_string(),
+        },
+    })
+}
+
+fn node(number: u64, issue: &FakeIssue) -> Value {
+    let links = |links: &[(String, u64)]| {
+        let nodes: Vec<_> = links
+            .iter()
+            .map(|(name, number)| {
+                let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
+                json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
+            })
+            .collect();
+        json!({ "nodes": nodes, "pageInfo": { "hasNextPage": false } })
+    };
+    json!({
+        "number": number,
+        "title": issue.title,
+        "body": issue.body,
+        "state": "CLOSED",
+        "stateReason": "NOT_PLANNED",
+        "createdAt": "2026-11-01T00:00:00Z",
+        "updatedAt": issue.updated_at,
+        "closedAt": "2026-11-02T00:00:00Z",
+        "author": { "login": "octocat" },
+        "milestone": { "title": "M001" },
+        "labels": label_page(&issue.labels, 0),
+        "assignees": { "nodes": [{ "login": "hubot" }], "pageInfo": { "hasNextPage": false } },
+        "subIssues": links(&issue.sub_issues),
+        "blockedBy": links(&issue.blocked_by),
+    })
+}
+
+struct FakeEnvironment {
+    variables: BTreeMap<String, String>,
+    /// (host, account or `None` for the active one) to token.
+    gh: BTreeMap<(String, Option<String>), String>,
+    gh_calls: RefCell<Vec<(String, Option<String>)>>,
+    config: PathBuf,
+    servers: BTreeMap<String, String>,
+    now: Cell<SystemTime>,
+}
+
+impl FakeEnvironment {
+    fn new(directory: &Path, servers: &[(&str, &FakeGitHub)]) -> Self {
+        Self {
+            variables: BTreeMap::new(),
+            gh: BTreeMap::new(),
+            gh_calls: RefCell::default(),
+            config: directory.join("config.toml"),
+            servers: servers
+                .iter()
+                .map(|(host, server)| ((*host).to_owned(), server.url.clone()))
+                .collect(),
+            // 2026-12-20T00:00:00Z
+            now: Cell::new(UNIX_EPOCH + Duration::from_hours(499_368)),
+        }
+    }
+
+    fn set(mut self, name: &str, value: &str) -> Self {
+        self.variables.insert(name.to_owned(), value.to_owned());
+        self
+    }
+
+    fn account(mut self, host: &str, name: Option<&str>, token: &str) -> Self {
+        let key = (host.to_owned(), name.map(str::to_owned));
+        self.gh.insert(key, token.to_owned());
+        self
+    }
+
+    fn wait(&self, seconds: u64) {
+        self.now.set(self.now.get() + Duration::from_secs(seconds));
+    }
+}
+
+impl Environment for FakeEnvironment {
+    fn var(&self, name: &str) -> Option<String> {
+        self.variables.get(name).cloned()
+    }
+
+    fn gh_token(&self, host: &str, user: Option<&str>) -> Result<Token, String> {
+        let key = (host.to_owned(), user.map(str::to_owned));
+        self.gh_calls.borrow_mut().push(key.clone());
+        self.gh
+            .get(&key)
+            .map(Token::new)
+            .ok_or_else(|| "no oauth token found".to_owned())
+    }
+
+    fn config_file(&self) -> Option<PathBuf> {
+        Some(self.config.clone())
+    }
+
+    fn api(&self, host: &str) -> Api {
+        // An unknown host has an address nothing listens on.
+        let url = self
+            .servers
+            .get(host)
+            .map_or("http://127.0.0.1:1", String::as_str);
+        Api {
+            rest: url.to_owned(),
+            graphql: format!("{url}/graphql"),
+        }
+    }
+
+    fn now(&self) -> SystemTime {
+        self.now.get()
+    }
+}
+
+/// A repository `o/r` on a fake github.com with the issues 1 to 3.
+struct Fixture {
+    root: TempDir,
+    server: FakeGitHub,
+    environment: FakeEnvironment,
+}
+
+impl Fixture {
+    fn new() -> std::io::Result<Self> {
+        let root = TempDir::new()?;
+        let server = FakeGitHub::start("secret-token")?;
+        for number in 1..=3 {
+            server.data().issues.insert(number, fake_issue(number));
+        }
+        server.data().events.push((10, 1));
+        let environment = FakeEnvironment::new(&root.0, &[("github.com", &server)])
+            .set("GH_TOKEN", "secret-token");
+        Ok(Self {
+            root,
+            server,
+            environment,
+        })
+    }
+
+    fn mirror(&self) -> pinax::Result<Mirror> {
+        Mirror::open_in(&self.root.0, "github.com", "o", "r")
+    }
+
+    /// A refresh more than N seconds after the last one.
+    fn refresh(&self) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+        self.environment.wait(31);
+        let mut mirror = self.mirror()?;
+        Ok(mirror.refresh_in(&self.environment, &RefreshOptions::default())?)
+    }
+
+    /// The first sync and the refresh that learns the `ETag` of the issues.
+    fn synced() -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let fixture = Self::new()?;
+        fixture.refresh()?;
+        fixture.refresh()?;
+        fixture.server.take_requests();
+        Ok(fixture)
+    }
+}
+
+fn reference(repo: &str, number: u64) -> IssueRef {
+    IssueRef {
+        repo: repo.to_owned(),
+        number,
+    }
+}
+
+fn methods(requests: &[Request]) -> Vec<(&str, u16)> {
+    requests
+        .iter()
+        .map(|request| (request.method.as_str(), request.status))
+        .collect()
+}
+
+#[test]
+fn the_first_refresh_stores_every_issue_with_its_links() -> TestResult {
+    let fixture = Fixture::new()?;
+    if let Some(issue) = fixture.server.data().issues.get_mut(&2) {
+        issue.sub_issues = vec![("r".to_owned(), 3), ("o/Other".to_owned(), 4)];
+        issue.blocked_by = vec![("r".to_owned(), 1), ("stranger/r".to_owned(), 5)];
+    }
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(1)?.is_some() && mirror.issue(3)?.is_some());
+    let issue = mirror.issue(2)?.ok_or("issue 2 is missing")?;
+    assert_eq!(issue.body, "body 2");
+    assert_eq!(issue.author.as_deref(), Some("octocat"));
+    assert_eq!(issue.state, State::Closed);
+    assert_eq!(issue.state_reason.as_deref(), Some("not_planned"));
+    assert_eq!(issue.milestone.as_deref(), Some("M001"));
+    assert_eq!(issue.labels, ["a", "b"]);
+    assert_eq!(issue.assignees, ["hubot"]);
+    assert_eq!(issue.created_at, "2026-11-01T00:00:00Z");
+    assert_eq!(issue.closed_at.as_deref(), Some("2026-11-02T00:00:00Z"));
+    assert_eq!(issue.sub_issues, [reference("other", 4), reference("r", 3)]);
+    assert_eq!(issue.blocked_by, [reference("r", 1)]);
+    Ok(())
+}
+
+#[test]
+fn nothing_changed_costs_two_conditional_calls_and_no_query() -> TestResult {
+    let fixture = Fixture::synced()?;
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(methods(&requests), [("GET", 304), ("GET", 304)]);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.if_none_match.is_some())
+    );
+    assert!(requests[0].path.starts_with("/repos/o/r/issues/events?"));
+    assert!(
+        requests[1].path.starts_with("/repos/o/r/issues?state=all&")
+            && requests[1].path.ends_with("&since=2026-12-01T00:00:03Z"),
+        "{}",
+        requests[1].path
+    );
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(
+        refresh.cost,
+        Cost {
+            rest_calls: 2,
+            graphql_points: 0
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn two_changed_issues_cost_two_calls_and_one_query() -> TestResult {
+    let fixture = Fixture::synced()?;
+    for number in [1, 2] {
+        if let Some(issue) = fixture.server.data().issues.get_mut(&number) {
+            issue.body = format!("new {number}");
+            issue.updated_at = format!("2026-12-10T00:00:0{number}Z");
+            issue.labels = vec!["c".to_owned()];
+            issue.blocked_by = vec![("r".to_owned(), 3)];
+        }
+    }
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(
+        methods(&requests),
+        [("GET", 304), ("GET", 200), ("POST", 200)]
+    );
+    assert_eq!(
+        refresh.cost,
+        Cost {
+            rest_calls: 2,
+            graphql_points: 1
+        }
+    );
+    let mirror = fixture.mirror()?;
+    for number in [1, 2] {
+        let issue = mirror.issue(number)?.ok_or("an issue is missing")?;
+        assert_eq!(issue.body, format!("new {number}"));
+        assert_eq!(issue.labels, ["c"]);
+        assert_eq!(issue.blocked_by, [reference("r", 3)]);
+    }
+    assert_eq!(
+        mirror.sync_state()?.since.as_deref(),
+        Some("2026-12-10T00:00:02Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_link_change_that_only_shows_in_the_events_is_read() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        if let Some(issue) = data.issues.get_mut(&1) {
+            issue.sub_issues = vec![("r".to_owned(), 2)];
+        }
+        data.events.push((11, 1));
+    }
+
+    fixture.refresh()?;
+
+    let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+    assert_eq!(issue.sub_issues, [reference("r", 2)]);
+    Ok(())
+}
+
+#[test]
+fn new_events_are_read_over_pages_down_to_the_last_one_seen() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.events_per_page = 1;
+        data.events.extend([(11, 2), (12, 3)]);
+        for number in [2, 3] {
+            if let Some(issue) = data.issues.get_mut(&number) {
+                issue.body = "by event".to_owned();
+            }
+        }
+    }
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    // Three event pages, down to event 10, and the issues.
+    assert_eq!(refresh.cost.rest_calls, 4);
+    let mirror = fixture.mirror()?;
+    for number in [2, 3] {
+        assert_eq!(mirror.issue(number)?.ok_or("missing")?.body, "by event");
+    }
+    Ok(())
+}
+
+#[test]
+fn too_many_new_events_cause_a_full_resync() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.events_per_page = 1;
+        data.events.extend((11..=30).map(|id| (id, 1)));
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_removes_an_issue_the_server_no_longer_returns() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().issues.remove(&2);
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+
+    let refresh = fixture.mirror()?.refresh_in(&fixture.environment, &full)?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(2)?, None);
+    assert!(mirror.issue(1)?.is_some() && mirror.issue(3)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_runs_once_a_day() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().issues.remove(&2);
+
+    fixture.environment.wait(23 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    fixture.environment.wait(60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    assert_eq!(fixture.mirror()?.issue(2)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_refresh_within_n_seconds_makes_no_call() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    // Without the variable, a refresh that asks would have to run gh.
+    fixture.environment.variables.clear();
+    fixture.environment.wait(29);
+
+    let refresh = fixture
+        .mirror()?
+        .refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Skipped);
+    assert_eq!(refresh.cost, Cost::default());
+    assert!(fixture.server.take_requests().is_empty());
+    assert!(fixture.environment.gh_calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn force_and_a_shorter_n_ask_again_at_once() -> TestResult {
+    let fixture = Fixture::synced()?;
+
+    for options in [
+        RefreshOptions {
+            force: true,
+            ..RefreshOptions::default()
+        },
+        RefreshOptions {
+            min_age: Duration::ZERO,
+            ..RefreshOptions::default()
+        },
+    ] {
+        let refresh = fixture
+            .mirror()?
+            .refresh_in(&fixture.environment, &options)?;
+
+        assert_eq!(refresh.outcome, Outcome::Incremental);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_poll_interval_of_github_is_respected() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().poll_interval = Some(120);
+    fixture.refresh()?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Skipped);
+    fixture.environment.wait(120);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    Ok(())
+}
+
+#[test]
+fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    fixture.refresh()?;
+    fixture.refresh()?;
+
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    // Full: the events, three pages of issues and three further pages of labels.
+    assert_eq!(
+        log,
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t1\t6\n\
+         2026-12-20T00:01:02Z\tgithub.com/o/r\t2\t0\n"
+    );
+    Ok(())
+}
+
+fn files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(files(&path)?);
+        } else {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+#[test]
+fn no_token_appears_in_the_store_or_the_log() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    // The mirror is still open, so the WAL is checked too.
+    let files = files(&fixture.root.0)?;
+    assert!(files.iter().any(|path| path.ends_with("store.db-wal")));
+    assert!(files.iter().any(|path| path.ends_with("2026-12-20.tsv")));
+    for file in files {
+        let content = fs::read(&file)?;
+        assert!(
+            !content.windows(12).any(|part| part == b"secret-token"),
+            "{}",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refreshes `o/r` on `host` against a new server that accepts `token` only.
+fn refresh_with(
+    host: &str,
+    token: &str,
+    account: Option<&str>,
+    config: &str,
+    environment: impl FnOnce(FakeEnvironment) -> FakeEnvironment,
+) -> TestResult {
+    let root = TempDir::new()?;
+    let server = FakeGitHub::start(token)?;
+    let environment = environment(FakeEnvironment::new(&root.0, &[(host, &server)]));
+    fs::write(&environment.config, config)?;
+    let options = RefreshOptions {
+        account: account.map(str::to_owned),
+        ..RefreshOptions::default()
+    };
+
+    Mirror::open_in(&root.0, host, "O", "r")?.refresh_in(&environment, &options)?;
+
+    let requests = server.take_requests();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.authorization == format!("Bearer {token}"))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_account_of_the_caller_wins_over_every_other_source() -> TestResult {
+    refresh_with(
+        "github.com",
+        "of-caller",
+        Some("caller"),
+        "[accounts]\n\"github.com\" = \"configured\"\n",
+        |environment| {
+            environment
+                .set("GH_TOKEN", "of-variable")
+                .account("github.com", Some("caller"), "of-caller")
+                .account("github.com", Some("configured"), "of-config")
+                .account("github.com", None, "of-active")
+        },
+    )
+}
+
+#[test]
+fn the_configured_account_wins_over_gh_token() -> TestResult {
+    refresh_with(
+        "github.com",
+        "of-config",
+        None,
+        "[accounts]\n\"github.com\" = \"configured\"\n",
+        |environment| {
+            environment.set("GH_TOKEN", "of-variable").account(
+                "github.com",
+                Some("configured"),
+                "of-config",
+            )
+        },
+    )
+}
+
+#[test]
+fn the_more_specific_config_key_wins() -> TestResult {
+    refresh_with(
+        "github.com",
+        "of-owner",
+        None,
+        "[accounts]\n\"github.com\" = \"host\"\n\"github.com/o\" = \"owner\"\n",
+        |environment| {
+            environment
+                .account("github.com", Some("host"), "of-host")
+                .account("github.com", Some("owner"), "of-owner")
+        },
+    )
+}
+
+#[test]
+fn the_token_variables_win_over_the_active_account() -> TestResult {
+    let other = "[accounts]\n\"elsewhere\" = \"configured\"\n";
+    for (host, variable) in [
+        ("github.com", "GH_TOKEN"),
+        ("github.com", "GITHUB_TOKEN"),
+        ("ghe.test", "GH_ENTERPRISE_TOKEN"),
+    ] {
+        refresh_with(host, "of-variable", None, other, |environment| {
+            environment
+                .set(variable, "of-variable")
+                .account(host, None, "of-active")
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_active_account_is_the_last_source() -> TestResult {
+    refresh_with("github.com", "of-active", None, "", |environment| {
+        environment
+            // Variables of other hosts and empty ones do not count.
+            .set("GH_ENTERPRISE_TOKEN", "of-enterprise")
+            .set("GH_TOKEN", "")
+            .account("github.com", None, "of-active")
+    })
+}
+
+#[test]
+fn an_unknown_account_is_an_error_without_a_fallback() -> TestResult {
+    let fixture = Fixture::new()?;
+    let options = RefreshOptions {
+        account: Some("nobody".to_owned()),
+        ..RefreshOptions::default()
+    };
+
+    let result = fixture.mirror()?.refresh_in(&fixture.environment, &options);
+
+    let Err(error) = result else {
+        return Err("an unknown account was accepted".into());
+    };
+    assert_eq!(
+        error.to_string(),
+        "no token for the account \"nobody\" on github.com: no oauth token found"
+    );
+    assert!(fixture.server.take_requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_broken_config_file_is_an_error_without_a_fallback() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(&fixture.environment.config, "[accounts]\nbroken")?;
+
+    let result = fixture.refresh();
+
+    assert!(result.is_err());
+    assert!(fixture.server.take_requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_token_of_one_host_is_never_sent_to_another() -> TestResult {
+    let root = TempDir::new()?;
+    let github = FakeGitHub::start("of-github")?;
+    let enterprise = FakeGitHub::start("of-enterprise")?;
+    let environment = FakeEnvironment::new(
+        &root.0,
+        &[("github.com", &github), ("ghe.test", &enterprise)],
+    )
+    .set("GH_TOKEN", "of-github")
+    .set("GITHUB_TOKEN", "of-github")
+    .account("ghe.test", None, "of-enterprise");
+    for host in ["github.com", "ghe.test"] {
+        Mirror::open_in(&root.0, host, "o", "r")?
+            .refresh_in(&environment, &RefreshOptions::default())?;
+    }
+
+    for (server, token) in [(&github, "of-github"), (&enterprise, "of-enterprise")] {
+        let requests = server.take_requests();
+        assert!(!requests.is_empty());
+        for request in requests {
+            assert_eq!(request.authorization, format!("Bearer {token}"));
+        }
+    }
+    assert_eq!(
+        *environment.gh_calls.borrow(),
+        [("ghe.test".to_owned(), None)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_next_page_on_another_server_gets_no_request() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let other = FakeGitHub::start("secret-token")?;
+    {
+        let mut data = fixture.server.data();
+        data.events.push((11, 1));
+        data.events_link = Some(format!("<{}/more>; rel=\"next\"", other.url));
+    }
+
+    let result = fixture.refresh();
+
+    assert!(result.is_err());
+    assert!(other.take_requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_account_without_access_changes_nothing() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.server.data().issues.remove(&2);
+    let before = fixture.mirror()?.sync_state()?;
+    let stored = fixture.mirror()?.issue(2)?;
+    fixture
+        .environment
+        .variables
+        .insert("GH_TOKEN".to_owned(), "other".to_owned());
+
+    for full in [false, true] {
+        fixture.environment.wait(31);
+        let options = RefreshOptions {
+            full,
+            ..RefreshOptions::default()
+        };
+        let result = fixture.mirror()?.refresh_in(&fixture.environment, &options);
+
+        let Err(error) = result else {
+            return Err("a refresh without access succeeded".into());
+        };
+        assert!(error.to_string().contains("404"), "{error}");
+    }
+
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.sync_state()?, before);
+    assert_eq!(mirror.issue(2)?, stored);
+    assert!(stored.is_some());
+    Ok(())
+}

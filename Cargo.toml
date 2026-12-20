@@ -11,6 +11,9 @@ repository = "https://github.com/GravionLabs/pinax"
 [workspace.dependencies]
 pinax = { path = "crates/pinax" }
 rusqlite = { version = "0.44",default-features = false, features = ["bundled"] }
+serde_json = "1.0.157"
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -3,5 +3,7 @@
 //! See `docs/adr/0001-pinax-is-a-one-way-read-mirror-of-github-issues.md`.
 
 pub mod store;
+pub mod sync;
 
 pub use store::{Error, Issue, IssueRef, Mirror, Result, State, SyncState};
+pub use sync::{Cost, Outcome, Refresh, RefreshOptions};
