@@ -29,8 +29,8 @@ const INVALID_PARAMS: i32 = -32602;
 struct Tool {
     name: &'static str,
     description: &'static str,
-    /// Its one argument with type, when it has one, and whether it is required.
-    argument: Option<(&'static str, &'static str, bool)>,
+    /// Its arguments with type and whether each is required.
+    arguments: &'static [(&'static str, &'static str, bool)],
     /// The file of `schema/` its answer follows.
     schema: &'static str,
 }
@@ -39,43 +39,46 @@ const TOOLS: [Tool; 7] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back",
-        argument: None,
+        arguments: &[
+            ("labeled_ready", "boolean", false),
+            ("milestone", "string", false),
+        ],
         schema: include_str!("../../../schema/ready.schema.json"),
     },
     Tool {
         name: "blocked",
         description: "Open issues with an open or unknown blocker",
-        argument: None,
+        arguments: &[],
         schema: include_str!("../../../schema/blocked.schema.json"),
     },
     Tool {
         name: "show",
         description: "One issue with body, links and comments",
-        argument: Some(("nr", "integer", true)),
+        arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/show.schema.json"),
     },
     Tool {
         name: "tree",
         description: "An issue and its sub-issues",
-        argument: Some(("nr", "integer", true)),
+        arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/tree.schema.json"),
     },
     Tool {
         name: "milestone",
         description: "The issues of a milestone, found by title, M<n> or version",
-        argument: Some(("title", "string", true)),
+        arguments: &[("title", "string", true)],
         schema: include_str!("../../../schema/milestone.schema.json"),
     },
     Tool {
         name: "refresh",
         description: "Bring the local copy up to date now; full reads all issues again",
-        argument: Some(("full", "boolean", false)),
+        arguments: &[("full", "boolean", false)],
         schema: include_str!("../../../schema/refresh.schema.json"),
     },
     Tool {
         name: "status",
         description: "Store path, age, last full resync and last quota cost",
-        argument: None,
+        arguments: &[],
         schema: include_str!("../../../schema/status.schema.json"),
     },
 ];
@@ -85,7 +88,7 @@ impl Tool {
     fn definition(&self) -> Result<Value, serde_json::Error> {
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
-        if let Some((name, kind, needed)) = self.argument {
+        for &(name, kind, needed) in self.arguments {
             let mut property = json!({ "type": kind });
             if kind == "integer" {
                 property["minimum"] = json!(0);
@@ -138,6 +141,14 @@ struct Number {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReadyArguments {
+    #[serde(default)]
+    labeled_ready: bool,
+    milestone: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Title {
     title: String,
 }
@@ -159,8 +170,24 @@ impl Server {
     /// The answer of one tool; `None` for a tool this server does not have.
     fn call(&self, name: &str, arguments: Value) -> Option<Result<Value, Failure>> {
         Some(match name {
-            "ready" => arguments_of(arguments)
-                .and_then(|NoArguments {}| value(&self.current()?.ready(&ReadyFilter::default())?)),
+            "ready" => arguments_of(arguments).and_then(
+                |ReadyArguments {
+                     labeled_ready,
+                     milestone,
+                 }| {
+                    let mirror = self.current()?;
+                    if let Some(title) = &milestone {
+                        found(mirror.milestone(title)?, || {
+                            format!("no milestone {title:?}")
+                        })?;
+                    }
+                    let filter = ReadyFilter {
+                        ready_label: labeled_ready,
+                        milestone,
+                    };
+                    value(&mirror.ready(&filter)?)
+                },
+            ),
             "blocked" => arguments_of(arguments)
                 .and_then(|NoArguments {}| value(&self.current()?.blocked()?)),
             "show" => arguments_of(arguments).and_then(|Number { nr }| {

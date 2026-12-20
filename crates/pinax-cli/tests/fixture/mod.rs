@@ -48,12 +48,17 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
     })
 }
 
-/// Issue 1 is a Feature with the sub-issues 2 and 3; 3 is blocked by 2.
+/// Issue 1 is a Feature with the sub-issues 2 and 3; 3 is blocked by 2. Issue 4
+/// is a PBI of milestone `M002 second` without the label `ready`.
 fn issues() -> Value {
+    let mut four = issue(4, "[PBI] four", "OPEN", &[], &[]);
+    four["labels"] = json!({ "nodes": [], "pageInfo": { "hasNextPage": false } });
+    four["milestone"] = json!({ "title": "M002 second" });
     json!([
         issue(1, "[Feature] one", "OPEN", &[], &[2, 3]),
         issue(2, "[PBI] two", "OPEN", &[], &[]),
         issue(3, "[PBI] three", "OPEN", &[2], &[]),
+        four,
     ])
 }
 

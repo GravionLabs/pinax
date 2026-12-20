@@ -83,7 +83,7 @@ fn each_query_answers_with_json_of_its_schema() -> TestResult {
 
     let ready = fixture.json("ready", &["ready"])?;
     assert_eq!(ready["result"][0]["number"], 2);
-    assert_eq!(ready["result"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ready["result"].as_array().map(Vec::len), Some(2));
 
     let blocked = fixture.json("blocked", &["blocked"])?;
     assert_eq!(
@@ -99,6 +99,45 @@ fn each_query_answers_with_json_of_its_schema() -> TestResult {
     assert_eq!(
         milestone["result"]["issues"].as_array().map(Vec::len),
         Some(3)
+    );
+    Ok(())
+}
+
+#[test]
+fn ready_takes_the_label_and_the_milestone_alone_or_together() -> TestResult {
+    let fixture = Fixture::new()?;
+    let numbers = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        let answer = fixture.json("ready", &[&["ready"][..], args].concat())?;
+        Ok(answer["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect())
+    };
+
+    assert_eq!(numbers(&[])?, [2, 4], "the answer without options");
+    assert_eq!(numbers(&["--labeled-ready"])?, [2]);
+    assert_eq!(numbers(&["--milestone", "M1"])?, [2]);
+    assert_eq!(numbers(&["--milestone", "M2"])?, [4]);
+    assert_eq!(numbers(&["--milestone", "M002 second"])?, [4]);
+    assert_eq!(
+        numbers(&["--labeled-ready", "--milestone", "M2"])?,
+        Vec::<u64>::new()
+    );
+    assert_eq!(numbers(&["--labeled-ready", "--milestone", "M1"])?, [2]);
+    Ok(())
+}
+
+#[test]
+fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
+    let fixture = Fixture::new()?;
+    let out = fixture.pinax(&["ready", "--milestone", "M9", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "pinax: no milestone \"M9\"\n"
     );
     Ok(())
 }
@@ -162,7 +201,7 @@ fn without_json_a_short_table_without_control_characters() -> TestResult {
 
     assert_eq!(
         fixture.text(&["ready", "--repo", "o/r"])?,
-        "#2  open  [PBI] two\n"
+        "#2  open  [PBI] two\n#4  open  [PBI] four\n"
     );
     assert_eq!(
         fixture.text(&["blocked", "--repo", "o/r"])?,
