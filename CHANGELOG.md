@@ -5,10 +5,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.14.0] — 2026-12-20
+
+### Features
+- **sync**: Mirror the milestones of a repository
+
+
 ## [0.13.1] — 2026-12-20
 
 ### Bug Fixes
 - **wrapper**: Every issue write through gh marks the copy stale
+
+
+### Documentation
+- Update CHANGELOG.md for v0.13.1 [skip ci]
 
 
 ## [0.13.0] — 2026-12-20
