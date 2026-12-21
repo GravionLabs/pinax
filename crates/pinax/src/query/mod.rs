@@ -19,7 +19,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
 
-pub use pull_request::{PullRequestStateFilter, PullRequestsFilter};
+pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{Comment, Issue, IssueRef, MilestoneInfo, Mirror, Result, Snapshot, State};
 use crate::sync::rfc3339;
@@ -54,6 +54,10 @@ pub struct IssueSummary {
     pub state: State,
     pub labels: Vec<String>,
     pub milestone: Option<String>,
+    /// The open pull requests that close it; only [`Mirror::ready`] reads
+    /// them, and the field is left out of the JSON when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<ClosingPullRequest>,
 }
 
 impl From<&Issue> for IssueSummary {
@@ -65,6 +69,7 @@ impl From<&Issue> for IssueSummary {
             state: issue.state,
             labels: issue.labels.clone(),
             milestone: issue.milestone.clone(),
+            pull_requests: Vec::new(),
         }
     }
 }
@@ -210,6 +215,10 @@ pub struct IssueDetail {
     pub level: Option<String>,
     /// Oldest first.
     pub comments: Vec<Comment>,
+    /// The open pull requests that close it, by number; left out of the JSON
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<ClosingPullRequest>,
 }
 
 impl Mirror {
@@ -282,6 +291,10 @@ impl Mirror {
             Some(issue) => Some(IssueDetail {
                 level: issue.level().map(str::to_owned),
                 comments: self.comments(number)?,
+                pull_requests: self
+                    .closing_pull_requests()?
+                    .remove(&number)
+                    .unwrap_or_default(),
                 issue: issue.clone(),
             }),
             None => None,
@@ -299,6 +312,7 @@ impl Mirror {
     /// Fails when a store cannot be read.
     pub fn ready(&self, filter: &ReadyFilter) -> Result<Answer<Vec<IssueSummary>>> {
         let mut stores = Stores::new(self)?;
+        let mut closing = self.closing_pull_requests()?;
         let issues = &stores.own.issues;
         let in_milestone = filter.milestone.as_deref().map(|name| stores.planned(name));
         let candidates: Vec<Issue> = issues
@@ -324,7 +338,9 @@ impl Mirror {
                     continue 'candidates;
                 }
             }
-            ready.push(IssueSummary::from(issue));
+            let mut summary = IssueSummary::from(issue);
+            summary.pull_requests = closing.remove(&issue.number).unwrap_or_default();
+            ready.push(summary);
         }
         Ok(stores.answer(ready))
     }

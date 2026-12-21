@@ -11,9 +11,9 @@ pub mod sync;
 pub mod wrapper;
 
 pub use query::{
-    Answer, Blocked, Blocker, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Milestone,
-    PullRequestStateFilter, PullRequestsFilter, ReadyFilter, SearchFilter, SearchHit, StateFilter,
-    TreeNode,
+    Answer, Blocked, Blocker, ClosingPullRequest, IssueDetail, IssueSummary, IssuesFilter,
+    ListedIssue, Milestone, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, SearchFilter,
+    SearchHit, StateFilter, TreeNode,
 };
 pub use status::{LoggedCost, Status};
 pub use store::{

@@ -91,6 +91,64 @@ fn original_issues() -> Value {
     ])
 }
 
+/// Pull request 10 is open and closes issue 2, 11 is an open draft that closes
+/// issue 2 and 4 of another repository, 12 is merged and closes issue 3, 13 was
+/// closed without a merge and closes issue 4. The higher the number, the older
+/// the update.
+fn pull_requests() -> Value {
+    let node = |number: u64, state: &str, draft: bool, closes: Value, updated: &str| {
+        json!({
+            "id": format!("PR_{number}"),
+            "number": number,
+            "title": format!("feat: pull request {number}"),
+            "state": state,
+            "isDraft": draft,
+            "headRefName": format!("feat/{number}-x"),
+            "baseRefName": "main",
+            "reviewDecision": null,
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "createdAt": TIME,
+            "updatedAt": updated,
+            "closedAt": (state != "OPEN").then_some(updated),
+            "mergedAt": (state == "MERGED").then_some(updated),
+            "author": { "__typename": "User", "login": "octocat", "id": "U_1", "name": null },
+            "labels": { "nodes": [], "pageInfo": { "hasNextPage": false } },
+            "closingIssuesReferences": { "nodes": closes, "pageInfo": { "hasNextPage": false } },
+        })
+    };
+    let link = |repo: &str, number: u64| json!({ "number": number, "repository": { "name": repo, "owner": { "login": "o" } } });
+    json!([
+        node(
+            10,
+            "OPEN",
+            false,
+            json!([link("r", 2)]),
+            "2026-12-05T00:00:00Z"
+        ),
+        node(
+            11,
+            "OPEN",
+            true,
+            json!([link("r", 2), link("other", 4)]),
+            "2026-12-04T00:00:00Z"
+        ),
+        node(
+            12,
+            "MERGED",
+            false,
+            json!([link("r", 3)]),
+            "2026-12-03T00:00:00Z"
+        ),
+        node(
+            13,
+            "CLOSED",
+            false,
+            json!([link("r", 4)]),
+            "2026-12-02T00:00:00Z"
+        ),
+    ])
+}
+
 fn comment(id: u64, second: u64) -> Value {
     json!({
         "id": id,
@@ -182,7 +240,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         let mut repository = json!({
             "newest": { "nodes": [{ "updatedAt": newest }] },
             "issues": { "nodes": issues(&edits), "pageInfo": { "hasNextPage": false } },
-            "pullRequests": { "nodes": [], "pageInfo": { "hasNextPage": false } },
+            "pullRequests": { "nodes": pull_requests(), "pageInfo": { "hasNextPage": false } },
         });
         // The answer to the aliases `i<n>` of a query for single issues.
         for issue in issues(&edits).as_array().into_iter().flatten() {

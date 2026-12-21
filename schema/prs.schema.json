@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/prs.schema.json",
+  "title": "pinax prs --json",
+  "description": "Pull requests, the most recently updated first.",
+  "type": "object",
+  "required": [
+    "as_of",
+    "result"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "as_of": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "When the store was last refreshed, RFC 3339."
+    },
+    "result": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pull_request"
+      }
+    }
+  },
+  "$defs": {
+    "pull_request": {
+      "type": "object",
+      "required": [
+        "number",
+        "node_id",
+        "title",
+        "state",
+        "is_draft",
+        "head_ref_name",
+        "base_ref_name",
+        "author",
+        "author_details",
+        "review_decision",
+        "url",
+        "created_at",
+        "updated_at",
+        "closed_at",
+        "merged_at",
+        "labels",
+        "closes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "node_id": {
+          "type": "string",
+          "description": "The GraphQL node id."
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "open",
+            "closed",
+            "merged"
+          ],
+          "description": "`closed` is closed without being merged."
+        },
+        "is_draft": {
+          "type": "boolean"
+        },
+        "head_ref_name": {
+          "type": "string",
+          "description": "The branch the changes are on."
+        },
+        "base_ref_name": {
+          "type": "string",
+          "description": "The branch it merges into."
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "author_details": {
+          "description": "The details of `author`; `null` without them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_decision": {
+          "description": "`APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED`; `null` when no review is required.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "closed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merged_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "description": "By name.",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "color",
+              "description"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "color": {
+                "description": "Six hexadecimal digits without #.",
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "closes": {
+          "type": "array",
+          "description": "The issues it closes when merged, sorted.",
+          "items": {
+            "$ref": "#/$defs/link"
+          }
+        }
+      }
+    },
+    "actor": {
+      "type": "object",
+      "description": "A user or bot.",
+      "required": [
+        "id",
+        "login",
+        "name",
+        "is_bot"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "login": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_bot": {
+          "type": "boolean"
+        }
+      }
+    },
+    "link": {
+      "type": "object",
+      "description": "An issue of this or another repository. `repo` is the name, or owner/name for a parent or a blocker of another owner.",
+      "required": [
+        "repo",
+        "number"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

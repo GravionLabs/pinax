@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Failure, ListState, Refreshed, Repository, current, found, open, refresh, search,
+    Failure, ListState, PrState, Refreshed, Repository, current, found, open, prs, refresh, search,
 };
 
 /// The protocol revisions this server speaks, the newest first.
@@ -39,7 +39,7 @@ struct Tool {
     other: Option<&'static str>,
 }
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back",
@@ -114,6 +114,14 @@ const TOOLS: [Tool; 9] = [
         schema: include_str!("../../../schema/search.schema.json"),
         other: None,
     },
+    Tool {
+        name: "prs",
+        description: "Pull requests with the issues they close, the most recently updated \
+                      first; state is open unless named",
+        arguments: &[("state", "string", false), ("limit", "integer", false)],
+        schema: include_str!("../../../schema/prs.schema.json"),
+        other: None,
+    },
 ];
 
 impl Tool {
@@ -127,7 +135,11 @@ impl Tool {
                 property["minimum"] = json!(0);
             }
             if name == "state" {
-                property["enum"] = json!(["open", "closed", "all"]);
+                property["enum"] = if self.name == "prs" {
+                    json!(["open", "closed", "merged", "all"])
+                } else {
+                    json!(["open", "closed", "all"])
+                };
             }
             properties.insert(name.to_owned(), property);
             if needed {
@@ -198,6 +210,14 @@ struct ListArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PrsArguments {
+    #[serde(default)]
+    state: PrState,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SearchArguments {
     query: String,
     #[serde(default)]
@@ -240,6 +260,9 @@ impl Server {
                     limit,
                 };
                 value(&self.current()?.issues(&filter)?)
+            }),
+            "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
+                value(&prs(&self.current()?, state, limit)?)
             }),
             "search" => arguments_of(arguments).and_then(
                 |SearchArguments {
