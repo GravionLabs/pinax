@@ -5,7 +5,40 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.15.1] — 2026-12-21
+
+### Bug Fixes
+- **report**: Estimated quota cost per resource and the calls saved (#71) (#82)
+- **wrapper**: Gh pr view and gh pr list --json answered from the mirror (#68) (#87)
+
+
+### Documentation
+- **adr**: Accept ADR 0001
+
+
+### Features
+- **report**: Name the process behind calls without an agent (#70) (#76)
+- **wrapper**: Log the operation name of gh api graphql calls (#69) (#77)
+- **sync**: Mirror the issue details gh prints for labels, milestone, author and assignees (#63) (#79)
+- **wrapper**: Gh issue view --json answered from the mirror (#64) (#81)
+- **report**: Estimated quota cost per resource and the calls saved (#71) (#82)
+- **wrapper**: Gh issue list --json answered from the mirror (#65) (#83)
+- **search**: Pinax search and the MCP tool search over FTS5 (#72) (#84)
+- **sync**: Mirror the pull requests of a repository (#66) (#85)
+- **cli**: Pinax prs, the MCP tool prs, and closing pull requests in show and ready (#67) (#86)
+- **wrapper**: Gh pr view and gh pr list --json answered from the mirror (#68) (#87)
+- **wrapper**: Gh pr view and gh pr list --json answered from the mirror (#68) (#87)
+
+
+### Reverts
+- **search**: Pinax search and the MCP tool search over FTS5 (#72) (#84)
+
+
 ## [0.15.0] — 2026-12-20
+
+### Documentation
+- Update CHANGELOG.md for v0.15.0 [skip ci]
+
 
 ### Features
 - **cli**: Pinax init --global and --harness, with Copilot
