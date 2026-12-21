@@ -1,6 +1,6 @@
 # ADR 0001: pinax is a one-way read mirror of GitHub issues
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
 - Issues: #3
 
