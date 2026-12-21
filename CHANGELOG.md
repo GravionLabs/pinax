@@ -14,6 +14,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Documentation
 - **adr**: Accept ADR 0001
+- Update CHANGELOG.md for v0.15.1 [skip ci]
 
 
 ### Features
