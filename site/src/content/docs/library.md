@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `refresh` | Brings the copy up to date, see [Refresh and freshness](/refresh). Returns the outcome and the cost. |
 | `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features). |
 | `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
-| `show` | One issue with links and comments. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
+| `show` | One issue with links, comments and the [details](#issue-details) of author, milestone, labels and assignees. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
 | `milestones` | All milestones, open and closed, by number. |
@@ -50,6 +50,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
 
 The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone`, `milestones` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
+
+## Issue details
+
+Beside the names in `author`, `milestone`, `labels` and `assignees`, an `Issue` holds the details `gh issue view --json` prints for them:
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `node_id` | `Option<String>` | The GraphQL node id of the issue (`id` in `gh`). |
+| `author_details` | `Option<Actor>` | `id`, `login`, `name` (`None` for a bot or a user without one) and `is_bot`. |
+| `milestone_details` | `Option<IssueMilestone>` | `number`, `title`, `description` and `due_on` (RFC 3339). |
+| `label_details` | `Vec<Label>` | Per label `id`, `name`, `color` (six hexadecimal digits without `#`) and `description`, by name. |
+| `assignee_details` | `Vec<Actor>` | Per assignee as for the author, by login. |
+
+They are `None` or empty until a refresh reads them; a store of an older pinax reads them with its next refresh, a full resync. A recolored or redescribed label does not change its issues on GitHub, so the copy shows it after the next full resync; a changed milestone shows after the next refresh.
 
 ## List the issues
 
@@ -75,7 +89,7 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
 
 `IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`) and the `limit`, the number of the newest issues to keep (default `None`: all).
 
-Each `ListedIssue` has the fields of an `Issue` without body and comments, and:
+Each `ListedIssue` has the fields of an `Issue` without body, comments and details, and:
 
 - `level`: the level of a `[Level] …` title.
 - `parent`: the `IssueRef` of its parent, also in another repository, or `None`.
