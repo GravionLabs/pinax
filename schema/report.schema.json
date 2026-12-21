@@ -68,7 +68,15 @@
             "properties": {
               "cwd": { "type": "string" },
               "agent": { "type": "string" },
-              "calls": { "$ref": "#/$defs/count" }
+              "calls": { "$ref": "#/$defs/count" },
+              "parent": {
+                "type": ["string", "null"],
+                "description": "On a row without an agent: the command name of the process that ran gh, null when unknown. Absent on the other rows."
+              },
+              "grandparent": {
+                "type": ["string", "null"],
+                "description": "On a row without an agent: the command name of the parent's parent, null when unknown. Absent on the other rows."
+              }
             }
           }
         },

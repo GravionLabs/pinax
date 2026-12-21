@@ -23,7 +23,7 @@ const EXPECTED: &str =
 07:00 UTC: 7 calls: REST 3, GraphQL 4, other 0; cache: hit 1, miss 1, pass 1
   by directory and agent:
      5  /w/a  claude
-     2  /w/b  -
+     2  /w/b  - (zsh > node)
   by call:
      3  graphql  pr checks
      2  rest     api repos/o/r/pulls
@@ -35,7 +35,7 @@ const EXPECTED: &str =
 
 09:00 UTC: 1 call: REST 0, GraphQL 0, other 1
   by directory and agent:
-     1  /w/b  -
+     1  /w/b  - (zsh > node)
   by call:
      1  other    auth status
   polls: none
@@ -173,6 +173,54 @@ fn lists_hours_callers_calls_and_polls_of_a_day_from_a_fixed_log() -> TestResult
     let state = State::new("day")?;
     fs::write(state.calls(DAY), call_log())?;
     assert_eq!(state.text(DAY)?, EXPECTED);
+    Ok(())
+}
+
+/// Rows without an agent: a parent and its parent, a parent alone, nothing
+/// known, and a row with an agent that names no process.
+fn agentless_log() -> String {
+    [
+        "2026-12-19T07:00:00Z\tnode\tlaunchd\t/w/a\t-\t-\tlogin\tGET\tapi repos/o/r/pulls",
+        "2026-12-19T07:10:00Z\tzsh\t-\t/w/a\t-\t-\tlogin\tGET\trun watch",
+        "2026-12-19T07:20:00Z\t-\t-\t/w/b\t-\t-\tlogin\tGET\tapi repos/o/r/pulls",
+        "2026-12-19T07:30:00Z\tnode\tlaunchd\t/w/c\t-\tclaude\tlogin\tGET\trun watch",
+    ]
+    .join("\n")
+}
+
+#[test]
+fn agentless_rows_name_their_processes_in_text_and_json() -> TestResult {
+    let state = State::new("processes")?;
+    fs::write(state.calls(DAY), agentless_log())?;
+    assert_eq!(
+        state.text(DAY)?,
+        "2026-12-19 (UTC): 4 calls: REST 4, GraphQL 0, other 0
+
+07:00 UTC: 4 calls: REST 4, GraphQL 0, other 0
+  by directory and agent:
+     1  /w/a  - (launchd > node)
+     1  /w/a  - (zsh)
+     1  /w/b  -
+     1  /w/c  claude
+  by call:
+     2  rest     api repos/o/r/pulls
+     2  rest     run watch
+  polls: none
+"
+    );
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["hours"][0]["by_directory_and_agent"],
+        json!([
+            {"cwd": "/w/a", "agent": "-", "calls": 1, "parent": "node", "grandparent": "launchd"},
+            {"cwd": "/w/a", "agent": "-", "calls": 1, "parent": "zsh", "grandparent": null},
+            {"cwd": "/w/b", "agent": "-", "calls": 1, "parent": null, "grandparent": null},
+            {"cwd": "/w/c", "agent": "claude", "calls": 1}
+        ])
+    );
     Ok(())
 }
 

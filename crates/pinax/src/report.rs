@@ -25,6 +25,8 @@ const GRAPHQL_CALLS: [&str; 6] = [
 ];
 /// Command groups `gh` serves with REST, besides `api <route>`.
 const REST_GROUPS: [&str; 3] = ["run", "release", "label"];
+/// What the call log writes for an empty column: no agent, no process name.
+const EMPTY: &str = "-";
 
 /// Why there is no report.
 #[derive(Debug)]
@@ -104,6 +106,34 @@ pub struct Caller {
     pub cwd: String,
     pub agent: String,
     pub calls: u64,
+    /// The processes behind a call without an agent; absent for the others.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Processes>,
+}
+
+/// The command names of the processes that ran `gh`; `None` when not known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Processes {
+    pub parent: Option<String>,
+    pub grandparent: Option<String>,
+}
+
+impl Caller {
+    /// The agent, or for a call without one the processes behind it, as
+    /// `(grandparent > parent)`.
+    fn label(&self) -> String {
+        let Some(Processes {
+            parent: Some(parent),
+            grandparent,
+        }) = &self.processes
+        else {
+            return self.agent.clone();
+        };
+        match grandparent {
+            Some(grandparent) => format!("{} ({grandparent} > {parent})", self.agent),
+            None => format!("{} ({parent})", self.agent),
+        }
+    }
 }
 
 /// The quota a call draws on; the variants are in the order of their names.
@@ -165,6 +195,8 @@ pub struct Poll {
 /// A line of the call log.
 struct Entry<'a> {
     time: &'a str,
+    parent: &'a str,
+    grandparent: &'a str,
     cwd: &'a str,
     agent: &'a str,
     call: &'a str,
@@ -175,18 +207,33 @@ impl<'a> Entry<'a> {
     /// The columns of the log; older lines lack the last one, `cache`.
     fn parse(line: &'a str) -> Option<Self> {
         let values: Vec<&str> = line.split('\t').collect();
-        let (time, cwd, agent, call, cache) = match *values.as_slice() {
-            [time, _, _, cwd, _, agent, _, _, call] => (time, cwd, agent, call, "-"),
-            [time, _, _, cwd, _, agent, _, _, call, cache] => (time, cwd, agent, call, cache),
+        let (time, parent, grandparent, cwd, agent, call, cache) = match *values.as_slice() {
+            [time, parent, grandparent, cwd, _, agent, _, _, call] => {
+                (time, parent, grandparent, cwd, agent, call, EMPTY)
+            }
+            [time, parent, grandparent, cwd, _, agent, _, _, call, cache] => {
+                (time, parent, grandparent, cwd, agent, call, cache)
+            }
             _ => return None,
         };
         is_time(time).then_some(Self {
             time,
+            parent,
+            grandparent,
             cwd,
             agent,
             call,
             cache,
         })
+    }
+
+    /// The key of the caller: the processes count only for a call without an agent.
+    fn caller_key(&self) -> (&'a str, &'a str, &'a str, &'a str) {
+        if self.agent == EMPTY {
+            (self.cwd, self.agent, self.parent, self.grandparent)
+        } else {
+            (self.cwd, self.agent, "", "")
+        }
     }
 }
 
@@ -377,16 +424,25 @@ fn tally<K: Ord>(keys: impl Iterator<Item = K>, text: impl Fn(&K) -> String) -> 
 
 fn callers(entries: &[&Entry]) -> Vec<Caller> {
     tally(
-        entries.iter().map(|entry| (entry.cwd, entry.agent)),
-        |(cwd, agent)| format!("{cwd}  {agent}"),
+        entries.iter().map(|entry| entry.caller_key()),
+        |(cwd, agent, parent, grandparent)| format!("{cwd}  {agent}  {parent}  {grandparent}"),
     )
     .into_iter()
-    .map(|((cwd, agent), calls)| Caller {
+    .map(|((cwd, agent, parent, grandparent), calls)| Caller {
         cwd: cwd.to_owned(),
         agent: agent.to_owned(),
         calls,
+        processes: (agent == EMPTY).then(|| Processes {
+            parent: known(parent),
+            grandparent: known(grandparent),
+        }),
     })
     .collect()
+}
+
+/// The name of a process, `None` when the log does not know it.
+fn known(process: &str) -> Option<String> {
+    (process != EMPTY).then(|| process.to_owned())
 }
 
 fn call_counts(entries: &[&Entry]) -> Vec<CallCount> {
@@ -490,7 +546,7 @@ impl fmt::Display for Report {
             }
             writeln!(f, "  by directory and agent:")?;
             for caller in &hour.by_directory_and_agent {
-                writeln!(f, "{:>6}  {}  {}", caller.calls, caller.cwd, caller.agent)?;
+                writeln!(f, "{:>6}  {}  {}", caller.calls, caller.cwd, caller.label())?;
             }
             writeln!(f, "  by call:")?;
             for count in &hour.by_call {
