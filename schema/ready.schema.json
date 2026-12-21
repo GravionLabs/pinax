@@ -22,6 +22,27 @@
       "items": {
         "$ref": "#/$defs/issue"
       }
+    },
+    "failed": {
+      "type": "array",
+      "description": "With --owner, the repositories that could not be refreshed or read, each answered by nothing; the others answer.",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "owner/repo"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -74,6 +95,10 @@
           "items": {
             "$ref": "#/$defs/pull_request"
           }
+        },
+        "repo": {
+          "type": "string",
+          "description": "owner/repo; only with --owner."
         }
       }
     },

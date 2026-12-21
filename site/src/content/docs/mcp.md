@@ -56,13 +56,15 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 | Tool | Arguments | Answer |
 | --- | --- | --- |
 | `list` | `state` (`open`, `closed` or `all`; default `open`), `limit` (optional) | as the command with `--json` and the same options |
-| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional) | as the command with `--json` and the same options |
-| `blocked` | | as the command with `--json` |
+| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional) | as the command with `--json` and the same options |
+| `blocked` | `owner` (optional) | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
-| `milestone` | `title` (optional) | as the command with `--json`; all milestones without `title` |
+| `milestone` | `title` (optional), `owner` (optional) | as the command with `--json`; all milestones without `title` |
 | `search` | `query` (FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20) | as `pinax search <query>` with `--json` and the same options |
 | `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional) | as `pinax prs` with `--json` and the same options |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | | as the command with `--json`, plus `as_of` |
+
+With `owner` (a name on the host of the server's repository), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`.
 
 The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.

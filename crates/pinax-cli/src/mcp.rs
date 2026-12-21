@@ -14,7 +14,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Failure, ListState, PrState, Refreshed, Repository, current, found, open, prs, refresh, search,
+    Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current, found,
+    milestone_across, milestones_across, open, prs, ready_across, refresh, search,
 };
 
 /// The protocol revisions this server speaks, the newest first.
@@ -46,6 +47,7 @@ const TOOLS: [Tool; 10] = [
         arguments: &[
             ("labeled_ready", "boolean", false),
             ("milestone", "string", false),
+            ("owner", "string", false),
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
         other: None,
@@ -53,7 +55,7 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "blocked",
         description: "Open issues with an open or unknown blocker",
-        arguments: &[],
+        arguments: &[("owner", "string", false)],
         schema: include_str!("../../../schema/blocked.schema.json"),
         other: None,
     },
@@ -75,7 +77,7 @@ const TOOLS: [Tool; 10] = [
         name: "milestone",
         description: "The fields and issues of a milestone, found by title, M<n> or version; \
                       all milestones without a title",
-        arguments: &[("title", "string", false)],
+        arguments: &[("title", "string", false), ("owner", "string", false)],
         schema: include_str!("../../../schema/milestone.schema.json"),
         other: Some(include_str!("../../../schema/milestones.schema.json")),
     },
@@ -198,6 +200,13 @@ struct ReadyArguments {
     #[serde(default)]
     labeled_ready: bool,
     milestone: Option<String>,
+    owner: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerArguments {
+    owner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +244,7 @@ fn default_search_limit() -> usize {
 #[serde(deny_unknown_fields)]
 struct Title {
     title: Option<String>,
+    owner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -275,7 +285,17 @@ impl Server {
                 |ReadyArguments {
                      labeled_ready,
                      milestone,
+                     owner,
                  }| {
+                    if let Some(owner) = owner {
+                        return value(&ready_across(
+                            &self.owner(&owner)?,
+                            self.account.as_deref(),
+                            None,
+                            labeled_ready,
+                            milestone.as_deref(),
+                        )?);
+                    }
                     let mirror = self.current()?;
                     if let Some(title) = &milestone {
                         found(mirror.milestone(title)?, || {
@@ -289,8 +309,14 @@ impl Server {
                     value(&mirror.ready(&filter)?)
                 },
             ),
-            "blocked" => arguments_of(arguments)
-                .and_then(|NoArguments {}| value(&self.current()?.blocked()?)),
+            "blocked" => arguments_of(arguments).and_then(|OwnerArguments { owner }| match owner {
+                Some(owner) => value(&blocked_across(
+                    &self.owner(&owner)?,
+                    self.account.as_deref(),
+                    None,
+                )?),
+                None => value(&self.current()?.blocked()?),
+            }),
             "show" => arguments_of(arguments).and_then(|Number { nr }| {
                 value(&found(self.current()?.show(nr)?, || {
                     format!("no issue #{nr}")
@@ -301,7 +327,14 @@ impl Server {
                     format!("no issue #{nr}")
                 })?)
             }),
-            "milestone" => arguments_of(arguments).and_then(|Title { title }| {
+            "milestone" => arguments_of(arguments).and_then(|Title { title, owner }| {
+                if let Some(owner) = owner {
+                    let (owner, account) = (self.owner(&owner)?, self.account.as_deref());
+                    return match title {
+                        Some(title) => value(&milestone_across(&owner, account, None, &title)?),
+                        None => value(&milestones_across(&owner, account, None)?),
+                    };
+                }
                 let mirror = self.current()?;
                 match title {
                     Some(title) => value(&found(mirror.milestone(&title)?, || {
@@ -319,6 +352,11 @@ impl Server {
             }),
             _ => return None,
         })
+    }
+
+    /// An owner of the host of this server's repository.
+    fn owner(&self, owner: &str) -> Result<Owner, Failure> {
+        Owner::of(self.repository.host(), owner).map_err(Failure::Usage)
     }
 
     fn open(&self) -> Result<Mirror, Failure> {
