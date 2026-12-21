@@ -320,7 +320,8 @@ fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
         return None;
     }
     let target = if view {
-        Target::PullView(selector.unwrap_or(Selector::Current))
+        // `gh pr view -R o/r` without a selector is an error of `gh`.
+        Target::PullView(selector.or(repo.is_none().then_some(Selector::Current))?)
     } else {
         Target::PullList(PullList {
             state: state.unwrap_or(PullFilter::Open),
@@ -1068,13 +1069,24 @@ mod tests {
             (&["view", "7"][..], Selector::Number(7)),
             (&["view", "#7"], Selector::Number(7)),
             (&["view", "feat/7-x"], Selector::Branch("feat/7-x")),
-            (&["view"], Selector::Current),
         ] {
             let mut args = words.to_vec();
             args.extend_from_slice(&tail);
             assert_eq!(pull_call(&args), view(selector), "{args:?}");
         }
+        // Without `-R` the current branch is the one; with it `gh` refuses.
+        assert_eq!(
+            pull_call(&["view", "--json", "title"]),
+            Some(Call {
+                target: Target::PullView(Selector::Current),
+                repo: None,
+                fields: vec!["title"],
+                jq: None,
+            })
+        );
         for args in [
+            &["view", "--json", "title", "-Ro/r"][..],
+            &["view", "--json", "title", "--repo", "o/r"],
             &["view", "7", "--json", "title", "--json", "url"][..],
             &["view", "7", "8", "--json", "title"],
             &["view", "https://github.com/o/r/pull/7", "--json", "title"],

@@ -537,6 +537,7 @@ fn marked(mirror: &Mirror) -> pinax::Result<Option<Vec<u64>>> {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "a table of the forms")]
 fn each_write_marks_the_issues_it_names() -> Outcome {
     for (args, expected) in [
         (
@@ -558,6 +559,12 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
         (&["issue", "create", "-t", "x", "-R", "o/r"], Some(vec![42])),
         (&["issue", "close", "a-branch", "-R", "o/r"], None),
         (&["pr", "merge", "12", "-sd", "-R", "github.com/o/r"], None),
+        (&["pr", "create", "--fill", "-R", "o/r"], None),
+        (&["pr", "edit", "12", "--add-label", "x", "-R", "o/r"], None),
+        (&["pr", "close", "12", "-R", "o/r"], None),
+        (&["pr", "reopen", "12", "-R", "o/r"], None),
+        (&["pr", "ready", "12", "-R", "o/r"], None),
+        (&["pr", "comment", "12", "-b", "x", "-R", "o/r"], None),
         (&["pr", "merge", "https://github.com/O/R/pull/12"], None),
         (
             &["pr", "merge", "--squash", "https://github.com/o/r/pull/12"],
@@ -1432,21 +1439,22 @@ mod issue_view {
             );
             Ok(())
         };
-        let view = ["pr", "view", "--json", "number,headRefName", "-R", "o/r"];
+        let view = ["pr", "view", "--json", "number,headRefName"];
+        let env = [("GH_REPO", "o/r")];
 
         // Not a repository, then a branch without a pull request.
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(printed(&output), ok("write ok\n"));
         assert_eq!(mirrored.outcome(), "pass");
         git(&["init", "-q", "-b", "feat/11-x"])?;
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(
             printed(&output),
             ok("{\"headRefName\":\"feat/11-x\",\"number\":11}\n")
         );
         assert_eq!(mirrored.outcome(), "mirror");
         git(&["symbolic-ref", "HEAD", "refs/heads/feat/10-x"])?;
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(
             printed(&output),
             ok("{\"headRefName\":\"feat/10-x\",\"number\":10}\n")
@@ -1457,24 +1465,24 @@ mod issue_view {
         // No such pull request, a branch that follows another one.
         git(&["symbolic-ref", "HEAD", "refs/heads/feat/99-x"])?;
         let before = mirrored.calls();
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(printed(&output), ok("write ok\n"), "no pull request");
         assert_eq!(mirrored.calls(), before + 1);
         git(&["symbolic-ref", "HEAD", "refs/heads/feat/10-x"])?;
         git(&["config", "branch.feat/10-x.merge", "refs/heads/feat/11-x"])?;
         let before = mirrored.calls();
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(printed(&output), ok("write ok\n"), "other upstream");
         assert_eq!(mirrored.calls(), before + 1);
         git(&["config", "branch.feat/10-x.merge", "refs/heads/feat/10-x"])?;
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(printed(&output).2, Some(0));
         assert_eq!(mirrored.outcome(), "mirror", "its own upstream");
         let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"];
         git(&[&commit[..], &["--allow-empty", "-m", "x"]].concat())?;
         git(&["checkout", "-q", "--detach"])?;
         let before = mirrored.calls();
-        let output = mirrored.gh(&view, &[])?;
+        let output = mirrored.gh(&view, &env)?;
         assert_eq!(printed(&output), ok("write ok\n"), "detached HEAD");
         assert_eq!(mirrored.calls(), before + 1);
         assert!(work.join(".git").exists());
@@ -1657,6 +1665,29 @@ mod issue_view {
         let output = mirrored.gh(&["pr", "list", "--json", "number", "-R", "o/other"], &[])?;
         assert_eq!(printed(&output), ok("write ok\n"));
         assert_eq!(mirrored.calls(), before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pull_request_read_right_after_a_pull_request_write_is_not_from_the_copy() -> Outcome {
+        for write in ["create", "edit", "close", "reopen", "ready", "comment"] {
+            let mirrored = Mirrored::started(true)?;
+            let read = ["pr", "view", "10", "--json", "isDraft", "-R", "o/r"];
+            let output = mirrored.gh(&read, &[])?;
+            assert_eq!(printed(&output), ok("{\"isDraft\":false}\n"), "{write}");
+            assert_eq!(mirrored.calls(), 0, "{write}");
+            let young = mirrored.fixture.requests().len();
+            mirrored.gh(&read, &[])?;
+            assert_eq!(mirrored.fixture.requests().len(), young, "{write}");
+
+            let output = mirrored.gh(&["pr", write, "10", "-R", "o/r"], &[])?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{write}");
+            // A young copy is read as it is; the write makes it refresh first.
+            let before = mirrored.fixture.requests().len();
+            let output = mirrored.gh(&read, &[])?;
+            assert_eq!(printed(&output), ok("{\"isDraft\":false}\n"), "{write}");
+            assert!(mirrored.fixture.requests().len() > before, "{write}");
+        }
         Ok(())
     }
 

@@ -61,7 +61,7 @@ The output is an array as `gh` prints it: the issues ordered by creation, the ne
 - The copy keeps no repository of a head branch, so a pull request from a fork that shares its branch name with another is not told apart: with two pull requests of one head, `gh` answers.
 - A copy that has not had a full resync since pull requests were mirrored (it is migrated, not yet read again) may lack them all: it runs `gh` until the next refresh.
 
-The copy is as young as `max-age`. A change that no `gh pr merge` made (a close, a review, a push) is seen after the next refresh; `GITHUB_QUOTA_CACHE=off` reads live. The log line of an answered call has the cache result `mirror`.
+The copy is as young as `max-age`. A change that no `gh pr` write of the wrapper made (a close on the web, a review, a push) is seen after the next refresh; `GITHUB_QUOTA_CACHE=off` reads live. The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 
@@ -80,7 +80,7 @@ The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Window
 When a call that writes issues succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
 
 - the writing `gh issue` subcommands: `create`, `edit`, `close`, `reopen`, `comment`, `delete`, `lock`, `unlock`, `pin`, `unpin`, `transfer` (also the destination repository), `develop` (not with `--list`) and `artifact create`, `edit` and `delete`
-- `gh pr merge`
+- the writing `gh pr` subcommands: `merge`, `create`, `edit`, `close`, `reopen`, `ready` and `comment` (the whole repository)
 - `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
 - `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`
 - a GraphQL mutation through `gh api graphql`, from a field, a file or stdin
