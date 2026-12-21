@@ -3,7 +3,7 @@ title: gh wrapper
 description: An optional gh wrapper that answers issue reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` is answered from the [mirror](#issue-view-from-the-mirror) when it can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror) are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
 
 ## Set up
 
@@ -37,6 +37,18 @@ First the copy is refreshed when it is older than `max-age`, as the [queries](/c
 - `author`: answered for a user or a bot, not for a mannequin or a deleted account
 
 Any other field (such as `comments`), flag (`--web`, `--comments`, `--template`), an issue the copy does not have, a failed refresh or a failed `jq` filter runs the real `gh`. The log line of an answered call has the cache result `mirror`.
+
+## Issue list from the mirror
+
+`gh issue list --json <fields>` is answered from the copy under the conditions of `issue view`, with the same fields and output per issue. The call may have these flags, each once (`--label` as often as wanted), beside `--jq` and `-R`:
+
+- `--state open|closed|all` (default `open`)
+- `--label`: every label must match; one name per flag, a comma in it runs `gh`
+- `--milestone`: a title or a number of a milestone of the copy
+- `--assignee` and `--author`: a login, not `@me` and not `app/<bot>`
+- `--limit` (default 30, at least 1)
+
+The output is an array as `gh` prints it: the issues ordered by creation, the newest first, `[]` when none match. A name that differs from a name of the copy in case only, a bot as author, a milestone the copy does not know, `--search`, `--app`, `--mention`, `--web`, `--template`, a call without `--json` and any other flag run the real `gh`. The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 
