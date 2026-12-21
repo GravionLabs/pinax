@@ -1,19 +1,22 @@
-//! Answers `gh issue view <n> --json <fields>` and `gh issue list --json
-//! <fields>` from the mirror, so the most frequent reads cost no quota. The store is refreshed by `max-age` first, as
-//! the queries of the CLI do.
+//! Answers `gh issue view <n> --json <fields>`, `gh issue list --json
+//! <fields>`, `gh pr view [<n>|<branch>] --json <fields>` and `gh pr list --json
+//! <fields>` from the mirror, so the most frequent reads cost no quota. The
+//! store is refreshed by `max-age` first, as the queries of the CLI do.
 //!
 //! Only output that is exactly that of `gh` is printed: the fields of
-//! [`FIELDS`], with the keys and values as `gh` prints them. Any other field or
-//! flag, an issue missing from the store, a detail the store lacks or a failed
-//! refresh gives no answer here, and the caller runs the real `gh`.
+//! [`FIELDS`] and [`PULL_FIELDS`], with the keys and values as `gh` prints
+//! them. Any other field or flag, an issue or pull request missing from the
+//! store, a detail the store lacks or a failed refresh gives no answer here,
+//! and the caller runs the real `gh`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::SystemTime;
 
 use super::{Gh, cache, stale};
-use crate::store::{self, Actor, Issue, Mirror, State};
+use crate::store::{self, Actor, Issue, Label, Mirror, PullRequest, PullRequestState, State};
 use crate::store::{MilestoneInfo, Snapshot};
 use crate::sync::{Api, Environment, Token, gh_token_of};
 
@@ -36,7 +39,27 @@ const FIELDS: [&str; 15] = [
     "id",
 ];
 
-/// A `gh issue view` or `gh issue list` call the mirror can answer.
+/// The fields of `gh pr view --json` and `gh pr list --json` the store holds.
+const PULL_FIELDS: [&str; 16] = [
+    "number",
+    "title",
+    "state",
+    "isDraft",
+    "headRefName",
+    "baseRefName",
+    "url",
+    "author",
+    "createdAt",
+    "updatedAt",
+    "closedAt",
+    "mergedAt",
+    "labels",
+    "reviewDecision",
+    "id",
+    "closingIssuesReferences",
+];
+
+/// A `gh issue view|list` or `gh pr view|list` call the mirror can answer.
 #[derive(Debug, PartialEq, Eq)]
 struct Call<'a> {
     target: Target<'a>,
@@ -49,6 +72,40 @@ struct Call<'a> {
 enum Target<'a> {
     View(u64),
     List(List<'a>),
+    PullView(Selector<'a>),
+    PullList(PullList<'a>),
+}
+
+/// The pull request `gh pr view` names.
+#[derive(Debug, PartialEq, Eq)]
+enum Selector<'a> {
+    Number(u64),
+    Branch(&'a str),
+    /// None: the branch that is checked out.
+    Current,
+}
+
+/// What `gh pr list` selects: the pull requests of a state with all the
+/// labels, the head and base branch and the author (and drafts only), the
+/// newest first, at most `limit`.
+#[derive(Debug, PartialEq, Eq)]
+struct PullList<'a> {
+    state: PullFilter,
+    labels: Vec<&'a str>,
+    head: Option<&'a str>,
+    base: Option<&'a str>,
+    author: Option<&'a str>,
+    draft: bool,
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullFilter {
+    Open,
+    /// Closed, and merged: `gh` lists both.
+    Closed,
+    Merged,
+    All,
 }
 
 /// What `gh issue list` selects: the issues of a state with all the labels, the
@@ -78,6 +135,13 @@ const DEFAULT_LIMIT: usize = 30;
 /// each once (`--label` as often as wanted), and every field one of
 /// [`FIELDS`].
 fn parse<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+    match args {
+        ["pr", ..] => parse_pull(args),
+        _ => parse_issue(args),
+    }
+}
+
+fn parse_issue<'a>(args: &[&'a str]) -> Option<Call<'a>> {
     let ["issue", command @ ("view" | "list"), rest @ ..] = args else {
         return None;
     };
@@ -172,6 +236,132 @@ fn parse<'a>(args: &[&'a str]) -> Option<Call<'a>> {
     })
 }
 
+/// The call, when it is `gh pr view [<n>|<branch>] --json <fields>` or `gh pr
+/// list --json <fields>` with only the filters of the list, `--jq` and `-R`
+/// beside, each once (`--label` as often as wanted), and every field one of
+/// [`PULL_FIELDS`].
+fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+    let ["pr", command @ ("view" | "list"), rest @ ..] = args else {
+        return None;
+    };
+    let view = *command == "view";
+    let (mut selector, mut repo, mut fields, mut jq) = (None, None, None, None);
+    let (mut state, mut head, mut base, mut author, mut limit) = (None, None, None, None, None);
+    let (mut draft, mut labels) = (false, Vec::new());
+    let mut rest = rest.iter().copied();
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with('-') {
+            if !view {
+                return None;
+            }
+            once(&mut selector, selector_of(arg)?)?;
+            continue;
+        }
+        let (name, attached) = split_flag(arg)?;
+        if matches!(name, "-d" | "--draft") {
+            // A switch: no value, and not `--draft=false`.
+            if view || attached.is_some() || draft {
+                return None;
+            }
+            draft = true;
+            continue;
+        }
+        let list_only = matches!(
+            name,
+            "-s" | "--state"
+                | "-H"
+                | "--head"
+                | "-B"
+                | "--base"
+                | "-l"
+                | "--label"
+                | "-A"
+                | "--author"
+                | "-L"
+                | "--limit"
+        );
+        if list_only && view {
+            return None;
+        }
+        let value = match attached {
+            Some(value) => value,
+            None => rest.next()?,
+        };
+        match name {
+            "--json" => once(&mut fields, value)?,
+            "-q" | "--jq" => once(&mut jq, value)?,
+            "-R" | "--repo" => once(&mut repo, value)?,
+            "-s" | "--state" => once(
+                &mut state,
+                match value {
+                    "open" => PullFilter::Open,
+                    "closed" => PullFilter::Closed,
+                    "merged" => PullFilter::Merged,
+                    "all" => PullFilter::All,
+                    _ => return None,
+                },
+            )?,
+            "-l" | "--label" => {
+                // A comma separates labels for `gh`; leave that to it.
+                if value.is_empty() || value.contains(',') {
+                    return None;
+                }
+                labels.push(value);
+            }
+            "-H" | "--head" => once(&mut head, branch(value)?)?,
+            "-B" | "--base" => once(&mut base, branch(value)?)?,
+            "-A" | "--author" => once(&mut author, plain(value)?)?,
+            "-L" | "--limit" => once(&mut limit, value.parse::<usize>().ok().filter(|n| *n > 0)?)?,
+            _ => return None,
+        }
+    }
+    let fields: Vec<&str> = fields?.split(',').collect();
+    if !fields.iter().all(|field| PULL_FIELDS.contains(field)) {
+        return None;
+    }
+    let target = if view {
+        // `gh pr view -R o/r` without a selector is an error of `gh`.
+        Target::PullView(selector.or(repo.is_none().then_some(Selector::Current))?)
+    } else {
+        Target::PullList(PullList {
+            state: state.unwrap_or(PullFilter::Open),
+            labels,
+            head,
+            base,
+            author,
+            draft,
+            limit: limit.unwrap_or(DEFAULT_LIMIT),
+        })
+    };
+    Some(Call {
+        target,
+        repo,
+        fields,
+        jq: match jq {
+            Some("") => return None,
+            jq => jq,
+        },
+    })
+}
+
+/// A number or `#<n>`, else a branch name; a URL and `<owner>:<branch>` are
+/// left to `gh`.
+fn selector_of(word: &str) -> Option<Selector<'_>> {
+    let number = word.strip_prefix('#').unwrap_or(word);
+    if let Ok(number) = number.parse::<u64>() {
+        return Some(Selector::Number(number));
+    }
+    if word.starts_with('#') {
+        return None;
+    }
+    branch(word).map(Selector::Branch)
+}
+
+/// A branch name: not empty, without the `<owner>:` of a fork.
+fn branch(value: &str) -> Option<&str> {
+    (!value.is_empty() && !value.contains(':')).then_some(value)
+}
+
 /// A value of a filter that names one thing: not empty, no `@me`, no `app/bot`.
 fn plain(value: &str) -> Option<&str> {
     (!value.is_empty() && !value.starts_with('@') && !value.contains('/')).then_some(value)
@@ -209,6 +399,11 @@ pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) 
         Some(filter) => Some((cache::find_jq()?, filter)),
         None => None,
     };
+    // Also before the refresh: the branch that is checked out.
+    let current = match call.target {
+        Target::PullView(Selector::Current) => Some(current_branch()?),
+        _ => None,
+    };
     let (host, owner, repo) = stale::repository(call.repo)?;
     let root = store::state_directory().ok()?;
     if !Mirror::exists_in(&root, &host, &owner, &repo) {
@@ -219,6 +414,23 @@ pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) 
     mirror.refresh_by_age_in(&environment, None, None).ok()?;
     let wants_url = call.fields.contains(&"url");
     let json = match call.target {
+        Target::PullView(selector) => {
+            let pulls = stored_pull_requests(&mirror)?;
+            let selector = match (&selector, &current) {
+                (Selector::Current, Some(branch)) => Selector::Branch(branch),
+                _ => selector,
+            };
+            render_pull(find_pull(&pulls, &selector)?, &call.fields)? + "\n"
+        }
+        Target::PullList(list) => {
+            let pulls = stored_pull_requests(&mirror)?;
+            let selected = select_pulls(&pulls, &list)?;
+            let mut objects = Vec::with_capacity(selected.len());
+            for pull in selected {
+                objects.push(render_pull(pull, &call.fields)?);
+            }
+            format!("[{}]\n", objects.join(","))
+        }
         Target::View(number) => {
             let issue = mirror.issue(number).ok()??;
             let url = if wants_url {
@@ -406,6 +618,164 @@ fn select<'a>(snapshot: &'a Snapshot, list: &List<'_>) -> Option<Vec<&'a Issue>>
     Some(selected)
 }
 
+/// Every pull request of the store. `None` for a store that has not had a full
+/// resync since pull requests were mirrored: it may lack them all.
+fn stored_pull_requests(mirror: &Mirror) -> Option<BTreeMap<u64, PullRequest>> {
+    mirror.sync_state().ok()?.last_full_resync?;
+    Some(mirror.pull_request_snapshot().ok()?.0)
+}
+
+/// The branch that is checked out, as `gh pr view` without an argument takes
+/// it. `None` when HEAD is detached or the branch follows a branch of another
+/// name, which `gh` would look up instead.
+fn current_branch() -> Option<String> {
+    let git = |args: &[&str]| {
+        let output = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some((output.status.success(), text.trim().to_owned()))
+    };
+    let (found, name) = git(&["branch", "--show-current"])?;
+    if !found || name.is_empty() {
+        return None;
+    }
+    let (configured, merge) = git(&["config", "--get", &format!("branch.{name}.merge")])?;
+    // Exit code 1: no such key.
+    if configured && merge != format!("refs/heads/{name}") {
+        return None;
+    }
+    Some(name)
+}
+
+/// The pull request `gh pr view` finds. A branch is answered only when exactly
+/// one pull request has it as head: with more, `gh` prefers an open one, and a
+/// fork or a name in another case is not told apart here.
+fn find_pull<'a>(
+    pulls: &'a BTreeMap<u64, PullRequest>,
+    selector: &Selector<'_>,
+) -> Option<&'a PullRequest> {
+    match selector {
+        Selector::Number(number) => pulls.get(number),
+        Selector::Branch(name) => {
+            if differs_in_case(name, pulls.values().map(|pull| pull.head_ref_name.as_str())) {
+                return None;
+            }
+            let mut found = pulls.values().filter(|pull| pull.head_ref_name == *name);
+            let first = found.next()?;
+            found.next().is_none().then_some(first)
+        }
+        Selector::Current => None,
+    }
+}
+
+/// The pull requests `gh pr list` prints for the call: by creation, the newest
+/// first (the higher number first within a second), at most the limit. `None`
+/// when `gh` could read a filter another way than the copy does: a name that
+/// differs from one of the copy in case only, or a bot.
+fn select_pulls<'a>(
+    pulls: &'a BTreeMap<u64, PullRequest>,
+    list: &PullList<'_>,
+) -> Option<Vec<&'a PullRequest>> {
+    let all = pulls.values();
+    for label in &list.labels {
+        let names = all
+            .clone()
+            .flat_map(|pull| pull.labels.iter().map(|label| label.name.as_str()));
+        if differs_in_case(label, names) {
+            return None;
+        }
+    }
+    if let Some(wanted) = list.head
+        && differs_in_case(wanted, all.clone().map(|pull| pull.head_ref_name.as_str()))
+    {
+        return None;
+    }
+    if let Some(wanted) = list.base
+        && differs_in_case(wanted, all.clone().map(|pull| pull.base_ref_name.as_str()))
+    {
+        return None;
+    }
+    if let Some(wanted) = list.author {
+        if differs_in_case(
+            wanted,
+            all.clone().filter_map(|pull| pull.author.as_deref()),
+        ) {
+            return None;
+        }
+        // The filter of `gh` and GitHub for a bot is not known.
+        let bot = all.clone().any(|pull| {
+            pull.author_details
+                .as_ref()
+                .is_some_and(|actor| actor.is_bot && actor.login.eq_ignore_ascii_case(wanted))
+        });
+        if bot {
+            return None;
+        }
+    }
+    let mut selected: Vec<&PullRequest> = all
+        .filter(|pull| match list.state {
+            PullFilter::Open => pull.state == PullRequestState::Open,
+            PullFilter::Closed => pull.state != PullRequestState::Open,
+            PullFilter::Merged => pull.state == PullRequestState::Merged,
+            PullFilter::All => true,
+        })
+        .filter(|pull| !list.draft || pull.is_draft)
+        .filter(|pull| {
+            list.labels
+                .iter()
+                .all(|label| pull.labels.iter().any(|have| have.name == *label))
+        })
+        .filter(|pull| list.head.is_none_or(|wanted| pull.head_ref_name == wanted))
+        .filter(|pull| list.base.is_none_or(|wanted| pull.base_ref_name == wanted))
+        .filter(|pull| {
+            list.author
+                .is_none_or(|wanted| pull.author.as_deref() == Some(wanted))
+        })
+        .collect();
+    selected.sort_by(|a, b| (&b.created_at, b.number).cmp(&(&a.created_at, a.number)));
+    selected.truncate(list.limit);
+    Some(selected)
+}
+
+/// The JSON object `gh pr view --json <fields>` prints for the pull request,
+/// without the new line: the keys sorted. `None` when the store lacks a detail
+/// of a field.
+fn render_pull(pull: &PullRequest, fields: &[&str]) -> Option<String> {
+    let mut values = BTreeMap::new();
+    for &field in fields {
+        let value = match field {
+            "number" => pull.number.to_string(),
+            "title" => string(&pull.title),
+            "state" => string(match pull.state {
+                PullRequestState::Open => "OPEN",
+                PullRequestState::Closed => "CLOSED",
+                PullRequestState::Merged => "MERGED",
+            }),
+            "isDraft" => pull.is_draft.to_string(),
+            "headRefName" => string(&pull.head_ref_name),
+            "baseRefName" => string(&pull.base_ref_name),
+            "url" => string(&pull.url),
+            "author" => actor_object(pull.author.as_deref(), pull.author_details.as_ref())?,
+            "createdAt" => string(&pull.created_at),
+            "updatedAt" => string(&pull.updated_at),
+            "closedAt" => pull.closed_at.as_deref().map_or_else(null, string),
+            "mergedAt" => pull.merged_at.as_deref().map_or_else(null, string),
+            "labels" => label_list(&pull.labels)?,
+            "reviewDecision" => string(pull.review_decision.as_deref().unwrap_or_default()),
+            "id" => string(&pull.node_id),
+            // `gh` prints the ids of the repository and its owner too, which
+            // the store does not keep: only none can be answered.
+            "closingIssuesReferences" if pull.closes.is_empty() => "[]".to_owned(),
+            _ => return None,
+        };
+        values.insert(field, value);
+    }
+    let members: Vec<String> = values
+        .iter()
+        .map(|(field, value)| format!("{}:{value}", string(field)))
+        .collect();
+    Some(format!("{{{}}}", members.join(",")))
+}
+
 /// Whether one of `names` is `wanted` in another case.
 fn differs_in_case<'a>(wanted: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
     names.any(|name| name != wanted && name.eq_ignore_ascii_case(wanted))
@@ -459,8 +829,13 @@ fn labels(issue: &Issue) -> Option<String> {
     if issue.label_details.len() != issue.labels.len() {
         return None;
     }
+    label_list(&issue.label_details)
+}
+
+/// The labels in the order of their creation, as GitHub lists them.
+fn label_list(details: &[Label]) -> Option<String> {
     let mut labels = Vec::new();
-    for label in &issue.label_details {
+    for label in details {
         let created = database_id(&label.id, "LA_", "Label")?;
         let value = object(&[
             ("id", string(&label.id)),
@@ -499,11 +874,12 @@ fn milestone(issue: &Issue) -> Option<String> {
 
 /// `gh` asks for the id and name of a user only: anything else is a bot to it.
 fn author(issue: &Issue) -> Option<String> {
-    let login = issue.author.as_deref()?;
-    let actor = issue
-        .author_details
-        .as_ref()
-        .filter(|actor| actor.login == login)?;
+    actor_object(issue.author.as_deref(), issue.author_details.as_ref())
+}
+
+fn actor_object(login: Option<&str>, details: Option<&Actor>) -> Option<String> {
+    let login = login?;
+    let actor = details.filter(|actor| actor.login == login)?;
     if actor.is_bot {
         return Some(object(&[
             ("is_bot", "true".to_owned()),
@@ -665,10 +1041,155 @@ mod tests {
             // The filters of a list are no flags of a view.
             &["issue", "view", "7", "--json", "title", "--state", "all"],
             &["issue", "view", "7", "--json", "title", "-L", "5"],
-            &["pr", "view", "7", "--json", "title"],
-            &["pr", "list", "--json", "title"],
+            &["pr", "checks", "7", "--json", "name"],
+            &["pr", "status", "--json", "title"],
         ] {
             assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    fn pull_call<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+        let mut call = vec!["pr"];
+        call.extend_from_slice(args);
+        parse(&call)
+    }
+
+    #[test]
+    fn a_pull_request_view_names_a_number_a_branch_or_the_current_one() {
+        let view = |selector: Selector<'static>| {
+            Some(Call {
+                target: Target::PullView(selector),
+                repo: Some("o/r"),
+                fields: vec!["title", "isDraft"],
+                jq: None,
+            })
+        };
+        let tail = ["--json", "title,isDraft", "-Ro/r"];
+        for (words, selector) in [
+            (&["view", "7"][..], Selector::Number(7)),
+            (&["view", "#7"], Selector::Number(7)),
+            (&["view", "feat/7-x"], Selector::Branch("feat/7-x")),
+        ] {
+            let mut args = words.to_vec();
+            args.extend_from_slice(&tail);
+            assert_eq!(pull_call(&args), view(selector), "{args:?}");
+        }
+        // Without `-R` the current branch is the one; with it `gh` refuses.
+        assert_eq!(
+            pull_call(&["view", "--json", "title"]),
+            Some(Call {
+                target: Target::PullView(Selector::Current),
+                repo: None,
+                fields: vec!["title"],
+                jq: None,
+            })
+        );
+        for args in [
+            &["view", "--json", "title", "-Ro/r"][..],
+            &["view", "--json", "title", "--repo", "o/r"],
+            &["view", "7", "--json", "title", "--json", "url"][..],
+            &["view", "7", "8", "--json", "title"],
+            &["view", "https://github.com/o/r/pull/7", "--json", "title"],
+            &["view", "fork:feat", "--json", "title"],
+            &["view", "#feat", "--json", "title"],
+            &["view", "7", "--json", "statusCheckRollup"],
+            &["view", "7", "--json", "reviews,title"],
+            &["view", "7", "--json", "files"],
+            &["view", "7", "--json", "title", "--web"],
+            &["view", "7", "--json", "title", "--comments"],
+            &["view", "7", "--json", "title", "--jq", ""],
+            &["view", "7", "--json", "title", "--state", "all"],
+            &["view", "7", "--json", "title", "-d"],
+            &["view", "7"],
+            &["view", "--json", "title", "--search", "x"],
+        ] {
+            assert_eq!(pull_call(args), None, "{args:?}");
+        }
+    }
+
+    fn pull_list<'a>(args: &[&'a str]) -> Option<PullList<'a>> {
+        let mut call = vec!["pr", "list", "--json", "title"];
+        call.extend_from_slice(args);
+        match parse(&call)?.target {
+            Target::PullList(list) => Some(list),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_pull_request_list_takes_the_filters_agents_use() {
+        assert_eq!(
+            pull_list(&[]),
+            Some(PullList {
+                state: PullFilter::Open,
+                labels: vec![],
+                head: None,
+                base: None,
+                author: None,
+                draft: false,
+                limit: 30,
+            })
+        );
+        assert_eq!(
+            pull_list(&[
+                "-s",
+                "merged",
+                "--label=a",
+                "-lb",
+                "-H",
+                "feat/x",
+                "--base=main",
+                "-A=octocat",
+                "--draft",
+                "-L",
+                "5",
+            ]),
+            Some(PullList {
+                state: PullFilter::Merged,
+                labels: vec!["a", "b"],
+                head: Some("feat/x"),
+                base: Some("main"),
+                author: Some("octocat"),
+                draft: true,
+                limit: 5,
+            })
+        );
+        assert_eq!(
+            pull_list(&["-d", "--state=closed"]).map(|list| (list.draft, list.state)),
+            Some((true, PullFilter::Closed))
+        );
+    }
+
+    #[test]
+    fn a_pull_request_list_with_any_other_flag_or_value_is_not_answered() {
+        for args in [
+            &["--search", "x"][..],
+            &["-S", "x"],
+            &["--app", "x"],
+            &["--web"],
+            &["--template", "x"],
+            &["7"],
+            &["--state", "OPEN"],
+            &["--state", "open", "--state", "closed"],
+            &["--limit", "0"],
+            &["--limit", "x"],
+            &["--limit", "1", "--limit", "2"],
+            &["--label", ""],
+            &["--label", "a,b"],
+            &["--head", "fork:feat"],
+            &["--head", ""],
+            &["--head", "a", "--head", "b"],
+            &["--base", "a", "-B", "b"],
+            &["--author", "app/renovate"],
+            &["--author", "@me"],
+            &["--draft=false"],
+            &["--draft", "--draft"],
+            &["-dl", "x"],
+            &["--assignee", "x"],
+            &["--milestone", "x"],
+            &["--label"],
+        ] {
+            assert_eq!(pull_list(args), None, "{args:?}");
         }
     }
 
@@ -677,7 +1198,7 @@ mod tests {
         call.extend_from_slice(args);
         match parse(&call)?.target {
             Target::List(list) => Some(list),
-            Target::View(_) => None,
+            Target::View(_) | Target::PullView(_) | Target::PullList(_) => None,
         }
     }
 
@@ -1057,5 +1578,234 @@ mod tests {
         }
         let list = list(&["-A", "renovate"]);
         assert_eq!(list.and_then(|list| select(&snapshot, &list)), None);
+    }
+
+    fn pull() -> PullRequest {
+        PullRequest {
+            number: 9,
+            node_id: "PR_kwDOA".to_owned(),
+            title: "feat: nine <b>".to_owned(),
+            state: PullRequestState::Merged,
+            is_draft: false,
+            head_ref_name: "feat/9-x".to_owned(),
+            base_ref_name: "main".to_owned(),
+            author: Some("octocat".to_owned()),
+            author_details: Some(Actor {
+                id: "MDQ6VXNlcjUwNDczNjU=".to_owned(),
+                login: "octocat".to_owned(),
+                name: Some("The Octocat".to_owned()),
+                is_bot: false,
+            }),
+            review_decision: None,
+            url: "https://github.com/O/R/pull/9".to_owned(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-02T00:00:00Z".to_owned(),
+            closed_at: Some("2026-12-02T00:00:00Z".to_owned()),
+            merged_at: Some("2026-12-02T00:00:00Z".to_owned()),
+            // Sorted by name; `b` was created first.
+            labels: vec![
+                Label {
+                    id: "LA_kwDOWab3T88AAAADJ7t2Bg".to_owned(),
+                    name: "a".to_owned(),
+                    color: "0e8a16".to_owned(),
+                    description: Some("first".to_owned()),
+                },
+                Label {
+                    id: "LA_kwDOWab3T88AAAADJ7t1_g".to_owned(),
+                    name: "b".to_owned(),
+                    color: "d73a4a".to_owned(),
+                    description: None,
+                },
+            ],
+            closes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn renders_a_pull_request_as_gh_prints_it() {
+        let fields = PULL_FIELDS.to_vec();
+        assert_eq!(
+            render_pull(&pull(), &fields).as_deref(),
+            Some(concat!(
+                r#"{"author":{"id":"MDQ6VXNlcjUwNDczNjU=","is_bot":false,"login":"octocat","name":"The Octocat"},"#,
+                r#""baseRefName":"main","closedAt":"2026-12-02T00:00:00Z","closingIssuesReferences":[],"#,
+                r#""createdAt":"2026-12-01T00:00:00Z","headRefName":"feat/9-x","id":"PR_kwDOA","isDraft":false,"#,
+                r#""labels":[{"id":"LA_kwDOWab3T88AAAADJ7t1_g","name":"b","description":"","color":"d73a4a"},"#,
+                r#"{"id":"LA_kwDOWab3T88AAAADJ7t2Bg","name":"a","description":"first","color":"0e8a16"}],"#,
+                r#""mergedAt":"2026-12-02T00:00:00Z","number":9,"reviewDecision":"","state":"MERGED","#,
+                r#""title":"feat: nine <b>","updatedAt":"2026-12-02T00:00:00Z","url":"https://github.com/O/R/pull/9"}"#,
+            ))
+        );
+        let mut open = pull();
+        open.state = PullRequestState::Open;
+        open.is_draft = true;
+        open.closed_at = None;
+        open.merged_at = None;
+        open.review_decision = Some("APPROVED".to_owned());
+        assert_eq!(
+            render_pull(
+                &open,
+                &["state", "isDraft", "closedAt", "mergedAt", "reviewDecision"]
+            )
+            .as_deref(),
+            Some(concat!(
+                r#"{"closedAt":null,"isDraft":true,"mergedAt":null,"#,
+                r#""reviewDecision":"APPROVED","state":"OPEN"}"#
+            ))
+        );
+        let mut closed = pull();
+        closed.state = PullRequestState::Closed;
+        assert_eq!(
+            render_pull(&closed, &["state"]).as_deref(),
+            Some(r#"{"state":"CLOSED"}"#)
+        );
+    }
+
+    #[test]
+    fn a_pull_request_detail_the_store_lacks_is_no_answer() {
+        type Lack = fn(&mut PullRequest);
+        let lacks: [(&str, Lack); 5] = [
+            ("author", |pull| pull.author_details = None),
+            ("author", |pull| pull.author = None),
+            // A mannequin is no user and no bot.
+            ("author", |pull| {
+                if let Some(actor) = &mut pull.author_details {
+                    actor.id = "MDk6TWFubmVxdWluMQ==".to_owned();
+                }
+            }),
+            ("labels", |pull| pull.labels[0].id = "x".to_owned()),
+            // `gh` prints the ids of the repository and its owner.
+            ("closingIssuesReferences", |pull| {
+                pull.closes.push(crate::store::IssueRef {
+                    repo: "r".to_owned(),
+                    number: 2,
+                });
+            }),
+        ];
+        for (field, lack) in lacks {
+            let mut lacking = pull();
+            lack(&mut lacking);
+            assert_eq!(render_pull(&lacking, &[field]), None, "{field}");
+        }
+    }
+
+    /// Pull requests 1 to 5, created on the days 1 to 4 of December 2026.
+    fn pulls() -> BTreeMap<u64, PullRequest> {
+        use PullRequestState::{Closed, Merged, Open};
+        let make = |number: u64,
+                    day: u8,
+                    state: PullRequestState,
+                    draft: bool,
+                    labels: &[&str],
+                    base: &str,
+                    author: &str| {
+            let mut pull = pull();
+            pull.number = number;
+            pull.state = state;
+            pull.is_draft = draft;
+            pull.created_at = format!("2026-12-{day:02}T00:00:00Z");
+            pull.head_ref_name = format!("feat/{number}-x");
+            pull.base_ref_name = base.to_owned();
+            pull.author = Some(author.to_owned());
+            pull.labels
+                .retain(|label| labels.contains(&label.name.as_str()));
+            pull
+        };
+        [
+            make(1, 1, Merged, false, &["a"], "main", "octocat"),
+            make(2, 3, Open, false, &["a", "b"], "main", "octocat"),
+            make(3, 3, Open, true, &["b"], "next", "mona"),
+            make(4, 2, Closed, false, &[], "next", "mona"),
+            make(5, 4, Open, true, &["a", "b"], "main", "mona"),
+        ]
+        .into_iter()
+        .map(|pull| (pull.number, pull))
+        .collect()
+    }
+
+    fn selected_pulls(args: &[&str]) -> Option<Vec<u64>> {
+        let list = pull_list(args)?;
+        let pulls = pulls();
+        let selected = select_pulls(&pulls, &list)?;
+        Some(selected.iter().map(|pull| pull.number).collect())
+    }
+
+    #[test]
+    fn pull_requests_are_selected_by_state_newest_first() {
+        // 3 and 2 were created in the same second, the higher number first.
+        assert_eq!(selected_pulls(&[]), Some(vec![5, 3, 2]));
+        // `gh` lists the merged ones as closed.
+        assert_eq!(selected_pulls(&["-s", "closed"]), Some(vec![4, 1]));
+        assert_eq!(selected_pulls(&["-s", "merged"]), Some(vec![1]));
+        assert_eq!(selected_pulls(&["-s", "all"]), Some(vec![5, 3, 2, 4, 1]));
+        assert_eq!(selected_pulls(&["-s", "all", "-L", "2"]), Some(vec![5, 3]));
+    }
+
+    #[test]
+    fn pull_requests_are_selected_by_each_filter() {
+        assert_eq!(selected_pulls(&["--draft"]), Some(vec![5, 3]));
+        assert_eq!(selected_pulls(&["-l", "a"]), Some(vec![5, 2]));
+        assert_eq!(selected_pulls(&["-l", "a", "-l", "b"]), Some(vec![5, 2]));
+        assert_eq!(
+            selected_pulls(&["-s", "all", "-l", "a"]),
+            Some(vec![5, 2, 1])
+        );
+        assert_eq!(selected_pulls(&["-l", "none"]), Some(vec![]));
+        assert_eq!(selected_pulls(&["-B", "next"]), Some(vec![3]));
+        assert_eq!(
+            selected_pulls(&["-s", "all", "-B", "next"]),
+            Some(vec![3, 4])
+        );
+        assert_eq!(selected_pulls(&["-H", "feat/2-x"]), Some(vec![2]));
+        assert_eq!(selected_pulls(&["-H", "feat/4-x"]), Some(vec![]));
+        assert_eq!(
+            selected_pulls(&["-s", "all", "-A", "mona"]),
+            Some(vec![5, 3, 4])
+        );
+        assert_eq!(
+            selected_pulls(&["-A", "mona", "-d", "-B", "main"]),
+            Some(vec![5])
+        );
+    }
+
+    #[test]
+    fn a_name_in_another_case_or_a_bot_author_is_left_to_gh() {
+        for args in [
+            &["-l", "A"][..],
+            &["-H", "FEAT/2-x"],
+            &["-B", "Main"],
+            &["-A", "Mona"],
+        ] {
+            assert_eq!(selected_pulls(args), None, "{args:?}");
+        }
+        let mut pulls = pulls();
+        if let Some(pull) = pulls.get_mut(&3) {
+            pull.author = Some("renovate".to_owned());
+            pull.author_details = Some(Actor {
+                id: "BOT_kgDOBb1Ilw".to_owned(),
+                login: "renovate".to_owned(),
+                name: None,
+                is_bot: true,
+            });
+        }
+        let list = pull_list(&["-A", "renovate"]);
+        assert_eq!(list.and_then(|list| select_pulls(&pulls, &list)), None);
+    }
+
+    #[test]
+    fn a_view_finds_a_number_or_the_only_pull_request_of_a_branch() {
+        let mut pulls = pulls();
+        let number = |selector| find_pull(&pulls, &selector).map(|pull| pull.number);
+        assert_eq!(number(Selector::Number(4)), Some(4));
+        assert_eq!(number(Selector::Number(99)), None);
+        assert_eq!(number(Selector::Branch("feat/3-x")), Some(3));
+        assert_eq!(number(Selector::Branch("feat/99-x")), None);
+        assert_eq!(number(Selector::Branch("FEAT/3-x")), None);
+        assert_eq!(number(Selector::Current), None);
+        // Two with one head: `gh` decides, an open one first.
+        if let Some(pull) = pulls.get_mut(&4) {
+            pull.head_ref_name = "feat/3-x".to_owned();
+        }
+        assert_eq!(find_pull(&pulls, &Selector::Branch("feat/3-x")), None);
     }
 }

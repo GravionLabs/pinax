@@ -2,7 +2,7 @@
 //! refresh reads them again although the copy is young.
 //!
 //! The wrapper knows these writes: the writing `gh issue` subcommands,
-//! `gh pr merge`, `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on an issue
+//! the writing `gh pr` subcommands, `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on an issue
 //! route, `gh api -X PUT` on the merge route of a pull request and GraphQL
 //! mutations through `gh api graphql`. A call whose issues it cannot name marks
 //! the whole repository. Marking never changes the call: an error goes to
@@ -37,7 +37,9 @@ pub(super) enum Write {
         linked: Vec<String>,
         destination: Option<String>,
     },
-    /// `gh pr merge`: it closes issues the call does not name.
+    /// A writing `gh pr` subcommand (`merge`, `create`, `edit`, `close`,
+    /// `reopen`, `ready`, `comment`): it changes the pull requests of the copy,
+    /// and a merge closes issues the call does not name. The whole repository.
     Merge {
         repo: Option<String>,
         pull: Option<String>,
@@ -75,10 +77,27 @@ pub(super) fn write_of(args: &[OsString]) -> Option<Write> {
                 "merge",
                 "rebase",
                 "squash",
+                "fill",
+                "fill-first",
+                "fill-verbose",
+                "draft",
+                "web",
+                "dry-run",
+                "editor",
+                "no-maintainer-edit",
+                "create-if-none",
+                "delete-last",
+                "edit-last",
+                "yes",
+                "remove-milestone",
             ];
-            let parsed = parse(rest, &booleans, &['d', 'm', 'r', 's']);
+            let parsed = parse(rest, &booleans, &['d', 'm', 'r', 's', 'f', 'w', 'e']);
             let (&command, pulls) = parsed.words.split_first()?;
-            (command == "merge" && !parsed.help).then(|| Write::Merge {
+            let writes = matches!(
+                command,
+                "merge" | "create" | "new" | "edit" | "close" | "reopen" | "ready" | "comment"
+            );
+            (writes && !parsed.help).then(|| Write::Merge {
                 repo: parsed.last(&["repo", "R"]),
                 pull: pulls.first().map(|&pull| pull.to_owned()),
             })
