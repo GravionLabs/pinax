@@ -30,7 +30,7 @@ The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, neve
 
 ## Log
 
-The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss` or `pass`). It holds no token, header or field value. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
+The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss` or `pass`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
 
 ## Writes mark the mirror stale
 

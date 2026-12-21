@@ -4,12 +4,12 @@
 //! token, method, call and cache.
 //!
 //! It holds no token, header or field value: only the command words, the API
-//! route and the kind of token. A log that cannot be written is skipped.
+//! route, the operation name of a GraphQL query and the kind of token. A log that cannot be written is skipped.
 
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +17,8 @@ use super::state_home;
 use crate::sync::rfc3339;
 
 const RETENTION: Duration = Duration::from_hours(14 * 24);
+/// The most bytes of a query file that are read for its name.
+const QUERY_LIMIT: u64 = 1 << 20;
 
 pub(super) fn directory() -> Option<PathBuf> {
     state_home().map(|state| state.join("gh-calls"))
@@ -126,12 +128,21 @@ pub(super) fn method_and_call(args: &[&str]) -> (String, String) {
     let mut method = None;
     let mut route = "";
     let mut fields = false;
+    // The `query` field: its value and whether `-F` typed it (`@file` reads).
+    let mut query: Option<(bool, &str)> = None;
+    let mut input = false;
     let mut rest = rest.iter();
     while let Some(&arg) = rest.next() {
         match arg {
             "-X" | "--method" => method = Some(rest.next().copied().unwrap_or_default()),
-            "-f" | "-F" | "--field" | "--raw-field" | "--input" => {
+            "-f" | "-F" | "--field" | "--raw-field" => {
                 fields = true;
+                let typed = matches!(arg, "-F" | "--field");
+                query = query_field(typed, rest.next().copied()).or(query);
+            }
+            "--input" => {
+                fields = true;
+                input = true;
                 rest.next();
             }
             "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--hostname" | "--cache"
@@ -140,11 +151,21 @@ pub(super) fn method_and_call(args: &[&str]) -> (String, String) {
             }
             _ if arg.starts_with("-X") => method = arg.strip_prefix("-X"),
             _ if arg.starts_with("--method=") => method = arg.strip_prefix("--method="),
-            _ if ["-f", "-F", "--field=", "--raw-field=", "--input="]
+            _ if arg.starts_with("--input=") => {
+                fields = true;
+                input = true;
+            }
+            _ if ["-f", "-F", "--field=", "--raw-field="]
                 .iter()
                 .any(|flag| arg.starts_with(flag)) =>
             {
                 fields = true;
+                let typed = arg.starts_with("-F") || arg.starts_with("--field=");
+                let value = ["--field=", "--raw-field="]
+                    .iter()
+                    .find_map(|flag| arg.strip_prefix(flag))
+                    .or_else(|| arg.get(2..).map(|v| v.strip_prefix('=').unwrap_or(v)));
+                query = query_field(typed, value).or(query);
             }
             _ if arg.starts_with('-') => {}
             _ if route.is_empty() => route = arg,
@@ -166,7 +187,234 @@ pub(super) fn method_and_call(args: &[&str]) -> (String, String) {
     } else {
         format!("api {route}")
     };
+    let name = match query {
+        Some((typed, value)) if route == "graphql" && !input => {
+            query_text(typed, value).and_then(|text| operation(&text))
+        }
+        _ => None,
+    };
+    let call = name.map_or(call.clone(), |name| format!("{call} {name}"));
     (method.to_owned(), call)
+}
+
+/// The value of a `name=value` field when it is the `query` field.
+fn query_field(typed: bool, field: Option<&str>) -> Option<(bool, &str)> {
+    let value = field?.strip_prefix("query=")?;
+    Some((typed, value))
+}
+
+/// The query text: the value, or with `-F` and `@path` the regular file. Stdin
+/// and other pipes are never read, as the call needs them.
+fn query_text(typed: bool, value: &str) -> Option<String> {
+    let Some(path) = value.strip_prefix('@').filter(|_| typed) else {
+        return Some(value.to_owned());
+    };
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(QUERY_LIMIT)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// A token of a GraphQL document that matters here; strings, numbers and
+/// comments are dropped, so no value can reach the log.
+#[derive(PartialEq)]
+enum Token<'a> {
+    Name(&'a str),
+    Punct(char),
+    Value,
+}
+
+fn tokens(text: &str) -> Vec<Token<'_>> {
+    let mut tokens = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        match c {
+            '#' => while chars.next_if(|&(_, c)| c != '\n' && c != '\r').is_some() {},
+            '"' if text[start..].starts_with("\"\"\"") => {
+                // A block string ends at an unescaped `"""`.
+                let bytes = text.as_bytes();
+                let mut at = start + 3;
+                while at < bytes.len() && !bytes[at..].starts_with(b"\"\"\"") {
+                    at += if bytes[at..].starts_with(b"\\\"\"\"") {
+                        4
+                    } else {
+                        1
+                    };
+                }
+                let end = (at + 3).min(bytes.len());
+                while chars.next_if(|&(i, _)| i < end).is_some() {}
+                tokens.push(Token::Value);
+            }
+            '"' => {
+                while let Some((_, c)) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' | '\n' | '\r' => break,
+                        _ => {}
+                    }
+                }
+                tokens.push(Token::Value);
+            }
+            c if c.is_whitespace() || c == ',' || c == '\u{feff}' => {}
+            c if c.is_ascii_alphanumeric() || c == '_' => {
+                let mut end = start + 1;
+                while let Some((i, _)) =
+                    chars.next_if(|&(_, c)| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    end = i + 1;
+                }
+                // A word that starts with a digit is a number.
+                tokens.push(if c.is_ascii_digit() {
+                    Token::Value
+                } else {
+                    Token::Name(&text[start..end])
+                });
+            }
+            c => tokens.push(Token::Punct(c)),
+        }
+    }
+    tokens
+}
+
+/// The most root fields and characters of a name that reach the log.
+const MAX_FIELDS: usize = 8;
+const MAX_NAME: usize = 64;
+
+/// The operation name of a query text, else its root fields joined by `+`
+/// (`repository.issue+rateLimit`). Only names of the document are returned.
+fn operation(text: &str) -> Option<String> {
+    let tokens = tokens(text);
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        match token {
+            Token::Name("query" | "mutation" | "subscription") => {
+                if let Some(Token::Name(name)) = tokens.get(at + 1) {
+                    return Some(name.chars().take(MAX_NAME).collect());
+                }
+                at = skip_to_selection(&tokens, at + 1);
+                return root_fields(&tokens, at);
+            }
+            Token::Punct('{') => return root_fields(&tokens, at),
+            Token::Name("fragment") => {
+                at = skip_to_selection(&tokens, at + 1);
+                at = skip_group(&tokens, at);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The index after the group that opens at `at` (`(`, `[` or `{`), or `at`
+/// when no group opens there.
+fn skip_group(tokens: &[Token], at: usize) -> usize {
+    if !matches!(tokens.get(at), Some(Token::Punct('(' | '[' | '{'))) {
+        return at;
+    }
+    let mut depth = 0_usize;
+    for (index, token) in tokens.iter().enumerate().skip(at) {
+        match token {
+            Token::Punct('(' | '[' | '{') => depth += 1,
+            Token::Punct(')' | ']' | '}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+/// The index of the `{` of the selection, after variables and directives.
+fn skip_to_selection(tokens: &[Token], mut at: usize) -> usize {
+    while at < tokens.len() && tokens[at] != Token::Punct('{') {
+        let next = skip_group(tokens, at);
+        at = if next == at { at + 1 } else { next };
+    }
+    at
+}
+
+/// The index after what follows a field: arguments, directives, selection.
+fn skip_field_tail(tokens: &[Token], mut at: usize) -> usize {
+    at = skip_group(tokens, at);
+    while tokens.get(at) == Some(&Token::Punct('@')) {
+        at += 2;
+        at = skip_group(tokens, at);
+    }
+    skip_group(tokens, at)
+}
+
+/// The name of a field at `at`, behind its alias, and the index after it.
+fn field_name<'a>(tokens: &[Token<'a>], at: usize) -> Option<(&'a str, usize)> {
+    let Some(Token::Name(first)) = tokens.get(at) else {
+        return None;
+    };
+    if tokens.get(at + 1) == Some(&Token::Punct(':')) {
+        let Some(Token::Name(name)) = tokens.get(at + 2) else {
+            return None;
+        };
+        return Some((name, at + 3));
+    }
+    Some((first, at + 1))
+}
+
+/// The root fields of the selection that opens at `at`; the first field below
+/// `repository` follows it after a dot.
+fn root_fields(tokens: &[Token], at: usize) -> Option<String> {
+    if tokens.get(at) != Some(&Token::Punct('{')) {
+        return None;
+    }
+    let mut at = at + 1;
+    let mut names: Vec<String> = Vec::new();
+    while let Some(token) = tokens.get(at) {
+        if *token == Token::Punct('}') || names.len() == MAX_FIELDS {
+            break;
+        }
+        if let Some((name, after)) = field_name(tokens, at) {
+            let mut name = name.chars().take(MAX_NAME).collect::<String>();
+            let selection = skip_group(tokens, after);
+            let mut tail = selection;
+            while tokens.get(tail) == Some(&Token::Punct('@')) {
+                tail = skip_group(tokens, tail + 2);
+            }
+            if name == "repository"
+                && tokens.get(tail) == Some(&Token::Punct('{'))
+                && let Some((nested, _)) = field_name(tokens, tail + 1)
+            {
+                name = format!(
+                    "{name}.{}",
+                    nested.chars().take(MAX_NAME).collect::<String>()
+                );
+            }
+            names.push(name);
+            at = skip_field_tail(tokens, after);
+        } else if *token == Token::Punct('.') {
+            // A spread: `...Name`, `... on Type` or `... {`.
+            while tokens.get(at) == Some(&Token::Punct('.')) {
+                at += 1;
+            }
+            if tokens.get(at) == Some(&Token::Name("on")) {
+                at += 1;
+            }
+            if matches!(tokens.get(at), Some(Token::Name(_))) {
+                at += 1;
+            }
+            at = skip_field_tail(tokens, at);
+        } else {
+            at += 1;
+        }
+    }
+    (!names.is_empty()).then(|| names.join("+"))
 }
 
 /// `$PWD` as a shell shows it, when it names the working directory.
@@ -283,5 +531,123 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    fn graphql(query: &str) -> String {
+        let args = ["api", "graphql", "-f", &format!("query={query}")];
+        method_and_call(&args).1
+    }
+
+    #[test]
+    fn a_named_query_and_a_named_mutation_log_their_operation_name() {
+        assert_eq!(
+            graphql(
+                "query Issues($n: Int!) { repository(owner: \"o\") { issue(number: $n) { id } } }"
+            ),
+            "api graphql Issues"
+        );
+        assert_eq!(
+            graphql(
+                "# note\nmutation  AddLabel($id: ID!) { addLabels(input: {}) { clientMutationId } }"
+            ),
+            "api graphql AddLabel"
+        );
+        assert_eq!(
+            graphql("fragment F on Issue { id }\nquery Later { rateLimit { cost } }"),
+            "api graphql Later"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_query_logs_its_root_fields() {
+        assert_eq!(
+            graphql(
+                "{ repository(owner: \"o\", name: \"r\") { issue(number: 5) { id } } rateLimit { cost } }"
+            ),
+            "api graphql repository.issue+rateLimit"
+        );
+        assert_eq!(graphql("query { viewer { login } }"), "api graphql viewer");
+        assert_eq!(
+            graphql("query ($n: [Int] = [1]) @dir(a: \"}\") { a: rateLimit { cost } }"),
+            "api graphql rateLimit"
+        );
+        assert_eq!(
+            graphql("{ repository(owner: \"o\") { id } }"),
+            "api graphql repository.id"
+        );
+        assert_eq!(graphql("{ ...Spread }"), "api graphql");
+    }
+
+    #[test]
+    fn a_query_argument_is_never_logged() {
+        for query in [
+            "{ repository(owner: \"secret\", name: \"x\") { issue(number: 5) { id } } }",
+            "{ search(query: \"secret } { token\", type: ISSUE) { issueCount } }",
+            "{ search(query: \"\"\"secret \\\"\"\" } \"\"\") { issueCount } }",
+            "{ node(id: \"secret\") { id } } # secret",
+            "# secret\n{ viewer { login } }",
+        ] {
+            let call = graphql(query);
+            assert!(!call.contains("secret") && !call.contains('5'), "{call}");
+            assert!(call.starts_with("api graphql"), "{call}");
+        }
+        assert_eq!(
+            graphql("{ search(query: \"secret\", type: ISSUE) { issueCount } }"),
+            "api graphql search"
+        );
+        assert_eq!(graphql("{ issue(number: 5) { id } }"), "api graphql issue");
+    }
+
+    #[test]
+    fn a_typed_query_field_reads_the_file_and_input_stays_plain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!("pinax-log-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let file = directory.join("q.graphql");
+        std::fs::write(&file, "query FromFile { rateLimit { cost } }")?;
+        let path = file.to_str().ok_or("path")?;
+        let attached = format!("query=@{path}");
+        let call = |args: &[&str]| method_and_call(args).1;
+        assert_eq!(
+            call(&["api", "graphql", "-F", &attached]),
+            "api graphql FromFile"
+        );
+        assert_eq!(
+            call(&["api", "graphql", "--field", &attached]),
+            "api graphql FromFile"
+        );
+        assert_eq!(
+            call(&["api", "graphql", &format!("--field={attached}")]),
+            "api graphql FromFile"
+        );
+        // A raw field is the literal text; a missing file and stdin name nothing.
+        assert_eq!(call(&["api", "graphql", "-f", &attached]), "api graphql");
+        assert_eq!(
+            call(&["api", "graphql", "-F", "query=@/no/such/file"]),
+            "api graphql"
+        );
+        assert_eq!(call(&["api", "graphql", "-F", "query=@-"]), "api graphql");
+        assert_eq!(call(&["api", "graphql", "--input", "-"]), "api graphql");
+        assert_eq!(
+            call(&["api", "graphql", "--input=q.json", "-f", "query={ a }"]),
+            "api graphql"
+        );
+        assert_eq!(
+            call(&[
+                "api",
+                "graphql",
+                "-f",
+                "owner=o",
+                "-fquery={ viewer { id } }"
+            ]),
+            "api graphql viewer"
+        );
+        // Only a graphql route carries a name.
+        assert_eq!(
+            call(&["api", "repos/o/r", "-f", "query={ a }"]),
+            "api repos/o/r"
+        );
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
     }
 }
