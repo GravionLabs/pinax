@@ -74,6 +74,29 @@ pub struct Calls {
     pub graphql: u64,
     pub other: u64,
     pub cache: CacheResults,
+    pub quota: Quota,
+    pub saved: Saved,
+}
+
+/// The quota the calls cost, estimated from the call log: a `hit` or `mirror`
+/// call costs nothing, any other call of a class costs 1. The real GraphQL cost
+/// of a call is not in the log, so its points are a floor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Quota {
+    /// REST requests against the core limit, search requests excluded.
+    pub rest_requests: u64,
+    /// GraphQL points, at least 1 per call (an estimate).
+    pub graphql_points: u64,
+    /// Requests against the separate search limit.
+    pub search_requests: u64,
+}
+
+/// The calls that cost no quota.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Saved {
+    pub calls: u64,
+    pub cache_hit: u64,
+    pub mirror: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -401,8 +424,59 @@ impl Calls {
                 "mirror" => calls.cache.mirror += 1,
                 _ => {}
             }
+            if matches!(entry.cache, "hit" | "mirror") {
+                continue;
+            }
+            if is_search(entry.call) {
+                calls.quota.search_requests += 1;
+                continue;
+            }
+            match Class::of(entry.call) {
+                Class::Graphql => calls.quota.graphql_points += 1,
+                Class::Rest => calls.quota.rest_requests += 1,
+                Class::Other => {}
+            }
         }
+        calls.saved = Saved {
+            calls: calls.cache.hit + calls.cache.mirror,
+            cache_hit: calls.cache.hit,
+            mirror: calls.cache.mirror,
+        };
         calls
+    }
+}
+
+/// `api search/…` and `gh search …`: GitHub counts them apart from the core limit.
+fn is_search(call: &str) -> bool {
+    let mut words = call.split(' ');
+    match (words.next(), words.next()) {
+        (Some("api"), Some(route)) => route == "search" || route.starts_with("search/"),
+        (Some("search"), _) => true,
+        _ => false,
+    }
+}
+
+impl Calls {
+    /// The two lines under the calls: the estimated quota and what was saved.
+    fn write_quota(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        let Quota {
+            rest_requests,
+            graphql_points,
+            search_requests,
+        } = self.quota;
+        let Saved {
+            calls,
+            cache_hit,
+            mirror,
+        } = self.saved;
+        writeln!(
+            f,
+            "{indent}estimated quota: REST core {rest_requests}, GraphQL points {graphql_points} (at least), search {search_requests}"
+        )?;
+        writeln!(
+            f,
+            "{indent}saved: {calls} calls (cache hit {cache_hit}, mirror {mirror})"
+        )
     }
 }
 
@@ -512,6 +586,7 @@ impl fmt::Display for Calls {
                     pass,
                     mirror,
                 },
+            ..
         } = *self;
         let plural = if total == 1 { "" } else { "s" };
         write!(
@@ -544,12 +619,16 @@ impl fmt::Display for Report {
             writeln!(f, "{} (UTC): no calls logged", self.day)?;
         } else {
             writeln!(f, "{} (UTC): {}", self.day, self.calls)?;
+            self.calls.write_quota(f, "")?;
         }
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
         }
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
+            if hour.calls.total > 0 {
+                hour.calls.write_quota(f, "  ")?;
+            }
             if hour.mirror.refreshes > 0 {
                 writeln!(f, "  {}", hour.mirror)?;
             }
