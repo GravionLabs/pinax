@@ -103,6 +103,26 @@ pub struct IssuesFilter {
     pub limit: Option<usize>,
 }
 
+/// What narrows [`Mirror::search`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchFilter {
+    pub state: StateFilter,
+    /// At most this many, the best; all without one.
+    pub limit: Option<usize>,
+}
+
+/// An issue whose text matches a search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchHit {
+    pub number: u64,
+    pub title: String,
+    pub state: State,
+    pub labels: Vec<String>,
+    /// The words around the match in the title, body or comments, the matched
+    /// ones between `**`.
+    pub snippet: String,
+}
+
 /// An issue of this repository with its links, without its body and comments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ListedIssue {
@@ -212,6 +232,39 @@ impl Mirror {
             issues.push(stores.listed(issue)?);
         }
         Ok(stores.answer(issues))
+    }
+
+    /// The issues whose title, body or comments match `query`, in FTS5 query
+    /// syntax (words, `"phrases"`, `OR`, `NOT`, prefixes `word*`), the best
+    /// match by `bm25` first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidQuery`](crate::Error::InvalidQuery) for a query that is
+    /// not valid FTS5 syntax; fails when the store cannot be read.
+    pub fn search(&self, query: &str, filter: &SearchFilter) -> Result<Answer<Vec<SearchHit>>> {
+        let state = match filter.state {
+            StateFilter::Open => Some(State::Open),
+            StateFilter::Closed => Some(State::Closed),
+            StateFilter::All => None,
+        };
+        let found = self.search_index(query, state, filter.limit)?;
+        let stores = Stores::new(self)?;
+        // An issue removed by a write in between is left out.
+        let hits = found
+            .into_iter()
+            .filter_map(|(number, snippet)| {
+                let issue = stores.own.issues.get(&number)?;
+                Some(SearchHit {
+                    number,
+                    title: issue.title.clone(),
+                    state: issue.state,
+                    labels: issue.labels.clone(),
+                    snippet,
+                })
+            })
+            .collect();
+        Ok(stores.answer(hits))
     }
 
     /// Issue `number` with its links and comments; `None` when the store has no

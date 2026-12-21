@@ -1,10 +1,11 @@
 //! A state directory, a current directory and a fake GitHub for the tests of
 //! the binary.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +17,7 @@ use crate::common::validate;
 
 pub const TOKEN: &str = "fake-token";
 const TIME: &str = "2026-12-01T00:00:00Z";
+const EDITED: &str = "2026-12-02T00:00:00Z";
 
 fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: &[u64]) -> Value {
     let list = |nodes: Vec<Value>| json!({ "nodes": nodes, "pageInfo": { "hasNextPage": false } });
@@ -50,8 +52,23 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 
 /// Issue 1 is a Feature with the sub-issues 2 and 3; 3 is blocked by 2. Issue 4
 /// is a PBI of milestone `M002 second` without the label `ready`. Issue 5 is
-/// closed, without a milestone, and was updated before the others.
-fn issues() -> Value {
+/// closed, without a milestone, and was updated before the others. An edited
+/// issue has its new body and was updated at [`EDITED`].
+fn issues(edits: &BTreeMap<u64, String>) -> Value {
+    let mut issues = original_issues();
+    for issue in issues.as_array_mut().into_iter().flatten() {
+        if let Some(body) = issue["number"]
+            .as_u64()
+            .and_then(|number| edits.get(&number))
+        {
+            issue["body"] = json!(body);
+            issue["updatedAt"] = json!(EDITED);
+        }
+    }
+    issues
+}
+
+fn original_issues() -> Value {
     let child = |mut issue: Value| {
         issue["parent"] =
             json!({ "number": 1, "repository": { "name": "r", "owner": { "login": "o" } } });
@@ -107,6 +124,15 @@ struct Log {
     writes: Vec<String>,
 }
 
+/// The new body of each issue edited on the fake GitHub, read from the file
+/// `edits.json` of the fixture root, `{"<number>": "<body>"}`, when there is one.
+fn edits(root: &Path) -> BTreeMap<u64, String> {
+    fs::read_to_string(root.join("edits.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 /// Anything but a `GET` and a GraphQL query is a write.
 fn is_write(request: &str, body: &[u8]) -> bool {
     if request.starts_with("GET ") {
@@ -118,7 +144,7 @@ fn is_write(request: &str, body: &[u8]) -> bool {
     request != "POST /graphql" || query.is_none_or(|query| !query.trim_start().starts_with("query"))
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Log>) -> std::io::Result<()> {
+fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -147,14 +173,28 @@ fn serve(stream: TcpStream, log: &Mutex<Log>) -> std::io::Result<()> {
             log.writes.push(request.to_owned());
         }
     }
+    let edits = edits(root);
 
     let answer = if !access {
         json!({ "message": "Bad credentials" })
     } else if request.starts_with("POST /graphql") {
-        json!({ "data": { "rateLimit": { "cost": 1 }, "repository": {
-            "newest": { "nodes": [{ "updatedAt": TIME }] },
-            "issues": { "nodes": issues(), "pageInfo": { "hasNextPage": false } },
-        } } })
+        let newest = if edits.is_empty() { TIME } else { EDITED };
+        let mut repository = json!({
+            "newest": { "nodes": [{ "updatedAt": newest }] },
+            "issues": { "nodes": issues(&edits), "pageInfo": { "hasNextPage": false } },
+        });
+        // The answer to the aliases `i<n>` of a query for single issues.
+        for issue in issues(&edits).as_array().into_iter().flatten() {
+            repository[format!("i{}", issue["number"])] = issue.clone();
+        }
+        json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
+    } else if request.contains("/issues?") {
+        // The issues updated since the watermark: only edited ones are newer.
+        let edited: Vec<Value> = edits
+            .keys()
+            .map(|number| json!({ "number": number, "updated_at": EDITED }))
+            .collect();
+        json!(edited)
     } else if request.contains("/issues/comments") {
         // Newest first, as GitHub answers.
         json!([comment(12, 2), comment(11, 1)])
@@ -196,11 +236,11 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
         let log = Arc::<Mutex<Log>>::default();
-        let shared = Arc::clone(&log);
+        let (shared, server_root) = (Arc::clone(&log), root.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 // A broken connection shows as a failed request in the test.
-                let _ = serve(stream, &shared);
+                let _ = serve(stream, &shared, &server_root);
             }
         });
         Ok(Self { root, url, log })

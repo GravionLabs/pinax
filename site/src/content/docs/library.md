@@ -96,6 +96,12 @@ Each `ListedIssue` has the fields of an `Issue` without body, comments and detai
 - `sub_issues_total` and `sub_issues_completed`: the sub-issues, and those known to be closed as completed (not as not planned or as a duplicate).
 - `blocked_by`: every blocker, closed ones included, as `owner/repo#n` with its `state`; `None` when the copy does not know it.
 
+## Search the text
+
+`Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
+
+The store keeps the index in step with every write and fills it when a store of an older pinax is opened.
+
 ## Refresh options
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
