@@ -162,7 +162,8 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     let first = fixture.json("refresh", &["refresh"])?;
     assert_eq!(first["outcome"], "full");
     assert_eq!(first["rest_calls"], 3);
-    assert_eq!(first["graphql_points"], 1);
+    // The issues and the pull requests, one query each.
+    assert_eq!(first["graphql_points"], 2);
 
     let status = fixture.json("status", &["status"])?;
     assert_eq!(status["repository"], "github.com/o/r");
@@ -174,7 +175,7 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     assert!(status["age_seconds"].as_u64().is_some_and(|age| age < 60));
     assert!(status["last_full_resync"].is_string());
     assert_eq!(status["last_cost"]["rest_calls"], 3);
-    assert_eq!(status["last_cost"]["graphql_points"], 1);
+    assert_eq!(status["last_cost"]["graphql_points"], 2);
 
     // Forced although the copy is new.
     assert_eq!(

@@ -182,6 +182,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         let mut repository = json!({
             "newest": { "nodes": [{ "updatedAt": newest }] },
             "issues": { "nodes": issues(&edits), "pageInfo": { "hasNextPage": false } },
+            "pullRequests": { "nodes": [], "pageInfo": { "hasNextPage": false } },
         });
         // The answer to the aliases `i<n>` of a query for single issues.
         for issue in issues(&edits).as_array().into_iter().flatten() {

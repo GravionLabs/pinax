@@ -163,6 +163,46 @@ const MIGRATIONS: &[&str] = &[
                       FROM comment c WHERE c.issue = issue.number), '')
         FROM issue;
 ",
+    "
+    -- Pull requests are kept apart from issues: no issue query reads them.
+    CREATE TABLE pull_request (
+        number          INTEGER PRIMARY KEY,
+        node_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        state           TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+        is_draft        INTEGER NOT NULL,
+        head_ref_name   TEXT NOT NULL,
+        base_ref_name   TEXT NOT NULL,
+        author          TEXT,
+        author_id       TEXT,
+        author_name     TEXT,
+        author_is_bot   INTEGER,
+        review_decision TEXT,
+        url             TEXT NOT NULL,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        closed_at       TEXT,
+        merged_at       TEXT
+    );
+    CREATE TABLE pull_request_label (
+        number      INTEGER NOT NULL REFERENCES pull_request ON DELETE CASCADE,
+        name        TEXT NOT NULL,
+        id          TEXT NOT NULL,
+        color       TEXT NOT NULL,
+        description TEXT,
+        PRIMARY KEY (number, name)
+    );
+    -- The issues a pull request closes when it is merged; the issue may be one
+    -- of another repository.
+    CREATE TABLE closes (
+        number       INTEGER NOT NULL REFERENCES pull_request ON DELETE CASCADE,
+        issue_repo   TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        PRIMARY KEY (number, issue_repo, issue_number)
+    );
+    -- The next refresh is a full resync, which reads the pull requests.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Adds the stored issues to the search index, as the last migration does; a
@@ -331,6 +371,49 @@ impl Issue {
     }
 }
 
+/// The state of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestState {
+    Open,
+    /// Closed without being merged.
+    Closed,
+    Merged,
+}
+
+/// A pull request of the repository, without its comments, reviews and checks.
+/// Timestamps are kept as GitHub sends them (RFC 3339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PullRequest {
+    pub number: u64,
+    /// The GraphQL node id.
+    pub node_id: String,
+    pub title: String,
+    pub state: PullRequestState,
+    pub is_draft: bool,
+    /// The branch the changes are on.
+    pub head_ref_name: String,
+    /// The branch it merges into.
+    pub base_ref_name: String,
+    /// `None` when GitHub names no author.
+    pub author: Option<String>,
+    /// The details of `author`, whose login it repeats; `None` without them.
+    pub author_details: Option<Actor>,
+    /// As GitHub names it: `APPROVED`, `CHANGES_REQUESTED` or
+    /// `REVIEW_REQUIRED`; `None` when no review is required.
+    pub review_decision: Option<String>,
+    pub url: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+    pub merged_at: Option<String>,
+    /// By name.
+    pub labels: Vec<Label>,
+    /// The issues it closes when merged, named as [`IssueRef::repo`] says;
+    /// sorted.
+    pub closes: Vec<IssueRef>,
+}
+
 /// A milestone of the repository, as GitHub describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MilestoneInfo {
@@ -414,11 +497,14 @@ pub(crate) struct BlockerState {
 pub(crate) struct Update {
     pub(crate) issues: Vec<Issue>,
     pub(crate) comments: Vec<Comment>,
+    /// With `replace_all` all there are, as `issues`.
+    pub(crate) pull_requests: Vec<PullRequest>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
     /// All there are: every other one is removed.
     pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
-    /// `issues` and `comments` are all there are: every other copy is removed.
+    /// `issues`, `comments` and `pull_requests` are all there are: every other
+    /// copy is removed.
     pub(crate) replace_all: bool,
     pub(crate) state: SyncState,
     pub(crate) refresh: RefreshState,
@@ -604,20 +690,11 @@ impl Mirror {
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         let transaction = self.connection.unchecked_transaction()?;
-        let issues = read_issues(&transaction, &self.repo)?;
-        let last_refresh: Option<i64> = transaction
-            .query_row(
-                "SELECT last_refresh FROM refresh_state WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
         Ok(Snapshot {
-            issues,
+            issues: read_issues(&transaction, &self.repo)?,
             blockers: read_blocker_states(&transaction)?,
             milestones: read_milestones(&transaction)?,
-            last_refresh: last_refresh.map(i64::unsigned_abs),
+            last_refresh: read_last_refresh(&transaction)?,
         })
     }
 
@@ -767,6 +844,30 @@ impl Mirror {
             .optional()?)
     }
 
+    /// The `updated_at` of the stored copy of pull request `number`.
+    pub(crate) fn pull_request_updated_at(&self, number: u64) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT updated_at FROM pull_request WHERE number = ?1",
+                [sql_number(number)?],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every stored pull request by number, and the last refresh in seconds
+    /// since the Unix epoch, as one point in time.
+    pub(crate) fn pull_request_snapshot(
+        &self,
+    ) -> Result<(BTreeMap<u64, PullRequest>, Option<u64>)> {
+        let transaction = self.connection.unchecked_transaction()?;
+        Ok((
+            read_pull_requests(&transaction)?,
+            read_last_refresh(&transaction)?,
+        ))
+    }
+
     pub(crate) fn blocker_states(&self) -> Result<BTreeMap<IssueRef, BlockerState>> {
         read_blocker_states(&self.connection)
     }
@@ -804,6 +905,8 @@ impl Mirror {
             transaction.execute("DELETE FROM comment", [])?;
             transaction.execute("DELETE FROM sub_issue WHERE parent_repo = ?1", [&repo])?;
             transaction.execute("DELETE FROM blocked_by WHERE repo = ?1", [&repo])?;
+            // The cascade removes their labels and closed issues.
+            transaction.execute("DELETE FROM pull_request", [])?;
         }
         // Before the issues: those just read name the current titles.
         if let Some(milestones) = &update.milestones {
@@ -811,6 +914,9 @@ impl Mirror {
         }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
+        }
+        for pull_request in &update.pull_requests {
+            insert_pull_request(&transaction, pull_request)?;
         }
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
@@ -1069,6 +1175,154 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
         (repo, key),
     )?;
     Ok(Some(issue))
+}
+
+/// Seconds since the Unix epoch; `None` before the first refresh.
+fn read_last_refresh(connection: &Connection) -> Result<Option<u64>> {
+    let last_refresh: Option<i64> = connection
+        .query_row(
+            "SELECT last_refresh FROM refresh_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(last_refresh.map(i64::unsigned_abs))
+}
+
+fn pull_request_state_name(state: PullRequestState) -> &'static str {
+    match state {
+        PullRequestState::Open => "open",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Merged => "merged",
+    }
+}
+
+/// Every stored pull request with its labels and closed issues, by number.
+fn read_pull_requests(connection: &Connection) -> Result<BTreeMap<u64, PullRequest>> {
+    let mut pull_requests: BTreeMap<u64, PullRequest> = connection
+        .prepare(
+            "SELECT number, node_id, title, state, is_draft, head_ref_name, base_ref_name,
+                 author, author_id, author_name, author_is_bot, review_decision, url,
+                 created_at, updated_at, closed_at, merged_at
+             FROM pull_request",
+        )?
+        .query_map([], |row| {
+            let author: Option<String> = row.get(7)?;
+            let author_details = match (&author, row.get::<_, Option<String>>(8)?) {
+                (Some(login), Some(id)) => Some(Actor {
+                    id,
+                    login: login.clone(),
+                    name: row.get(9)?,
+                    is_bot: row.get::<_, Option<bool>>(10)?.unwrap_or(false),
+                }),
+                _ => None,
+            };
+            let number = row.get::<_, i64>(0)?.unsigned_abs();
+            let pull_request = PullRequest {
+                number,
+                node_id: row.get(1)?,
+                title: row.get(2)?,
+                state: match row.get::<_, String>(3)?.as_str() {
+                    "open" => PullRequestState::Open,
+                    "merged" => PullRequestState::Merged,
+                    _ => PullRequestState::Closed,
+                },
+                is_draft: row.get(4)?,
+                head_ref_name: row.get(5)?,
+                base_ref_name: row.get(6)?,
+                author,
+                author_details,
+                review_decision: row.get(11)?,
+                url: row.get(12)?,
+                created_at: row.get(13)?,
+                updated_at: row.get(14)?,
+                closed_at: row.get(15)?,
+                merged_at: row.get(16)?,
+                labels: Vec::new(),
+                closes: Vec::new(),
+            };
+            Ok((number, pull_request))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut statement = connection.prepare(
+        "SELECT number, name, id, color, description FROM pull_request_label
+         ORDER BY number, name",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(pull_request) = pull_requests.get_mut(&row.get::<_, i64>(0)?.unsigned_abs()) {
+            pull_request.labels.push(Label {
+                name: row.get(1)?,
+                id: row.get(2)?,
+                color: row.get(3)?,
+                description: row.get(4)?,
+            });
+        }
+    }
+    let mut statement = connection
+        .prepare("SELECT number, issue_repo, issue_number FROM closes ORDER BY 1, 2, 3")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(pull_request) = pull_requests.get_mut(&row.get::<_, i64>(0)?.unsigned_abs()) {
+            pull_request.closes.push(link_from_row(row, 1)?);
+        }
+    }
+    Ok(pull_requests)
+}
+
+/// Stores `pull_request` in place of an earlier copy.
+fn insert_pull_request(transaction: &Transaction<'_>, pull_request: &PullRequest) -> Result<()> {
+    let number = sql_number(pull_request.number)?;
+    // The cascade removes the labels and closed issues of the earlier copy.
+    transaction.execute("DELETE FROM pull_request WHERE number = ?1", [number])?;
+    let author = pull_request
+        .author
+        .as_ref()
+        .and(pull_request.author_details.as_ref());
+    transaction.execute(
+        "INSERT INTO pull_request (number, node_id, title, state, is_draft, head_ref_name,
+             base_ref_name, author, author_id, author_name, author_is_bot, review_decision,
+             url, created_at, updated_at, closed_at, merged_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            number,
+            pull_request.node_id,
+            pull_request.title,
+            pull_request_state_name(pull_request.state),
+            pull_request.is_draft,
+            pull_request.head_ref_name,
+            pull_request.base_ref_name,
+            pull_request.author,
+            author.map(|author| &author.id),
+            author.and_then(|author| author.name.as_ref()),
+            author.map(|author| author.is_bot),
+            pull_request.review_decision,
+            pull_request.url,
+            pull_request.created_at,
+            pull_request.updated_at,
+            pull_request.closed_at,
+            pull_request.merged_at,
+        ],
+    )?;
+    for label in &pull_request.labels {
+        transaction.execute(
+            "INSERT OR IGNORE INTO pull_request_label (number, name, id, color, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![number, label.name, label.id, label.color, label.description],
+        )?;
+    }
+    for issue in &pull_request.closes {
+        transaction.execute(
+            "INSERT OR IGNORE INTO closes (number, issue_repo, issue_number) VALUES (?1, ?2, ?3)",
+            params![
+                number,
+                issue.repo.to_ascii_lowercase(),
+                sql_number(issue.number)?
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn read_blocker_states(connection: &Connection) -> Result<BTreeMap<IssueRef, BlockerState>> {
@@ -1537,6 +1791,7 @@ mod tests {
         Update {
             issues,
             comments,
+            pull_requests: Vec::new(),
             milestones: None,
             blockers: BTreeMap::new(),
             replace_all,

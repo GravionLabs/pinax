@@ -9,6 +9,9 @@
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
 //!
+//! The pull requests these requests list are read too, with GraphQL queries of
+//! their own; their comments are not.
+//!
 //! An event of a blocker is one of its own repository, so every refresh asks for
 //! the state of each blocker an open issue has in another repository.
 
@@ -309,11 +312,13 @@ impl Mirror {
 
         if full || !events.complete {
             let (issues, newest) = client.all_issues()?;
+            let pull_requests = client.all_pull_requests()?;
             let (comments, comments_since) = all_comments(client)?;
             refresh.comments_since = comments_since;
             let update = Update {
                 issues,
                 comments,
+                pull_requests,
                 milestones: None,
                 blockers: BTreeMap::new(),
                 replace_all: true,
@@ -328,16 +333,19 @@ impl Mirror {
             return Ok((Outcome::Full, update));
         }
 
-        let mut numbers = events.numbers;
-        let since = self.read_changed(client, &state, &mut numbers, &mut etags)?;
+        let mut changed = events.changed;
+        let since = self.read_changed(client, &state, &mut changed, &mut etags)?;
         // A marked issue is read even when neither request names it.
-        numbers.extend(&marks.numbers);
-        let numbers: Vec<u64> = numbers.into_iter().collect();
+        changed.issues.extend(&marks.numbers);
+        let numbers: Vec<u64> = changed.issues.into_iter().collect();
         let issues = client.issues(&numbers)?;
+        let numbers: Vec<u64> = changed.pull_requests.into_iter().collect();
+        let pull_requests = client.pull_requests(&numbers)?;
         let comments = read_changed_comments(client, &state, &mut refresh, &mut etags)?;
         let update = Update {
             issues,
             comments,
+            pull_requests,
             milestones: None,
             blockers: BTreeMap::new(),
             replace_all: false,
@@ -436,13 +444,13 @@ impl Mirror {
         }
     }
 
-    /// Adds the issues listed since the watermark that differ from their copy,
-    /// and returns the new watermark.
+    /// Adds the issues and pull requests listed since the watermark that differ
+    /// from their copy, and returns the new watermark.
     fn read_changed(
         &self,
         client: &mut Client<'_>,
         state: &SyncState,
-        numbers: &mut BTreeSet<u64>,
+        changed: &mut Changed,
         etags: &mut BTreeMap<String, String>,
     ) -> Result<Option<String>> {
         // Newest first: any change shows on the first page, which has the ETag.
@@ -462,14 +470,18 @@ impl Mirror {
             Page::Modified { items, etag, next } => (items, etag, next),
         };
         client.rest_of(&mut items, next)?;
-        for item in items.iter().filter(|item| !is_pull_request(item)) {
+        for item in &items {
             let (Some(number), Some(updated_at)) =
                 (item["number"].as_u64(), item["updated_at"].as_str())
             else {
                 return Err(Error::Response(format!("{url} listed an incomplete issue")));
             };
-            if self.updated_at(number)?.as_deref() != Some(updated_at) {
-                numbers.insert(number);
+            if is_pull_request(item) {
+                if self.pull_request_updated_at(number)?.as_deref() != Some(updated_at) {
+                    changed.pull_requests.insert(number);
+                }
+            } else if self.updated_at(number)?.as_deref() != Some(updated_at) {
+                changed.issues.insert(number);
             }
             if since.as_deref().is_none_or(|since| since < updated_at) {
                 since = Some(updated_at.to_owned());
@@ -502,9 +514,16 @@ impl Mirror {
     }
 }
 
+/// The numbers to read again.
+#[derive(Default)]
+struct Changed {
+    issues: BTreeSet<u64>,
+    pull_requests: BTreeSet<u64>,
+}
+
 struct Events {
-    /// The issues the new events name.
-    numbers: BTreeSet<u64>,
+    /// The issues and pull requests the new events name.
+    changed: Changed,
     last_id: Option<u64>,
     /// Whether every event since the last refresh was read.
     complete: bool,
@@ -522,7 +541,7 @@ fn read_events(
     let url = client.repository_url("issues/events?per_page=100");
     let stored = state.etags.get(&url);
     let mut events = Events {
-        numbers: BTreeSet::new(),
+        changed: Changed::default(),
         last_id,
         complete: true,
     };
@@ -549,9 +568,12 @@ fn read_events(
             }
             events.last_id = events.last_id.max(Some(id));
             let issue = &event["issue"];
-            if !is_pull_request(issue) {
-                events.numbers.extend(issue["number"].as_u64());
-            }
+            let numbers = if is_pull_request(issue) {
+                &mut events.changed.pull_requests
+            } else {
+                &mut events.changed.issues
+            };
+            numbers.extend(issue["number"].as_u64());
         }
         match next {
             Some(next) if !reached && !full && count < EVENT_PAGES => {

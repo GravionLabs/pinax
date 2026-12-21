@@ -10,6 +10,7 @@
 //! unknown, and an unknown blocker counts as open.
 
 mod milestone;
+mod pull_request;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
+
+pub use pull_request::{PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{Comment, Issue, IssueRef, MilestoneInfo, Mirror, Result, Snapshot, State};
 use crate::sync::rfc3339;
