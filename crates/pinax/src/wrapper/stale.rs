@@ -179,7 +179,9 @@ fn api_write(args: &[&str], rest: &[&str]) -> Option<Write> {
             }
         })
         .map(str::to_owned);
-    if route.trim_start_matches('/') == "graphql" {
+    // The call of a GraphQL query carries its operation name after the route.
+    let graphql_route = route.split(' ').next().unwrap_or(route);
+    if graphql_route.trim_start_matches('/') == "graphql" {
         return graphql(rest, hostname);
     }
     let is = |name: &str| method.eq_ignore_ascii_case(name);

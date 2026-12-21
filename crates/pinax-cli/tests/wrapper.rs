@@ -377,6 +377,25 @@ fn stdin_stderr_and_the_exit_code_are_those_of_gh() -> Outcome {
 }
 
 #[test]
+fn a_graphql_call_is_logged_with_its_operation_name_and_no_argument() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.gh(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query={ search(query: \"secret\") { issueCount } }",
+        ],
+        &[],
+    )?;
+    let log = sandbox.log();
+    let line = log.last().ok_or("no log line")?;
+    assert_eq!(line[7..9], ["POST", "api graphql search"]);
+    assert!(!log.concat().concat().contains("secret"));
+    Ok(())
+}
+
+#[test]
 fn the_cache_can_be_turned_off_and_an_http_error_is_that_of_gh() -> Outcome {
     let sandbox = Sandbox::new()?;
     let args = ["api", "repos/o/r/milestones"];
