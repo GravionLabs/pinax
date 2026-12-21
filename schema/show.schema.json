@@ -273,6 +273,13 @@
               }
             }
           }
+        },
+        "pull_requests": {
+          "description": "The open pull requests that close the issue, by number; left out when there are none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pull_request"
+          }
         }
       }
     }
@@ -321,6 +328,32 @@
         "number": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "pull_request": {
+      "type": "object",
+      "description": "An open pull request that closes the issue.",
+      "required": [
+        "number",
+        "title",
+        "is_draft",
+        "head_ref_name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "title": {
+          "type": "string"
+        },
+        "is_draft": {
+          "type": "boolean"
+        },
+        "head_ref_name": {
+          "type": "string"
         }
       }
     }

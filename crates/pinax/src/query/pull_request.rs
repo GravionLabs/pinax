@@ -2,9 +2,22 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
 use super::Answer;
 use crate::store::{Mirror, PullRequest, PullRequestState, Result};
 use crate::sync::rfc3339;
+
+/// An open pull request that closes an issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClosingPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub is_draft: bool,
+    pub head_ref_name: String,
+}
 
 /// Which pull requests [`Mirror::pull_requests`] lists by their state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,6 +76,33 @@ impl Mirror {
     pub fn pull_request(&self, number: u64) -> Result<Answer<Option<PullRequest>>> {
         let (mut pull_requests, last_refresh) = self.pull_request_snapshot()?;
         Ok(answer(last_refresh, pull_requests.remove(&number)))
+    }
+}
+
+impl Mirror {
+    /// The open pull requests that close an issue of this repository, by issue
+    /// number, each list by pull request number.
+    pub(super) fn closing_pull_requests(&self) -> Result<BTreeMap<u64, Vec<ClosingPullRequest>>> {
+        let (pull_requests, _) = self.pull_request_snapshot()?;
+        let repository = self.names().2;
+        let mut closing: BTreeMap<u64, Vec<ClosingPullRequest>> = BTreeMap::new();
+        for pull_request in pull_requests.values() {
+            if pull_request.state != PullRequestState::Open {
+                continue;
+            }
+            for issue in pull_request.closes.iter().filter(|c| c.repo == repository) {
+                closing
+                    .entry(issue.number)
+                    .or_default()
+                    .push(ClosingPullRequest {
+                        number: pull_request.number,
+                        title: pull_request.title.clone(),
+                        is_draft: pull_request.is_draft,
+                        head_ref_name: pull_request.head_ref_name.clone(),
+                    });
+            }
+        }
+        Ok(closing)
     }
 }
 

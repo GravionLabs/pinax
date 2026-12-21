@@ -127,7 +127,8 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "refresh",
             "status",
             "list",
-            "search"
+            "search",
+            "prs"
         ]
     );
 
@@ -165,6 +166,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[6]["repository"], "github.com/o/r");
     assert_eq!(answers[7]["result"][0]["number"], 4);
     assert_eq!(answers[8]["result"][0]["number"], 2);
+    assert_eq!(answers[9]["result"][0]["number"], 10);
 
     assert!(!fixture.requests().is_empty());
     assert_eq!(fixture.writes(), Vec::<String>::new());
@@ -265,6 +267,63 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
         let result = server.call("list", &arguments)?;
         assert_eq!(result["isError"], true, "{arguments}");
     }
+    Ok(())
+}
+
+#[test]
+fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let prs = tools
+        .iter()
+        .find(|tool| tool["name"] == "prs")
+        .ok_or("no prs")?;
+    let properties = &prs["inputSchema"]["properties"];
+    assert_eq!(
+        properties["state"]["enum"],
+        json!(["open", "closed", "merged", "all"])
+    );
+    assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(prs["inputSchema"]["required"], json!([]));
+
+    for (arguments, options) in [
+        (json!({}), &[][..]),
+        (json!({ "state": "closed" }), &["--state", "closed"]),
+        (json!({ "state": "merged" }), &["--state", "merged"]),
+        (
+            json!({ "state": "all", "limit": 3 }),
+            &["--state", "all", "--limit", "3"],
+        ),
+    ] {
+        let result = server.call("prs", &arguments)?;
+        check(&result["structuredContent"], &prs["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["prs", "--repo", "o/r", "--json"])
+            .args(options)
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{arguments}"
+        );
+    }
+    let merged = server.call("prs", &json!({ "state": "merged" }))?;
+    assert_eq!(merged["structuredContent"]["result"][0]["number"], 12);
+
+    for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
+        let result = server.call("prs", &arguments)?;
+        assert_eq!(result["isError"], true, "{arguments}");
+    }
+
+    let shown = server.call("show", &json!({ "nr": 2 }))?;
+    assert_eq!(
+        shown["structuredContent"]["result"]["pull_requests"][0]["number"],
+        10
+    );
     Ok(())
 }
 
