@@ -964,8 +964,14 @@ mod issue_view {
             let fake_gh = format!("fake_gh{}", std::env::consts::EXE_SUFFIX);
             link(&examples.join(fake_gh), &fake.join(GH))?;
             let jq = which(if cfg!(windows) { "jq.exe" } else { "jq" });
-            let directories = std::iter::once(fake.clone())
-                .chain(jq.and_then(|jq| Some(jq.parent()?.to_owned())));
+            // `git` too: `gh pr view` without a number asks it for the branch.
+            let git = which(if cfg!(windows) { "git.exe" } else { "git" });
+            let directories = std::iter::once(fake.clone()).chain(
+                [jq, git]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|program| Some(program.parent()?.to_owned())),
+            );
             let path = std::env::join_paths(directories)?;
             let without_jq = std::env::join_paths([fake])?;
             // The first refresh, as `pinax init` makes it.
