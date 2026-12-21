@@ -570,7 +570,7 @@ impl Write {
 }
 
 /// Host, owner and repository.
-type Repository = (String, String, String);
+pub(crate) type Repository = (String, String, String);
 type Targets = BTreeMap<Repository, Option<BTreeSet<u64>>>;
 
 /// Adds an issue, or with `None` the whole repository.
@@ -632,7 +632,7 @@ fn variable(name: &str) -> Option<String> {
 }
 
 /// The repository of a command: `-R`, else `GH_REPO`, else a git remote.
-fn repository(named: Option<&str>) -> Option<Repository> {
+pub(crate) fn repository(named: Option<&str>) -> Option<Repository> {
     match named.map(str::to_owned).or_else(|| variable("GH_REPO")) {
         Some(name) => named_repository(&name),
         None => remote_repository(),

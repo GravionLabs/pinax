@@ -1,12 +1,15 @@
-//! The `gh` wrapper: `pinax gh …` logs one line per call, revalidates plain
-//! REST reads with an `ETag` cache (a `304` costs no quota) and runs every other
-//! call of the real `gh` unchanged.
+//! The `gh` wrapper: `pinax gh …` logs one line per call, answers
+//! `gh issue view --json` from the mirror when it can do so exactly, revalidates
+//! plain REST reads with an `ETag` cache (a `304` costs no quota) and runs every
+//! other call of the real `gh` unchanged.
 //!
-//! It never chooses an account and never sends a token itself: `gh` does both.
-//! Every read asks GitHub, so the cache never answers on its own.
+//! It never chooses an account and never sends a token itself: `gh` does both,
+//! and the refresh of the mirror takes its token from `gh`. Every cached read
+//! asks GitHub, so the cache never answers on its own.
 
 mod cache;
 mod log;
+mod mirror;
 mod setup;
 mod stale;
 
@@ -16,6 +19,8 @@ use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::sync::{Environment, System};
 
 pub use setup::{default_directory, is_installed, remove, setup, status};
 
@@ -49,9 +54,17 @@ const GH: &str = if cfg!(windows) { "gh.exe" } else { "gh" };
 
 /// Runs one `gh` call and returns its exit code. A write of issues is awaited,
 /// and marks them stale in the store when it succeeded. On Unix any other call
-/// that is not answered from the cache replaces this process with the real `gh`.
+/// that is not answered from the mirror or the cache replaces this process with
+/// the real `gh`.
 #[must_use]
 pub fn run(args: &[OsString]) -> i32 {
+    run_in(args, &System)
+}
+
+/// Like [`run`], with the refresh of the mirror in `environment`; the token
+/// comes from the real `gh` all the same.
+#[must_use]
+pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     let path = env::var_os("PATH").unwrap_or_default();
     let mut skip: Vec<PathBuf> = if reentered() {
         env::var_os(SKIP).map_or_else(Vec::new, |value| env::split_paths(&value).collect())
@@ -77,6 +90,15 @@ pub fn run(args: &[OsString]) -> i32 {
         path: real,
         skip: env::join_paths(&skip).unwrap_or_default(),
     };
+    if let Some(stdout) = mirror::answer(&gh, args, environment) {
+        if let Some(line) = &line {
+            log::append(line, "mirror");
+        }
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&stdout);
+        let _ = out.flush();
+        return 0;
+    }
     if let Some(answer) = cache::answer(&gh, args) {
         if let Some(line) = &line {
             log::append(line, if answer.hit { "hit" } else { "miss" });

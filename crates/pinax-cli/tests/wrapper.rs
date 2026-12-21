@@ -1,5 +1,8 @@
 //! `pinax gh` with a fake real `gh` and a fake server: the cases of the
-//! `github-quota` wrapper.
+//! `github-quota` wrapper, and `gh issue view` answered from the mirror.
+
+mod common;
+mod fixture;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -856,6 +859,308 @@ fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
     assert_eq!(errors.lines().count(), 5, "{errors}");
     assert!(errors.contains("github.com/o/r"), "{errors}");
     Ok(())
+}
+
+/// `gh issue view` against a mirror of `o/r` that a refresh from the fake
+/// GitHub of [`fixture`] made, with issue 7 and its details written beside.
+mod issue_view {
+    use pinax::{Actor, Issue, IssueMilestone, Label, State};
+    use serde_json::Value;
+
+    use super::fixture::{Fixture, check};
+    use super::*;
+
+    /// Issue 7 in `--json title,labels`: the labels in the order they were
+    /// created, not by name.
+    const TITLE_AND_LABELS: &str = concat!(
+        r#"{"labels":[{"id":"LA_kwDOWab3T88AAAADJ7t1_g","name":"ready","description":"Accepted for unattended work","color":"0e8a16"},"#,
+        r#"{"id":"LA_kwDOWab3T88AAAADJ7t2Bg","name":"bug","description":"","color":"d73a4a"}],"#,
+        r#""title":"[PBI] seven <b> & co"}"#,
+        "\n"
+    );
+
+    struct Mirrored {
+        fixture: Fixture,
+        /// The fake `gh`, and `jq` when the machine has it.
+        path: OsString,
+        /// The fake `gh` alone.
+        without_jq: OsString,
+    }
+
+    fn seven() -> Issue {
+        Issue {
+            number: 7,
+            title: "[PBI] seven <b> & co".to_owned(),
+            body: "line\r\nnext \u{2028}".to_owned(),
+            author: Some("octocat".to_owned()),
+            state: State::Closed,
+            state_reason: Some("completed".to_owned()),
+            milestone: Some("M001 first".to_owned()),
+            labels: vec!["bug".to_owned(), "ready".to_owned()],
+            assignees: vec!["hubot".to_owned()],
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-02T00:00:00Z".to_owned(),
+            closed_at: Some("2026-12-02T00:00:00Z".to_owned()),
+            parent: None,
+            sub_issues: Vec::new(),
+            blocked_by: Vec::new(),
+            node_id: Some("I_kwDOWab3T88AAAABqiNVFw".to_owned()),
+            author_details: Some(Actor {
+                id: "MDQ6VXNlcjU4MzIzMQ==".to_owned(),
+                login: "octocat".to_owned(),
+                name: Some("The Octocat".to_owned()),
+                is_bot: false,
+            }),
+            milestone_details: Some(IssueMilestone {
+                number: 1,
+                title: "M001 first".to_owned(),
+                description: None,
+                due_on: None,
+            }),
+            label_details: vec![
+                Label {
+                    id: "LA_kwDOWab3T88AAAADJ7t2Bg".to_owned(),
+                    name: "bug".to_owned(),
+                    color: "d73a4a".to_owned(),
+                    description: None,
+                },
+                Label {
+                    id: "LA_kwDOWab3T88AAAADJ7t1_g".to_owned(),
+                    name: "ready".to_owned(),
+                    color: "0e8a16".to_owned(),
+                    description: Some("Accepted for unattended work".to_owned()),
+                },
+            ],
+            assignee_details: vec![Actor {
+                id: "MDQ6VXNlcjQ4MDkzOA==".to_owned(),
+                login: "hubot".to_owned(),
+                name: None,
+                is_bot: false,
+            }],
+        }
+    }
+
+    impl Mirrored {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            let fixture = Fixture::new()?;
+            let fake = fixture.root.join("fake");
+            fs::create_dir_all(&fake)?;
+            let examples = Path::new(PINAX).with_file_name("examples");
+            let fake_gh = format!("fake_gh{}", std::env::consts::EXE_SUFFIX);
+            link(&examples.join(fake_gh), &fake.join(GH))?;
+            let jq = which(if cfg!(windows) { "jq.exe" } else { "jq" });
+            let directories = std::iter::once(fake.clone())
+                .chain(jq.and_then(|jq| Some(jq.parent()?.to_owned())));
+            let path = std::env::join_paths(directories)?;
+            let without_jq = std::env::join_paths([fake])?;
+            // The first refresh, as `pinax init` makes it.
+            let refresh = fixture
+                .command(PINAX)
+                .args(["refresh", "--repo", "o/r"])
+                .output()?;
+            assert_eq!(refresh.status.code(), Some(0), "{:?}", printed(&refresh));
+            let root = fixture.root.join("pinax");
+            Mirror::open_in(&root, "github.com", "o", "r")?.write_issue(&seven())?;
+            Ok(Self {
+                fixture,
+                path,
+                without_jq,
+            })
+        }
+
+        fn gh(&self, args: &[&str], variables: &[(&str, &str)]) -> std::io::Result<Output> {
+            let mut command = self.fixture.command(PINAX);
+            for name in [
+                "GH_HOST",
+                "GH_FORCE_TTY",
+                "GITHUB_QUOTA_CACHE",
+                "PINAX_GH_PID",
+                "PINAX_GH_SKIP",
+                "GH_REPO",
+            ] {
+                command.env_remove(name);
+            }
+            command
+                .arg("gh")
+                .args(args)
+                .env("PATH", &self.path)
+                .env("FAKE_GH_CALLS", self.fixture.root.join("calls"))
+                .envs(variables.iter().copied())
+                .output()
+        }
+
+        /// The calls the fake `gh` got.
+        fn calls(&self) -> usize {
+            fs::read_to_string(self.fixture.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+
+        fn outcome(&self) -> String {
+            let day = fs::read_dir(self.fixture.root.join("gh-calls"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|day| day.path().extension().is_some_and(|kind| kind == "tsv"));
+            let text = day
+                .map(|day| fs::read_to_string(day.path()).unwrap_or_default())
+                .unwrap_or_default();
+            let last = text.lines().last().unwrap_or_default();
+            last.rsplit('\t').next().unwrap_or_default().to_owned()
+        }
+    }
+
+    #[test]
+    fn the_mirror_answers_without_gh_and_logs_mirror() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let output = mirrored.gh(
+            &["issue", "view", "7", "--json", "title,labels", "-R", "o/r"],
+            &[],
+        )?;
+        assert_eq!(printed(&output), ok(TITLE_AND_LABELS));
+        assert_eq!(mirrored.calls(), 0);
+        assert_eq!(mirrored.outcome(), "mirror");
+        assert_eq!(mirrored.fixture.writes(), Vec::<String>::new());
+
+        let report = mirrored
+            .fixture
+            .command(PINAX)
+            .args(["report", "--json"])
+            .output()?;
+        let report: Value = serde_json::from_slice(&report.stdout)?;
+        check(
+            &report,
+            &serde_json::from_str(include_str!("../../../schema/report.schema.json"))?,
+        )?;
+        assert_eq!(report["calls"]["cache"]["mirror"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn every_supported_field_is_printed_as_gh_prints_it() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let fields = "number,title,body,state,stateReason,closed,url,createdAt,updatedAt,\
+                      closedAt,labels,milestone,author,assignees,id";
+        let output = mirrored.gh(
+            &["issue", "view", "#7", "--json", fields],
+            &[("GH_REPO", "o/r")],
+        )?;
+        let expected = concat!(
+            r#"{"assignees":[{"id":"MDQ6VXNlcjQ4MDkzOA==","login":"hubot","name":"","databaseId":480938}],"#,
+            r#""author":{"id":"MDQ6VXNlcjU4MzIzMQ==","is_bot":false,"login":"octocat","name":"The Octocat"},"#,
+            r#""body":"line\r\nnext \u2028","closed":true,"closedAt":"2026-12-02T00:00:00Z","#,
+            r#""createdAt":"2026-12-01T00:00:00Z","id":"I_kwDOWab3T88AAAABqiNVFw","#,
+            r#""labels":[{"id":"LA_kwDOWab3T88AAAADJ7t1_g","name":"ready","description":"Accepted for unattended work","color":"0e8a16"},"#,
+            r#"{"id":"LA_kwDOWab3T88AAAADJ7t2Bg","name":"bug","description":"","color":"d73a4a"}],"#,
+            r#""milestone":{"number":1,"title":"M001 first","description":"","dueOn":null},"#,
+            r#""number":7,"state":"CLOSED","stateReason":"COMPLETED","#,
+            r#""title":"[PBI] seven <b> & co","updatedAt":"2026-12-02T00:00:00Z","#,
+            r#""url":"https://github.com/o/r/issues/7"}"#,
+            "\n"
+        );
+        assert_eq!(printed(&output), ok(expected));
+        assert_eq!(mirrored.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn jq_is_applied_as_gh_applies_it() -> Outcome {
+        if which(if cfg!(windows) { "jq.exe" } else { "jq" }).is_none() {
+            eprintln!("skipped: no jq");
+            return Ok(());
+        }
+        let mirrored = Mirrored::new()?;
+        for (filter, expected) in [
+            (".labels[].name", "ready\nbug\n"),
+            (".title", "[PBI] seven <b> & co\n"),
+            (
+                ".labels[1]",
+                "{\"color\":\"d73a4a\",\"description\":\"\",\"id\":\"LA_kwDOWab3T88AAAADJ7t2Bg\",\"name\":\"bug\"}\n",
+            ),
+        ] {
+            let args = [
+                "issue",
+                "view",
+                "7",
+                "--json",
+                "title,labels",
+                "-R",
+                "o/r",
+                "--jq",
+                filter,
+            ];
+            let output = mirrored.gh(&args, &[])?;
+            assert_eq!(printed(&output), ok(expected), "{filter}");
+            assert_eq!(mirrored.outcome(), "mirror");
+        }
+        assert_eq!(mirrored.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_mirror_cannot_answer_goes_to_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let view = ["issue", "view", "7", "--json", "title,labels", "-R", "o/r"];
+        let without_jq = mirrored.without_jq.to_str().ok_or("PATH is not UTF-8")?;
+        for (args, variables) in [
+            (
+                &[
+                    "issue",
+                    "view",
+                    "7",
+                    "--json",
+                    "title,comments",
+                    "-R",
+                    "o/r",
+                ][..],
+                &[][..],
+            ),
+            (&["issue", "view", "7", "--web", "-R", "o/r"], &[]),
+            (&["issue", "view", "7", "-R", "o/r"], &[]),
+            (&view, &[("GH_FORCE_TTY", "1")]),
+            (&view, &[("GITHUB_QUOTA_CACHE", "off")]),
+            // No mirror of the repository, no such issue in it.
+            (
+                &["issue", "view", "7", "--json", "title", "-R", "o/other"],
+                &[],
+            ),
+            (
+                &["issue", "view", "99", "--json", "title", "-R", "o/r"],
+                &[],
+            ),
+            (
+                &[
+                    "issue", "view", "7", "--json", "title", "-R", "o/r", "-q", ".title",
+                ],
+                &[("PATH", without_jq)],
+            ),
+        ] {
+            let before = mirrored.calls();
+            let output = mirrored.gh(args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(mirrored.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(mirrored.outcome(), "pass", "{args:?} {variables:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_mirror_is_refreshed_by_max_age_first() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let view = ["issue", "view", "7", "--json", "title,labels", "-R", "o/r"];
+        let requests = mirrored.fixture.requests().len();
+        mirrored.gh(&view, &[])?;
+        assert_eq!(mirrored.fixture.requests().len(), requests, "young enough");
+
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        let output = mirrored.gh(&view, &[])?;
+        assert_eq!(printed(&output), ok(TITLE_AND_LABELS));
+        assert!(mirrored.fixture.requests().len() > requests);
+        assert_eq!(mirrored.calls(), 0);
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

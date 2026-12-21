@@ -61,7 +61,7 @@ fn is_gh(program: &Path) -> bool {
 
 /// The exit code of `gh` may be any number, which `ExitCode` cannot hold.
 fn run_gh(args: &[OsString]) -> ! {
-    std::process::exit(wrapper::run(args))
+    std::process::exit(wrapper::run_in(args, &mirror::Process))
 }
 
 fn usage() -> ExitCode {

@@ -30,12 +30,16 @@
         "other": { "$ref": "#/$defs/count" },
         "cache": {
           "type": "object",
-          "required": ["hit", "miss", "pass"],
+          "required": ["hit", "miss", "pass", "mirror"],
           "additionalProperties": false,
           "properties": {
             "hit": { "$ref": "#/$defs/count" },
             "miss": { "$ref": "#/$defs/count" },
-            "pass": { "$ref": "#/$defs/count" }
+            "pass": { "$ref": "#/$defs/count" },
+            "mirror": {
+              "$ref": "#/$defs/count",
+              "description": "Answered from the mirror, without asking GitHub."
+            }
           }
         }
       }

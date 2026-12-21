@@ -81,6 +81,8 @@ pub struct CacheResults {
     pub hit: u64,
     pub miss: u64,
     pub pass: u64,
+    /// Answered from the mirror, without asking GitHub.
+    pub mirror: u64,
 }
 
 /// What the refreshes of the mirror used.
@@ -396,6 +398,7 @@ impl Calls {
                 "hit" => calls.cache.hit += 1,
                 "miss" => calls.cache.miss += 1,
                 "pass" => calls.cache.pass += 1,
+                "mirror" => calls.cache.mirror += 1,
                 _ => {}
             }
         }
@@ -502,15 +505,24 @@ impl fmt::Display for Calls {
             rest,
             graphql,
             other,
-            cache: CacheResults { hit, miss, pass },
+            cache:
+                CacheResults {
+                    hit,
+                    miss,
+                    pass,
+                    mirror,
+                },
         } = *self;
         let plural = if total == 1 { "" } else { "s" };
         write!(
             f,
             "{total} call{plural}: REST {rest}, GraphQL {graphql}, other {other}"
         )?;
-        if hit + miss + pass > 0 {
+        if hit + miss + pass + mirror > 0 {
             write!(f, "; cache: hit {hit}, miss {miss}, pass {pass}")?;
+            if mirror > 0 {
+                write!(f, ", mirror {mirror}")?;
+            }
         }
         Ok(())
     }

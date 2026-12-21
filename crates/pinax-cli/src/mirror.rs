@@ -3,7 +3,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::process::{Command, ExitCode};
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pinax::sync::{Api, Environment, System, Token};
@@ -367,25 +366,15 @@ pub(crate) fn refresh(
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
-/// N of the ADR, when nobody names another one.
-const DEFAULT_MAX_AGE: u64 = 30;
-
 /// The store, refreshed first when it is older than `--max-age`.
 pub(crate) fn current(
     mut mirror: Mirror,
     account: Option<String>,
     max_age: Option<u64>,
 ) -> Result<Mirror, Failure> {
-    let max_age = match max_age {
-        Some(seconds) => seconds,
-        None => config::max_age()?.unwrap_or(DEFAULT_MAX_AGE),
-    };
-    let options = RefreshOptions {
-        account,
-        min_age: Duration::from_secs(max_age),
-        ..RefreshOptions::default()
-    };
-    refresh(&mut mirror, &options)?;
+    mirror
+        .refresh_by_age_in(&Process, account, max_age)
+        .map_err(|error| Failure::Error(error.to_string()))?;
     Ok(mirror)
 }
 

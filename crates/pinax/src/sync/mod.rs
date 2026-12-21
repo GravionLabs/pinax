@@ -24,6 +24,7 @@ use std::{fmt, io};
 
 use serde_json::Value;
 
+pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
@@ -164,6 +165,63 @@ impl From<store::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// N of the ADR, in seconds, when neither the caller nor the configuration file
+/// names another one.
+pub const DEFAULT_MAX_AGE: u64 = 30;
+
+/// `max-age` of the configuration file of `environment`; `None` without a file
+/// or without the setting.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or holds no number of seconds.
+pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> {
+    let Some(path) = environment.config_file() else {
+        return Ok(None);
+    };
+    let invalid = |error: crate::config::Error| Error::Config {
+        path: path.clone(),
+        reason: match error {
+            crate::config::Error::File { reason, .. } => reason,
+            other => other.to_string(),
+        },
+    };
+    let setting = crate::config::Config::load(&path)
+        .and_then(|config| config.get(&crate::config::Key::MaxAge))
+        .map_err(invalid)?;
+    Ok(match setting {
+        Some(crate::config::Setting::Seconds(seconds)) => Some(seconds),
+        _ => None,
+    })
+}
+
+impl Mirror {
+    /// Refreshes the store when it is older than `max_age` seconds, else than
+    /// `max-age` of the configuration file, else than [`DEFAULT_MAX_AGE`]; a
+    /// store with issues marked stale is refreshed at any age.
+    ///
+    /// # Errors
+    ///
+    /// See [`configured_max_age`] and [`Mirror::refresh`].
+    pub fn refresh_by_age_in(
+        &mut self,
+        environment: &dyn Environment,
+        account: Option<String>,
+        max_age: Option<u64>,
+    ) -> Result<Refresh> {
+        let max_age = match max_age {
+            Some(seconds) => seconds,
+            None => configured_max_age(environment)?.unwrap_or(DEFAULT_MAX_AGE),
+        };
+        let options = RefreshOptions {
+            account,
+            min_age: Duration::from_secs(max_age),
+            ..RefreshOptions::default()
+        };
+        self.refresh_in(environment, &options)
+    }
+}
 
 impl Mirror {
     /// Brings the store up to date with GitHub and appends the cost to

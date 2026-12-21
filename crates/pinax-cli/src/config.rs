@@ -74,17 +74,6 @@ fn load() -> Result<Config, Failure> {
     Ok(Config::load(path)?)
 }
 
-/// `max-age` of the file.
-pub(crate) fn max_age() -> Result<Option<u64>, Failure> {
-    let Some(path) = Process.config_file() else {
-        return Ok(None);
-    };
-    Ok(match Config::load(path)?.get(&Key::MaxAge)? {
-        Some(Setting::Seconds(seconds)) => Some(seconds),
-        _ => None,
-    })
-}
-
 /// An account `gh` does not know is not written. The token is dropped at once.
 fn check_account(key: &Key, setting: &Setting) -> Result<(), Failure> {
     let (Key::Account { host, .. }, Setting::Account(name)) = (key, setting) else {
