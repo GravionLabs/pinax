@@ -1,5 +1,5 @@
-//! Answers `gh issue view <n> --json <fields>` from the mirror, so the most
-//! frequent read costs no quota. The store is refreshed by `max-age` first, as
+//! Answers `gh issue view <n> --json <fields>` and `gh issue list --json
+//! <fields>` from the mirror, so the most frequent reads cost no quota. The store is refreshed by `max-age` first, as
 //! the queries of the CLI do.
 //!
 //! Only output that is exactly that of `gh` is printed: the fields of
@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use super::{Gh, cache, stale};
 use crate::store::{self, Actor, Issue, Mirror, State};
+use crate::store::{MilestoneInfo, Snapshot};
 use crate::sync::{Api, Environment, Token, gh_token_of};
 
 /// The fields of `gh issue view --json` the store holds.
@@ -35,58 +36,133 @@ const FIELDS: [&str; 15] = [
     "id",
 ];
 
-/// A `gh issue view` call the mirror can answer.
+/// A `gh issue view` or `gh issue list` call the mirror can answer.
 #[derive(Debug, PartialEq, Eq)]
-struct View<'a> {
-    number: u64,
+struct Call<'a> {
+    target: Target<'a>,
     repo: Option<&'a str>,
     fields: Vec<&'a str>,
     jq: Option<&'a str>,
 }
 
-/// The call, when it is `gh issue view <n> --json <fields>` with only `--jq`
-/// and `-R` beside, each once, and every field one of [`FIELDS`].
-fn parse_view<'a>(args: &[&'a str]) -> Option<View<'a>> {
-    let ["issue", "view", rest @ ..] = args else {
+#[derive(Debug, PartialEq, Eq)]
+enum Target<'a> {
+    View(u64),
+    List(List<'a>),
+}
+
+/// What `gh issue list` selects: the issues of a state with all the labels, the
+/// milestone, assignee and author, the newest first, at most `limit`.
+#[derive(Debug, PartialEq, Eq)]
+struct List<'a> {
+    state: StateFilter,
+    labels: Vec<&'a str>,
+    milestone: Option<&'a str>,
+    assignee: Option<&'a str>,
+    author: Option<&'a str>,
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateFilter {
+    Open,
+    Closed,
+    All,
+}
+
+/// The `--limit` of `gh issue list` when none is given.
+const DEFAULT_LIMIT: usize = 30;
+
+/// The call, when it is `gh issue view <n> --json <fields>` or `gh issue list
+/// --json <fields>` with only the filters of the list, `--jq` and `-R` beside,
+/// each once (`--label` as often as wanted), and every field one of
+/// [`FIELDS`].
+fn parse<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+    let ["issue", command @ ("view" | "list"), rest @ ..] = args else {
         return None;
     };
+    let view = *command == "view";
     let (mut number, mut repo, mut fields, mut jq) = (None, None, None, None);
+    let (mut state, mut milestone, mut assignee, mut author, mut limit) =
+        (None, None, None, None, None);
+    let mut labels = Vec::new();
     let mut rest = rest.iter().copied();
     while let Some(arg) = rest.next() {
         if !arg.starts_with('-') {
+            if !view {
+                return None;
+            }
             let number_text = arg.strip_prefix('#').unwrap_or(arg);
             once(&mut number, number_text.parse::<u64>().ok()?)?;
             continue;
         }
-        // `--name=value`, `-Nvalue`, `-N=value` or the value in the next word.
-        let (name, attached) = if arg.starts_with("--") {
-            match arg.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (arg, None),
-            }
-        } else {
-            let (name, value) = arg.split_at_checked(2)?;
-            let value = value.strip_prefix('=').unwrap_or(value);
-            (name, Some(value).filter(|value| !value.is_empty()))
-        };
-        let slot = match name {
-            "--json" => &mut fields,
-            "-q" | "--jq" => &mut jq,
-            "-R" | "--repo" => &mut repo,
-            _ => return None,
-        };
+        let (name, attached) = split_flag(arg)?;
+        let list_only = matches!(
+            name,
+            "-s" | "--state"
+                | "-l"
+                | "--label"
+                | "-m"
+                | "--milestone"
+                | "-a"
+                | "--assignee"
+                | "-A"
+                | "--author"
+                | "-L"
+                | "--limit"
+        );
+        if list_only && view {
+            return None;
+        }
         let value = match attached {
             Some(value) => value,
             None => rest.next()?,
         };
-        once(slot, value)?;
+        match name {
+            "--json" => once(&mut fields, value)?,
+            "-q" | "--jq" => once(&mut jq, value)?,
+            "-R" | "--repo" => once(&mut repo, value)?,
+            "-s" | "--state" => once(
+                &mut state,
+                match value {
+                    "open" => StateFilter::Open,
+                    "closed" => StateFilter::Closed,
+                    "all" => StateFilter::All,
+                    _ => return None,
+                },
+            )?,
+            "-l" | "--label" => {
+                // A comma separates labels for `gh`; leave that to it.
+                if value.is_empty() || value.contains(',') {
+                    return None;
+                }
+                labels.push(value);
+            }
+            "-m" | "--milestone" => once(&mut milestone, plain(value)?)?,
+            "-a" | "--assignee" => once(&mut assignee, plain(value)?)?,
+            "-A" | "--author" => once(&mut author, plain(value)?)?,
+            "-L" | "--limit" => once(&mut limit, value.parse::<usize>().ok().filter(|n| *n > 0)?)?,
+            _ => return None,
+        }
     }
     let fields: Vec<&str> = fields?.split(',').collect();
     if !fields.iter().all(|field| FIELDS.contains(field)) {
         return None;
     }
-    Some(View {
-        number: number?,
+    let target = if view {
+        Target::View(number?)
+    } else {
+        Target::List(List {
+            state: state.unwrap_or(StateFilter::Open),
+            labels,
+            milestone,
+            assignee,
+            author,
+            limit: limit.unwrap_or(DEFAULT_LIMIT),
+        })
+    };
+    Some(Call {
+        target,
         repo,
         fields,
         jq: match jq {
@@ -94,6 +170,25 @@ fn parse_view<'a>(args: &[&'a str]) -> Option<View<'a>> {
             jq => jq,
         },
     })
+}
+
+/// A value of a filter that names one thing: not empty, no `@me`, no `app/bot`.
+fn plain(value: &str) -> Option<&str> {
+    (!value.is_empty() && !value.starts_with('@') && !value.contains('/')).then_some(value)
+}
+
+/// `--name=value`, `-Nvalue`, `-N=value` or the value in the next word: the
+/// name and the value when it is attached.
+fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+    if arg.starts_with("--") {
+        return Some(match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        });
+    }
+    let (name, value) = arg.split_at_checked(2)?;
+    let value = value.strip_prefix('=').unwrap_or(value);
+    Some((name, Some(value).filter(|value| !value.is_empty())))
 }
 
 /// Sets `slot`; `None` when it was set before.
@@ -108,13 +203,13 @@ pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) 
         return None;
     }
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
-    let view = parse_view(&args)?;
+    let call = parse(&args)?;
     // Asked before the refresh, so a missing `jq` costs nothing.
-    let jq = match view.jq {
+    let jq = match call.jq {
         Some(filter) => Some((cache::find_jq()?, filter)),
         None => None,
     };
-    let (host, owner, repo) = stale::repository(view.repo)?;
+    let (host, owner, repo) = stale::repository(call.repo)?;
     let root = store::state_directory().ok()?;
     if !Mirror::exists_in(&root, &host, &owner, &repo) {
         return None;
@@ -122,13 +217,34 @@ pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) 
     let mut mirror = Mirror::open_in(&root, &host, &owner, &repo).ok()?;
     let environment = Through { environment, gh };
     mirror.refresh_by_age_in(&environment, None, None).ok()?;
-    let issue = mirror.issue(view.number).ok()??;
-    let url = if view.fields.contains(&"url") {
-        Some(issue_url(&mirror, &host, &owner, &repo, issue.number)?)
-    } else {
-        None
+    let wants_url = call.fields.contains(&"url");
+    let json = match call.target {
+        Target::View(number) => {
+            let issue = mirror.issue(number).ok()??;
+            let url = if wants_url {
+                let milestones = mirror.milestones().ok()?.result;
+                Some(issue_url(&milestones, &host, &owner, &repo, number)?)
+            } else {
+                None
+            };
+            render(&issue, &call.fields, url.as_deref())?
+        }
+        Target::List(list) => {
+            let snapshot = mirror.snapshot().ok()?;
+            let issues = select(&snapshot, &list)?;
+            let milestones = &snapshot.milestones;
+            let mut objects = Vec::with_capacity(issues.len());
+            for issue in issues {
+                let url = if wants_url {
+                    Some(issue_url(milestones, &host, &owner, &repo, issue.number)?)
+                } else {
+                    None
+                };
+                objects.push(render_object(issue, &call.fields, url.as_deref())?);
+            }
+            format!("[{}]\n", objects.join(","))
+        }
     };
-    let json = render(&issue, &view.fields, url.as_deref())?;
     match jq {
         Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()),
         None => Some(json.into_bytes()),
@@ -166,9 +282,14 @@ impl Environment for Through<'_> {
 
 /// The URL of an issue, in the case GitHub writes the repository: the store
 /// keeps its names in lower case, the URL of a milestone does not.
-fn issue_url(mirror: &Mirror, host: &str, owner: &str, repo: &str, number: u64) -> Option<String> {
+fn issue_url(
+    milestones: &[MilestoneInfo],
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Option<String> {
     let expected = format!("https://{host}/{owner}/{repo}");
-    let milestones = mirror.milestones().ok()?.result;
     milestones.iter().find_map(|milestone| {
         let (base, _) = milestone.html_url.rsplit_once("/milestone/")?;
         base.eq_ignore_ascii_case(&expected)
@@ -180,6 +301,11 @@ fn issue_url(mirror: &Mirror, host: &str, owner: &str, repo: &str, number: u64) 
 /// keys of the top level sorted, then a new line. `None` when the store lacks a
 /// detail of a field.
 fn render(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
+    Some(render_object(issue, fields, url)? + "\n")
+}
+
+/// The object of [`render`] without the new line.
+fn render_object(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
     let mut values = BTreeMap::new();
     for &field in fields {
         let value = match field {
@@ -212,7 +338,92 @@ fn render(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
         .iter()
         .map(|(field, value)| format!("{}:{value}", string(field)))
         .collect();
-    Some(format!("{{{}}}\n", members.join(",")))
+    Some(format!("{{{}}}", members.join(",")))
+}
+
+/// The issues `gh issue list` prints for the call: by creation, the newest
+/// first (the higher number first within a second), at most the limit. `None`
+/// when `gh` could read a filter another way than the copy does: a name that
+/// differs from one of the copy in case only, a bot, an unknown or a number
+/// that names no milestone.
+fn select<'a>(snapshot: &'a Snapshot, list: &List<'_>) -> Option<Vec<&'a Issue>> {
+    let issues = snapshot.issues.values();
+    for label in &list.labels {
+        let names = issues.clone().flat_map(|issue| &issue.labels);
+        if differs_in_case(label, names.map(String::as_str)) {
+            return None;
+        }
+    }
+    if let Some(wanted) = list.assignee {
+        let names = issues.clone().flat_map(|issue| &issue.assignees);
+        if differs_in_case(wanted, names.map(String::as_str)) {
+            return None;
+        }
+    }
+    if let Some(wanted) = list.author {
+        let names = issues.clone().filter_map(|issue| issue.author.as_deref());
+        if differs_in_case(wanted, names) {
+            return None;
+        }
+        // The filter of `gh` and GitHub for a bot is not known.
+        let bot = issues.clone().any(|issue| {
+            issue
+                .author_details
+                .as_ref()
+                .is_some_and(|actor| actor.is_bot && actor.login.eq_ignore_ascii_case(wanted))
+        });
+        if bot {
+            return None;
+        }
+    }
+    let milestone = match list.milestone {
+        Some(wanted) => Some(milestone_title(&snapshot.milestones, wanted)?),
+        None => None,
+    };
+    let mut selected: Vec<&Issue> = issues
+        .filter(|issue| match list.state {
+            StateFilter::Open => issue.state == State::Open,
+            StateFilter::Closed => issue.state == State::Closed,
+            StateFilter::All => true,
+        })
+        .filter(|issue| {
+            list.labels
+                .iter()
+                .all(|label| issue.labels.iter().any(|name| name == label))
+        })
+        .filter(|issue| milestone.is_none_or(|title| issue.milestone.as_deref() == Some(title)))
+        .filter(|issue| {
+            list.assignee
+                .is_none_or(|wanted| issue.assignees.iter().any(|login| login == wanted))
+        })
+        .filter(|issue| {
+            list.author
+                .is_none_or(|wanted| issue.author.as_deref() == Some(wanted))
+        })
+        .collect();
+    selected.sort_by(|a, b| (&b.created_at, b.number).cmp(&(&a.created_at, a.number)));
+    selected.truncate(list.limit);
+    Some(selected)
+}
+
+/// Whether one of `names` is `wanted` in another case.
+fn differs_in_case<'a>(wanted: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.any(|name| name != wanted && name.eq_ignore_ascii_case(wanted))
+}
+
+/// The title of the milestone `gh` finds for a number or a title: the number
+/// when the text is one, else the exact title. `None` when there is none, and
+/// `gh` fails.
+fn milestone_title<'a>(milestones: &'a [MilestoneInfo], wanted: &str) -> Option<&'a str> {
+    let found = match wanted.parse::<u64>() {
+        Ok(number) => milestones
+            .iter()
+            .find(|milestone| milestone.number == number),
+        Err(_) => milestones
+            .iter()
+            .find(|milestone| milestone.title == wanted),
+    };
+    found.map(|milestone| milestone.title.as_str())
 }
 
 fn state(state: State) -> &'static str {
@@ -404,16 +615,16 @@ mod tests {
     #[test]
     fn only_a_view_of_known_fields_with_jq_and_repo_is_answered() {
         assert_eq!(
-            parse_view(&["issue", "view", "#7", "--json", "title,labels", "-Ro/r"]),
-            Some(View {
-                number: 7,
+            parse(&["issue", "view", "#7", "--json", "title,labels", "-Ro/r"]),
+            Some(Call {
+                target: Target::View(7),
                 repo: Some("o/r"),
                 fields: vec!["title", "labels"],
                 jq: None,
             })
         );
         assert_eq!(
-            parse_view(&[
+            parse(&[
                 "issue",
                 "view",
                 "--jq=.title",
@@ -422,8 +633,8 @@ mod tests {
                 "-R",
                 "o/r"
             ]),
-            Some(View {
-                number: 7,
+            Some(Call {
+                target: Target::View(7),
                 repo: Some("o/r"),
                 fields: vec!["title"],
                 jq: Some(".title"),
@@ -451,10 +662,96 @@ mod tests {
             &["issue", "view", "7", "--json"],
             &["issue", "view", "--json", "title"],
             &["issue", "view", "7", "--json", "title", "--", "x"],
-            &["issue", "list", "--json", "title"],
+            // The filters of a list are no flags of a view.
+            &["issue", "view", "7", "--json", "title", "--state", "all"],
+            &["issue", "view", "7", "--json", "title", "-L", "5"],
             &["pr", "view", "7", "--json", "title"],
+            &["pr", "list", "--json", "title"],
         ] {
-            assert_eq!(parse_view(args), None, "{args:?}");
+            assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    fn list<'a>(args: &[&'a str]) -> Option<List<'a>> {
+        let mut call = vec!["issue", "list", "--json", "title"];
+        call.extend_from_slice(args);
+        match parse(&call)?.target {
+            Target::List(list) => Some(list),
+            Target::View(_) => None,
+        }
+    }
+
+    #[test]
+    fn a_list_takes_the_filters_agents_use() {
+        assert_eq!(
+            list(&[]),
+            Some(List {
+                state: StateFilter::Open,
+                labels: vec![],
+                milestone: None,
+                assignee: None,
+                author: None,
+                limit: 30,
+            })
+        );
+        assert_eq!(
+            list(&[
+                "-s",
+                "all",
+                "--label=a",
+                "-lb",
+                "-m",
+                "M1",
+                "--assignee",
+                "hubot",
+                "-A=octocat",
+                "-L",
+                "5",
+            ]),
+            Some(List {
+                state: StateFilter::All,
+                labels: vec!["a", "b"],
+                milestone: Some("M1"),
+                assignee: Some("hubot"),
+                author: Some("octocat"),
+                limit: 5,
+            })
+        );
+        assert_eq!(
+            list(&["--state=closed"]).map(|list| list.state),
+            Some(StateFilter::Closed)
+        );
+    }
+
+    #[test]
+    fn a_list_with_any_other_flag_or_value_is_not_answered() {
+        for args in [
+            &["--search", "x"][..],
+            &["-S", "x"],
+            &["--app", "x"],
+            &["--mention", "x"],
+            &["--web"],
+            &["--template", "x"],
+            &["7"],
+            &["--state", "merged"],
+            &["--state", "OPEN"],
+            &["--state", "open", "--state", "closed"],
+            &["--limit", "0"],
+            &["--limit", "-1"],
+            &["--limit", "x"],
+            &["--limit", "1", "--limit", "2"],
+            &["--label", ""],
+            &["--label", "a,b"],
+            &["--milestone", ""],
+            &["--milestone", "1", "-m", "2"],
+            &["--assignee", "@me"],
+            &["--assignee", ""],
+            &["--assignee", "a", "--assignee", "b"],
+            &["--author", "app/renovate"],
+            &["--author", "@me"],
+            &["--label"],
+        ] {
+            assert_eq!(list(args), None, "{args:?}");
         }
     }
 
@@ -621,5 +918,144 @@ mod tests {
             lack(&mut lacking);
             assert_eq!(render(&lacking, &[field], None), None, "{field}");
         }
+    }
+
+    /// Issues 1 to 5: `created` is the day of December 2026 each was opened.
+    fn snapshot() -> Snapshot {
+        let milestone = |number: u64, title: &str| MilestoneInfo {
+            number,
+            title: title.to_owned(),
+            description: None,
+            state: State::Open,
+            due_on: None,
+            html_url: format!("https://github.com/o/r/milestone/{number}"),
+            open_issues: 0,
+            closed_issues: 0,
+        };
+        let make = |number: u64,
+                    day: u8,
+                    state: State,
+                    labels: &[&str],
+                    milestone: Option<&str>,
+                    assignee: Option<&str>,
+                    author: &str| {
+            let mut issue = issue();
+            issue.number = number;
+            issue.state = state;
+            issue.created_at = format!("2026-12-{day:02}T00:00:00Z");
+            issue.labels = labels.iter().map(|label| (*label).to_owned()).collect();
+            issue.milestone = milestone.map(str::to_owned);
+            issue.assignees = assignee.iter().map(|login| (*login).to_owned()).collect();
+            issue.author = Some(author.to_owned());
+            issue
+        };
+        let issues = [
+            make(
+                1,
+                1,
+                State::Closed,
+                &["a"],
+                Some("M1"),
+                Some("hubot"),
+                "octocat",
+            ),
+            make(2, 3, State::Open, &["a", "b"], Some("M1"), None, "octocat"),
+            make(3, 3, State::Open, &["b"], None, Some("hubot"), "mona"),
+            make(4, 2, State::Closed, &[], Some("M2"), None, "mona"),
+            make(
+                5,
+                4,
+                State::Open,
+                &["a", "b"],
+                Some("M2"),
+                Some("hubot"),
+                "mona",
+            ),
+        ];
+        Snapshot {
+            issues: issues
+                .into_iter()
+                .map(|issue| (issue.number, issue))
+                .collect(),
+            blockers: BTreeMap::new(),
+            milestones: vec![milestone(1, "M1"), milestone(2, "M2")],
+            last_refresh: None,
+        }
+    }
+
+    fn selected(args: &[&str]) -> Option<Vec<u64>> {
+        let list = list(args)?;
+        let snapshot = snapshot();
+        let issues = select(&snapshot, &list)?;
+        Some(issues.iter().map(|issue| issue.number).collect())
+    }
+
+    #[test]
+    fn a_list_is_ordered_by_creation_newest_first() {
+        // Open by default; 3 and 2 were created in the same second, the
+        // higher number first.
+        assert_eq!(selected(&[]), Some(vec![5, 3, 2]));
+        assert_eq!(selected(&["-s", "closed"]), Some(vec![4, 1]));
+        assert_eq!(selected(&["-s", "all"]), Some(vec![5, 3, 2, 4, 1]));
+    }
+
+    #[test]
+    fn a_list_is_cut_at_the_limit_after_the_order() {
+        assert_eq!(selected(&["-s", "all", "-L", "2"]), Some(vec![5, 3]));
+        assert_eq!(
+            selected(&["-s", "all", "-L", "99"]),
+            Some(vec![5, 3, 2, 4, 1])
+        );
+    }
+
+    #[test]
+    fn every_label_must_match() {
+        assert_eq!(selected(&["-s", "all", "-l", "a"]), Some(vec![5, 2, 1]));
+        assert_eq!(
+            selected(&["-s", "all", "-l", "a", "-l", "b"]),
+            Some(vec![5, 2])
+        );
+        assert_eq!(selected(&["-l", "none"]), Some(vec![]));
+        // `gh` may match another case: it decides.
+        assert_eq!(selected(&["-l", "A"]), None);
+    }
+
+    #[test]
+    fn a_milestone_is_found_by_number_or_title() {
+        assert_eq!(selected(&["-s", "all", "-m", "M1"]), Some(vec![2, 1]));
+        assert_eq!(selected(&["-s", "all", "-m", "2"]), Some(vec![5, 4]));
+        // No such milestone: `gh` fails.
+        assert_eq!(selected(&["-m", "3"]), None);
+        assert_eq!(selected(&["-m", "M3"]), None);
+        assert_eq!(selected(&["-m", "m1"]), None);
+    }
+
+    #[test]
+    fn assignee_and_author_match_a_login() {
+        assert_eq!(selected(&["-s", "all", "-a", "hubot"]), Some(vec![5, 3, 1]));
+        assert_eq!(selected(&["-s", "all", "-A", "mona"]), Some(vec![5, 3, 4]));
+        assert_eq!(
+            selected(&["-s", "all", "-a", "hubot", "-A", "mona", "-l", "b"]),
+            Some(vec![5, 3])
+        );
+        assert_eq!(selected(&["-a", "nobody"]), Some(vec![]));
+        assert_eq!(selected(&["-a", "HUBOT"]), None);
+        assert_eq!(selected(&["-A", "Mona"]), None);
+    }
+
+    #[test]
+    fn a_bot_author_is_left_to_gh() {
+        let mut snapshot = snapshot();
+        if let Some(issue) = snapshot.issues.get_mut(&3) {
+            issue.author = Some("renovate".to_owned());
+            issue.author_details = Some(Actor {
+                id: "BOT_kgDOBb1Ilw".to_owned(),
+                login: "renovate".to_owned(),
+                name: None,
+                is_bot: true,
+            });
+        }
+        let list = list(&["-A", "renovate"]);
+        assert_eq!(list.and_then(|list| select(&snapshot, &list)), None);
     }
 }
