@@ -599,3 +599,174 @@ fn show_and_ready_list_the_open_pull_requests_that_close_an_issue() -> TestResul
     );
     Ok(())
 }
+
+/// The JSON of a query over an owner, checked against the schema `name`.
+fn owner_json(fixture: &Fixture, name: &str, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+    let text = fixture.text(&[args, &["--json"]].concat())?;
+    let value: Value = serde_json::from_str(&text)?;
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schema")
+        .join(format!("{name}.schema.json"));
+    let schema: Value = serde_json::from_str(&fs::read_to_string(file)?)?;
+    check(&value, &schema)?;
+    Ok(value)
+}
+
+/// Two mirrored repositories of the owner `o`, and one of the owner `p`.
+fn two_repositories() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    for repo in ["o/r", "o/r2", "p/r"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+    Ok(fixture)
+}
+
+fn pairs(answer: &Value) -> Vec<(String, u64)> {
+    answer["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| {
+            let issue = issue.get("issue").unwrap_or(issue);
+            Some((
+                issue["repo"].as_str()?.to_owned(),
+                issue["number"].as_u64()?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn ready_over_an_owner_lists_the_issues_of_each_repository_with_its_name() -> TestResult {
+    let fixture = two_repositories()?;
+
+    let ready = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
+    let expected: Vec<(String, u64)> = [("o/r", 2), ("o/r", 4), ("o/r2", 2), ("o/r2", 4)]
+        .map(|(repo, number)| (repo.to_owned(), number))
+        .into();
+    assert_eq!(pairs(&ready), expected, "the owner p is left out");
+    assert_eq!(ready["failed"], json!([]));
+    assert!(ready["as_of"].is_string());
+
+    let labeled = owner_json(
+        &fixture,
+        "ready",
+        &["ready", "--owner", "github.com/o", "--labeled-ready"],
+    )?;
+    assert_eq!(pairs(&labeled).len(), 2);
+    let milestone = owner_json(
+        &fixture,
+        "ready",
+        &["ready", "--owner", "o", "--milestone", "M2"],
+    )?;
+    assert_eq!(pairs(&milestone).len(), 2);
+
+    let text = fixture.text(&["ready", "--owner", "o"])?;
+    assert!(text.contains("o/r2#4  open  [PBI] four\n"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_repository_that_fails_shows_in_failed_and_the_others_answer() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::write(fixture.root.join("broken"), "r2\n")?;
+
+    let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0", "--json"])?;
+    assert_eq!(out.status.code(), Some(0));
+    let ready: Value = serde_json::from_slice(&out.stdout)?;
+    let repos: Vec<String> = pairs(&ready).into_iter().map(|(repo, _)| repo).collect();
+    assert_eq!(repos, ["o/r", "o/r"]);
+    assert_eq!(ready["failed"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ready["failed"][0]["repo"], "o/r2");
+    assert!(
+        ready["failed"][0]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+
+    let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0"])?;
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("o/r2: "));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("o/r#2"));
+    Ok(())
+}
+
+#[test]
+fn blocked_and_milestone_over_an_owner_name_the_repository_of_each_issue() -> TestResult {
+    let fixture = two_repositories()?;
+
+    let blocked = owner_json(&fixture, "blocked", &["blocked", "--owner", "o"])?;
+    assert_eq!(
+        pairs(&blocked),
+        [("o/r".to_owned(), 3), ("o/r2".to_owned(), 3)]
+    );
+    assert_eq!(blocked["result"][1]["blockers"][0]["issue"], "o/r#2");
+
+    let milestone = owner_json(&fixture, "milestone", &["milestone", "M1", "--owner", "o"])?;
+    assert_eq!(milestone["result"]["title"], "M001 first");
+    assert_eq!(milestone["result"]["open_issues"], 6);
+    assert_eq!(
+        milestone["result"]["issues"].as_array().map(Vec::len),
+        Some(6)
+    );
+    assert_eq!(milestone["result"]["issues"][3]["repo"], "o/r2");
+    assert_eq!(milestone["failed"], json!([]));
+
+    let all = owner_json(&fixture, "milestones", &["milestone", "--owner", "o"])?;
+    let titles: Vec<(&str, &str)> = all["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["repo"].as_str()?, m["title"].as_str()?)))
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            ("o/r", "M001 first"),
+            ("o/r", "M003 empty"),
+            ("o/r2", "M001 first"),
+            ("o/r2", "M003 empty")
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() -> TestResult {
+    let fixture = two_repositories()?;
+    for args in [
+        &["ready", "--owner", "o", "--repo", "o/r"][..],
+        &["blocked", "--owner", "o", "--repo", "o/r"],
+        &["milestone", "--owner", "o", "--repo", "o/r"],
+        &["ready", "--owner", "a/b/c"],
+        &["list", "--owner", "o"],
+    ] {
+        let out = fixture.pinax(args)?;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    for args in [
+        &["ready", "--owner", "nobody"][..],
+        &["ready", "--owner", "o", "--milestone", "M9"],
+        &["milestone", "M9", "--owner", "o"],
+    ] {
+        let out = fixture.pinax(args)?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn without_owner_the_output_has_no_repo_and_no_failed() -> TestResult {
+    let fixture = two_repositories()?;
+    for (name, args) in [
+        ("ready", &["ready"][..]),
+        ("blocked", &["blocked"]),
+        ("milestone", &["milestone", "M1"]),
+    ] {
+        let answer = fixture.json(name, args)?;
+        assert!(answer.get("failed").is_none(), "{name}");
+        assert!(!answer.to_string().contains("\"repo\":\"o/"), "{name}");
+    }
+    Ok(())
+}

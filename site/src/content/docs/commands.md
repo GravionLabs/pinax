@@ -8,12 +8,14 @@ description: Every command and option of pinax, its output and its exit codes.
 ```sh
 pinax list [--state open|closed|all] [--limit <n>]
                              # all issues, most recently updated first
-pinax ready [--labeled-ready] [--milestone <title>]
+pinax ready [--labeled-ready] [--milestone <title>] [--owner <owner>]
                              # open PBIs and Bugs that nothing holds back
-pinax blocked                # open issues with an open or unknown blocker
+pinax blocked [--owner <owner>]
+                             # open issues with an open or unknown blocker
 pinax show <nr>              # one issue with body, links and comments
 pinax tree <nr>              # an issue and its sub-issues
-pinax milestone [<title>]    # one milestone with its issues, or all milestones
+pinax milestone [<title>] [--owner <owner>]
+                             # one milestone with its issues, or all milestones
 pinax search <terms>... [--state open|closed|all] [--limit <n>]
                              # issues whose title, body or comments match, best first
 pinax prs [--state open|closed|merged|all] [--limit <n>]
@@ -66,6 +68,7 @@ Each query refreshes the copy first when it is older than `--max-age`. A query w
 - `list` lists the issues of the repository, the most recently updated first; of two updated at the same time, the higher number first. `--state` selects `open` (default), `closed` or `all`, and `--limit <n>` keeps the first `n`. In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
 - `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines. Two options narrow the list: `--labeled-ready` keeps only the issues with the label `ready`, and `--milestone <title>` keeps only the issues of that milestone and those below its open Features. The milestone is found as by `milestone`; an unknown one exits 1. Both options together keep the issues that meet both. An issue that an open pull request closes stays in the list and carries `pull_requests` as `show` does, so that nobody starts it twice.
 - `blocked` lists the open issues that have an open or unknown blocker, with those blockers. A blocker closed as not planned or as a duplicate is not listed here, but it still keeps its issue out of `ready`.
+- `--owner <[host/]owner>` (`ready`, `blocked` and `milestone`, instead of `--repo`; together they exit 2) answers over every mirrored repository of the owner, found by its `store.db` below the state directory. A repository never initialized is not part of it, and none at all exits 1. Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`. `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out. A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0. `as_of` is that of the oldest copy. Without `--owner` the output has neither `repo` nor `failed`. Branches and the other queries do not take `--owner`.
 - `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, parent, sub-issues, blockers, body and comments (oldest first). In JSON, `parent` is `{\"repo\", \"number\"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync. The JSON also holds `node_id`, `author_details`, `milestone_details`, `label_details` and `assignee_details`, the [details](/library#issue-details) `gh` prints for them. When open pull requests close the issue, `pull_requests` lists them by number with `number`, `title`, `is_draft` and `head_ref_name`; the field is left out when there are none.
 - `tree <nr>` prints the issue and its sub-issues, all levels, with their state.
 - `milestone <title>` prints number, title, description, state, due date, URL, the open and closed counts and the open and closed issues of a milestone. A milestone without issues has an empty list. The counts are those of GitHub, which include pull requests. The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed. The fields other than the title and the issues are `null` while only the issues name the milestone, which is the case in a copy of an older pinax until its next refresh.

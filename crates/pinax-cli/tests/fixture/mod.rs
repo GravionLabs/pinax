@@ -219,6 +219,19 @@ fn edits(root: &Path) -> BTreeMap<u64, String> {
         .unwrap_or_default()
 }
 
+/// Whether the request is for a repository named in the file `broken` of the
+/// fixture root, one name per line: GitHub answers it with an error.
+fn broken(root: &Path, request: &str, body: &[u8]) -> bool {
+    let body = String::from_utf8_lossy(body);
+    fs::read_to_string(root.join("broken"))
+        .unwrap_or_default()
+        .lines()
+        .any(|name| {
+            request.contains(&format!("/repos/o/{name}/"))
+                || body.contains(&format!("\"repo\":\"{name}\""))
+        })
+}
+
 /// Anything but a `GET` and a GraphQL query is a write.
 fn is_write(request: &str, body: &[u8]) -> bool {
     if request.starts_with("GET ") {
@@ -260,6 +273,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         }
     }
     let edits = edits(root);
+    let broken = broken(root, request, &body);
 
     let answer = if !access {
         json!({ "message": "Bad credentials" })
@@ -275,6 +289,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
             repository[format!("i{}", issue["number"])] = issue.clone();
         }
         json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
+    } else if request.starts_with("GET /repos/o/r/issues/2") {
+        // The blocker of issue 3, read from the other repositories of the owner.
+        json!({ "number": 2, "state": "open", "state_reason": null, "updated_at": TIME })
     } else if request.contains("/issues?") {
         // The issues updated since the watermark: only edited ones are newer.
         let edited: Vec<Value> = edits
@@ -291,6 +308,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         json!([])
     };
     let status = match (write, access) {
+        _ if broken => 500,
         (true, _) => 500,
         (false, true) => 200,
         (false, false) => 401,

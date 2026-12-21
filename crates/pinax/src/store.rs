@@ -592,6 +592,57 @@ impl Mirror {
         })
     }
 
+    /// Every store below `<state>/<host>/<owner>/` that has a `store.db`, by
+    /// repository name. An owner without a store gives none.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, without a state directory and when a store
+    /// cannot be opened.
+    pub fn all_of(host: &str, owner: &str) -> Result<Vec<Self>> {
+        Self::all_of_in(&state_directory()?, host, owner)
+    }
+
+    /// Like [`Mirror::all_of`], with `root` instead of the `pinax` state
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// See [`Mirror::all_of`].
+    pub fn all_of_in(root: &Path, host: &str, owner: &str) -> Result<Vec<Self>> {
+        let host = path_segment(host)?;
+        let owner = path_segment(owner)?;
+        let entries = match fs::read_dir(root.join(&host).join(&owner)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            // A directory that no repository name could have made is not ours.
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path_segment(&name).is_ok_and(|segment| segment == name)
+                && entry.path().join(DATABASE_FILE).is_file()
+            {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+            .iter()
+            .map(|name| Self::open_in(root, &host, &owner, name))
+            .collect()
+    }
+
+    /// `owner/repo`, in lower case.
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
     /// The database file.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -1824,6 +1875,29 @@ mod tests {
             body.to_owned(),
             comments.to_owned(),
         )
+    }
+
+    #[test]
+    fn all_of_lists_the_stores_of_an_owner_by_name_and_ignores_the_rest()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("pinax-all-of-{}", std::process::id()));
+        for name in ["Zeta", "alpha"] {
+            Mirror::open_in(&root, "github.com", "O", name)?;
+        }
+        Mirror::open_in(&root, "github.com", "other", "r")?;
+        // Without a database, and a file instead of a directory.
+        fs::create_dir_all(root.join("github.com").join("o").join("empty"))?;
+        fs::write(root.join("github.com").join("o").join("note.txt"), "x")?;
+
+        let names: Vec<String> = Mirror::all_of_in(&root, "GitHub.com", "O")?
+            .iter()
+            .map(Mirror::full_name)
+            .collect();
+        assert_eq!(names, ["o/alpha", "o/zeta"]);
+        assert!(Mirror::all_of_in(&root, "github.com", "nobody")?.is_empty());
+        assert!(Mirror::all_of_in(&root, "github.com", "../x").is_err());
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
