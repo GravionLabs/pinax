@@ -94,8 +94,9 @@ fn original_issues() -> Value {
 /// Pull request 10 is open and closes issue 2, 11 is an open draft that closes
 /// issue 2 and 4 of another repository, 12 is merged and closes issue 3, 13 was
 /// closed without a merge and closes issue 4. The higher the number, the older
-/// the update.
-fn pull_requests() -> Value {
+/// the update. With the file `no-closes` in the fixture root none of them closes
+/// an issue.
+fn pull_requests(root: &Path) -> Value {
     let node = |number: u64, state: &str, draft: bool, closes: Value, updated: &str| {
         json!({
             "id": format!("PR_{number}"),
@@ -111,19 +112,46 @@ fn pull_requests() -> Value {
             "updatedAt": updated,
             "closedAt": (state != "OPEN").then_some(updated),
             "mergedAt": (state == "MERGED").then_some(updated),
-            "author": { "__typename": "User", "login": "octocat", "id": "U_1", "name": null },
+            "author": { "__typename": "User", "login": "octocat",
+                        "id": "MDQ6VXNlcjU4MzIzMQ==", "name": "The Octocat" },
             "labels": { "nodes": [], "pageInfo": { "hasNextPage": false } },
             "closingIssuesReferences": { "nodes": closes, "pageInfo": { "hasNextPage": false } },
         })
     };
+    // Pull request 10 has `bug` and `ready`, created in the opposite order;
+    // 13 has `bug` and merges into another branch.
+    let labeled = |mut node: Value, names: &[&str]| {
+        let label = |name: &str| match name {
+            "ready" => json!({ "id": "LA_kwDOWab3T88AAAADJ7t1_g", "name": "ready",
+                               "color": "0e8a16", "description": "Accepted for unattended work" }),
+            _ => json!({ "id": "LA_kwDOWab3T88AAAADJ7t2Bg", "name": "bug",
+                         "color": "d73a4a", "description": null }),
+        };
+        node["labels"]["nodes"] = names.iter().map(|name| label(name)).collect();
+        node
+    };
     let link = |repo: &str, number: u64| json!({ "number": number, "repository": { "name": repo, "owner": { "login": "o" } } });
-    json!([
+    let mut closed = labeled(
         node(
-            10,
-            "OPEN",
+            13,
+            "CLOSED",
             false,
-            json!([link("r", 2)]),
-            "2026-12-05T00:00:00Z"
+            json!([link("r", 4)]),
+            "2026-12-02T00:00:00Z",
+        ),
+        &["bug"],
+    );
+    closed["baseRefName"] = json!("release/next");
+    let mut pulls = json!([
+        labeled(
+            node(
+                10,
+                "OPEN",
+                false,
+                json!([link("r", 2)]),
+                "2026-12-05T00:00:00Z"
+            ),
+            &["bug", "ready"],
         ),
         node(
             11,
@@ -139,14 +167,14 @@ fn pull_requests() -> Value {
             json!([link("r", 3)]),
             "2026-12-03T00:00:00Z"
         ),
-        node(
-            13,
-            "CLOSED",
-            false,
-            json!([link("r", 4)]),
-            "2026-12-02T00:00:00Z"
-        ),
-    ])
+        closed,
+    ]);
+    if root.join("no-closes").exists() {
+        for pull in pulls.as_array_mut().into_iter().flatten() {
+            pull["closingIssuesReferences"]["nodes"] = json!([]);
+        }
+    }
+    pulls
 }
 
 fn comment(id: u64, second: u64) -> Value {
@@ -240,7 +268,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         let mut repository = json!({
             "newest": { "nodes": [{ "updatedAt": newest }] },
             "issues": { "nodes": issues(&edits), "pageInfo": { "hasNextPage": false } },
-            "pullRequests": { "nodes": pull_requests(), "pageInfo": { "hasNextPage": false } },
+            "pullRequests": { "nodes": pull_requests(root), "pageInfo": { "hasNextPage": false } },
         });
         // The answer to the aliases `i<n>` of a query for single issues.
         for issue in issues(&edits).as_array().into_iter().flatten() {
