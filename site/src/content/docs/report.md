@@ -12,7 +12,7 @@ The report reads two logs: the call log of the [gh wrapper](/gh-wrapper#log) and
 Per UTC hour it shows:
 
 - the `gh` calls split into REST, GraphQL and other, and by cache result (`hit`, `miss`, `pass`)
-- the calls per working directory and agent
+- the calls per working directory and agent; a call without an agent names the process that ran it, as `(grandparent > parent)` (`(parent)` when the grandparent is not known), and `--json` carries `parent` and `grandparent` on such rows
 - the calls per command or route
 - the polls: the same call from the same directory more than once, with the shortest gap between two
 
