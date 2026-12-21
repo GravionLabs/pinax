@@ -10,6 +10,7 @@
 //! unknown, and an unknown blocker counts as open.
 
 mod milestone;
+mod pull_request;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
+
+pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{Comment, Issue, IssueRef, MilestoneInfo, Mirror, Result, Snapshot, State};
 use crate::sync::rfc3339;
@@ -51,6 +54,10 @@ pub struct IssueSummary {
     pub state: State,
     pub labels: Vec<String>,
     pub milestone: Option<String>,
+    /// The open pull requests that close it; only [`Mirror::ready`] reads
+    /// them, and the field is left out of the JSON when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<ClosingPullRequest>,
 }
 
 impl From<&Issue> for IssueSummary {
@@ -62,6 +69,7 @@ impl From<&Issue> for IssueSummary {
             state: issue.state,
             labels: issue.labels.clone(),
             milestone: issue.milestone.clone(),
+            pull_requests: Vec::new(),
         }
     }
 }
@@ -101,6 +109,26 @@ pub struct IssuesFilter {
     pub state: StateFilter,
     /// At most this many, the newest; all without one.
     pub limit: Option<usize>,
+}
+
+/// What narrows [`Mirror::search`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchFilter {
+    pub state: StateFilter,
+    /// At most this many, the best; all without one.
+    pub limit: Option<usize>,
+}
+
+/// An issue whose text matches a search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchHit {
+    pub number: u64,
+    pub title: String,
+    pub state: State,
+    pub labels: Vec<String>,
+    /// The words around the match in the title, body or comments, the matched
+    /// ones between `**`.
+    pub snippet: String,
 }
 
 /// An issue of this repository with its links, without its body and comments.
@@ -187,6 +215,10 @@ pub struct IssueDetail {
     pub level: Option<String>,
     /// Oldest first.
     pub comments: Vec<Comment>,
+    /// The open pull requests that close it, by number; left out of the JSON
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<ClosingPullRequest>,
 }
 
 impl Mirror {
@@ -214,6 +246,39 @@ impl Mirror {
         Ok(stores.answer(issues))
     }
 
+    /// The issues whose title, body or comments match `query`, in FTS5 query
+    /// syntax (words, `"phrases"`, `OR`, `NOT`, prefixes `word*`), the best
+    /// match by `bm25` first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidQuery`](crate::Error::InvalidQuery) for a query that is
+    /// not valid FTS5 syntax; fails when the store cannot be read.
+    pub fn search(&self, query: &str, filter: &SearchFilter) -> Result<Answer<Vec<SearchHit>>> {
+        let state = match filter.state {
+            StateFilter::Open => Some(State::Open),
+            StateFilter::Closed => Some(State::Closed),
+            StateFilter::All => None,
+        };
+        let found = self.search_index(query, state, filter.limit)?;
+        let stores = Stores::new(self)?;
+        // An issue removed by a write in between is left out.
+        let hits = found
+            .into_iter()
+            .filter_map(|(number, snippet)| {
+                let issue = stores.own.issues.get(&number)?;
+                Some(SearchHit {
+                    number,
+                    title: issue.title.clone(),
+                    state: issue.state,
+                    labels: issue.labels.clone(),
+                    snippet,
+                })
+            })
+            .collect();
+        Ok(stores.answer(hits))
+    }
+
     /// Issue `number` with its links and comments; `None` when the store has no
     /// such issue.
     ///
@@ -226,6 +291,10 @@ impl Mirror {
             Some(issue) => Some(IssueDetail {
                 level: issue.level().map(str::to_owned),
                 comments: self.comments(number)?,
+                pull_requests: self
+                    .closing_pull_requests()?
+                    .remove(&number)
+                    .unwrap_or_default(),
                 issue: issue.clone(),
             }),
             None => None,
@@ -243,6 +312,7 @@ impl Mirror {
     /// Fails when a store cannot be read.
     pub fn ready(&self, filter: &ReadyFilter) -> Result<Answer<Vec<IssueSummary>>> {
         let mut stores = Stores::new(self)?;
+        let mut closing = self.closing_pull_requests()?;
         let issues = &stores.own.issues;
         let in_milestone = filter.milestone.as_deref().map(|name| stores.planned(name));
         let candidates: Vec<Issue> = issues
@@ -268,7 +338,9 @@ impl Mirror {
                     continue 'candidates;
                 }
             }
-            ready.push(IssueSummary::from(issue));
+            let mut summary = IssueSummary::from(issue);
+            summary.pull_requests = closing.remove(&issue.number).unwrap_or_default();
+            ready.push(summary);
         }
         Ok(stores.answer(ready))
     }

@@ -11,11 +11,13 @@ pub mod sync;
 pub mod wrapper;
 
 pub use query::{
-    Answer, Blocked, Blocker, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Milestone,
-    ReadyFilter, StateFilter, TreeNode,
+    Answer, Blocked, Blocker, ClosingPullRequest, IssueDetail, IssueSummary, IssuesFilter,
+    ListedIssue, Milestone, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, SearchFilter,
+    SearchHit, StateFilter, TreeNode,
 };
 pub use status::{LoggedCost, Status};
 pub use store::{
-    Comment, Error, Issue, IssueRef, MilestoneInfo, Mirror, Result, Stale, State, SyncState,
+    Actor, Comment, Error, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror,
+    PullRequest, PullRequestState, Result, Stale, State, SyncState,
 };
 pub use sync::{Cost, Outcome, Refresh, RefreshOptions};

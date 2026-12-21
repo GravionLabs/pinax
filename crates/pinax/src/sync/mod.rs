@@ -9,6 +9,9 @@
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
 //!
+//! The pull requests these requests list are read too, with GraphQL queries of
+//! their own; their comments are not.
+//!
 //! An event of a blocker is one of its own repository, so every refresh asks for
 //! the state of each blocker an open issue has in another repository.
 
@@ -24,6 +27,7 @@ use std::{fmt, io};
 
 use serde_json::Value;
 
+pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
@@ -165,6 +169,63 @@ impl From<store::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// N of the ADR, in seconds, when neither the caller nor the configuration file
+/// names another one.
+pub const DEFAULT_MAX_AGE: u64 = 30;
+
+/// `max-age` of the configuration file of `environment`; `None` without a file
+/// or without the setting.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or holds no number of seconds.
+pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> {
+    let Some(path) = environment.config_file() else {
+        return Ok(None);
+    };
+    let invalid = |error: crate::config::Error| Error::Config {
+        path: path.clone(),
+        reason: match error {
+            crate::config::Error::File { reason, .. } => reason,
+            other => other.to_string(),
+        },
+    };
+    let setting = crate::config::Config::load(&path)
+        .and_then(|config| config.get(&crate::config::Key::MaxAge))
+        .map_err(invalid)?;
+    Ok(match setting {
+        Some(crate::config::Setting::Seconds(seconds)) => Some(seconds),
+        _ => None,
+    })
+}
+
+impl Mirror {
+    /// Refreshes the store when it is older than `max_age` seconds, else than
+    /// `max-age` of the configuration file, else than [`DEFAULT_MAX_AGE`]; a
+    /// store with issues marked stale is refreshed at any age.
+    ///
+    /// # Errors
+    ///
+    /// See [`configured_max_age`] and [`Mirror::refresh`].
+    pub fn refresh_by_age_in(
+        &mut self,
+        environment: &dyn Environment,
+        account: Option<String>,
+        max_age: Option<u64>,
+    ) -> Result<Refresh> {
+        let max_age = match max_age {
+            Some(seconds) => seconds,
+            None => configured_max_age(environment)?.unwrap_or(DEFAULT_MAX_AGE),
+        };
+        let options = RefreshOptions {
+            account,
+            min_age: Duration::from_secs(max_age),
+            ..RefreshOptions::default()
+        };
+        self.refresh_in(environment, &options)
+    }
+}
+
 impl Mirror {
     /// Brings the store up to date with GitHub and appends the cost to
     /// `refresh/<UTC day>.tsv` in the state directory.
@@ -251,11 +312,13 @@ impl Mirror {
 
         if full || !events.complete {
             let (issues, newest) = client.all_issues()?;
+            let pull_requests = client.all_pull_requests()?;
             let (comments, comments_since) = all_comments(client)?;
             refresh.comments_since = comments_since;
             let update = Update {
                 issues,
                 comments,
+                pull_requests,
                 milestones: None,
                 blockers: BTreeMap::new(),
                 replace_all: true,
@@ -270,16 +333,19 @@ impl Mirror {
             return Ok((Outcome::Full, update));
         }
 
-        let mut numbers = events.numbers;
-        let since = self.read_changed(client, &state, &mut numbers, &mut etags)?;
+        let mut changed = events.changed;
+        let since = self.read_changed(client, &state, &mut changed, &mut etags)?;
         // A marked issue is read even when neither request names it.
-        numbers.extend(&marks.numbers);
-        let numbers: Vec<u64> = numbers.into_iter().collect();
+        changed.issues.extend(&marks.numbers);
+        let numbers: Vec<u64> = changed.issues.into_iter().collect();
         let issues = client.issues(&numbers)?;
+        let numbers: Vec<u64> = changed.pull_requests.into_iter().collect();
+        let pull_requests = client.pull_requests(&numbers)?;
         let comments = read_changed_comments(client, &state, &mut refresh, &mut etags)?;
         let update = Update {
             issues,
             comments,
+            pull_requests,
             milestones: None,
             blockers: BTreeMap::new(),
             replace_all: false,
@@ -378,13 +444,13 @@ impl Mirror {
         }
     }
 
-    /// Adds the issues listed since the watermark that differ from their copy,
-    /// and returns the new watermark.
+    /// Adds the issues and pull requests listed since the watermark that differ
+    /// from their copy, and returns the new watermark.
     fn read_changed(
         &self,
         client: &mut Client<'_>,
         state: &SyncState,
-        numbers: &mut BTreeSet<u64>,
+        changed: &mut Changed,
         etags: &mut BTreeMap<String, String>,
     ) -> Result<Option<String>> {
         // Newest first: any change shows on the first page, which has the ETag.
@@ -404,14 +470,18 @@ impl Mirror {
             Page::Modified { items, etag, next } => (items, etag, next),
         };
         client.rest_of(&mut items, next)?;
-        for item in items.iter().filter(|item| !is_pull_request(item)) {
+        for item in &items {
             let (Some(number), Some(updated_at)) =
                 (item["number"].as_u64(), item["updated_at"].as_str())
             else {
                 return Err(Error::Response(format!("{url} listed an incomplete issue")));
             };
-            if self.updated_at(number)?.as_deref() != Some(updated_at) {
-                numbers.insert(number);
+            if is_pull_request(item) {
+                if self.pull_request_updated_at(number)?.as_deref() != Some(updated_at) {
+                    changed.pull_requests.insert(number);
+                }
+            } else if self.updated_at(number)?.as_deref() != Some(updated_at) {
+                changed.issues.insert(number);
             }
             if since.as_deref().is_none_or(|since| since < updated_at) {
                 since = Some(updated_at.to_owned());
@@ -444,9 +514,16 @@ impl Mirror {
     }
 }
 
+/// The numbers to read again.
+#[derive(Default)]
+struct Changed {
+    issues: BTreeSet<u64>,
+    pull_requests: BTreeSet<u64>,
+}
+
 struct Events {
-    /// The issues the new events name.
-    numbers: BTreeSet<u64>,
+    /// The issues and pull requests the new events name.
+    changed: Changed,
     last_id: Option<u64>,
     /// Whether every event since the last refresh was read.
     complete: bool,
@@ -464,7 +541,7 @@ fn read_events(
     let url = client.repository_url("issues/events?per_page=100");
     let stored = state.etags.get(&url);
     let mut events = Events {
-        numbers: BTreeSet::new(),
+        changed: Changed::default(),
         last_id,
         complete: true,
     };
@@ -491,9 +568,12 @@ fn read_events(
             }
             events.last_id = events.last_id.max(Some(id));
             let issue = &event["issue"];
-            if !is_pull_request(issue) {
-                events.numbers.extend(issue["number"].as_u64());
-            }
+            let numbers = if is_pull_request(issue) {
+                &mut events.changed.pull_requests
+            } else {
+                &mut events.changed.issues
+            };
+            numbers.extend(issue["number"].as_u64());
         }
         match next {
             Some(next) if !reached && !full && count < EVENT_PAGES => {

@@ -14,6 +14,10 @@ pinax blocked                # open issues with an open or unknown blocker
 pinax show <nr>              # one issue with body, links and comments
 pinax tree <nr>              # an issue and its sub-issues
 pinax milestone [<title>]    # one milestone with its issues, or all milestones
+pinax search <terms>... [--state open|closed|all] [--limit <n>]
+                             # issues whose title, body or comments match, best first
+pinax prs [--state open|closed|merged|all] [--limit <n>]
+                             # pull requests, the most recently updated first
 pinax refresh [--full]       # bring the copy up to date now
 pinax status                 # store path, age, last full resync, last quota cost
 pinax mcp                    # serve the queries over MCP on stdio
@@ -34,7 +38,7 @@ pinax --version              # pinax <version>; also -V
 
 `pinax` without arguments prints the usage and exits 2. The mirror commands (`ready` to `config`) print their own help with `--help` or `-h`.
 
-The queries are `list`, `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp` is described under [MCP server](/mcp), `gh` and the wrapper commands under [gh wrapper](/gh-wrapper) `report` under [Report](/report) and `config` under [Configuration](/configuration#configuration-file). `init` is described [below](#init).
+The queries are `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs`. `mcp` is described under [MCP server](/mcp), `gh` and the wrapper commands under [gh wrapper](/gh-wrapper) `report` under [Report](/report) and `config` under [Configuration](/configuration#configuration-file). `init` is described [below](#init).
 
 ## Options
 
@@ -43,8 +47,9 @@ The queries are `list`, `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp
 | `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
-| `--state open\|closed\|all` | `list` | Which issues by their state (default: `open`). |
-| `--limit <n>` | `list` | At most this many, the most recently updated (default: all). |
+| `--state open\|closed\|all` | `list`, `search` | Which issues by their state (default: `open`). |
+| `--state open\|closed\|merged\|all` | `prs` | Which pull requests by their state (default: `open`); `closed` includes the merged ones, as `gh pr list --state closed`. |
+| `--limit <n>` | `list`, `prs`, `search` | At most this many: for `list` and `prs` the most recently updated (default: all), for `search` the best matches (default: 20). |
 | `--json` | queries, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
 | `--wrapper` | `init` | Install the gh wrapper without asking. |
 | `--mcp` | `init` | Register the MCP server without asking. |
@@ -59,12 +64,14 @@ The queries are `list`, `ready`, `blocked`, `show`, `tree` and `milestone`. `mcp
 Each query refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
 
 - `list` lists the issues of the repository, the most recently updated first; of two updated at the same time, the higher number first. `--state` selects `open` (default), `closed` or `all`, and `--limit <n>` keeps the first `n`. In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
-- `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines. Two options narrow the list: `--labeled-ready` keeps only the issues with the label `ready`, and `--milestone <title>` keeps only the issues of that milestone and those below its open Features. The milestone is found as by `milestone`; an unknown one exits 1. Both options together keep the issues that meet both.
+- `ready` lists the open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). It checks neither the label `ready` nor `Requires:` lines. Two options narrow the list: `--labeled-ready` keeps only the issues with the label `ready`, and `--milestone <title>` keeps only the issues of that milestone and those below its open Features. The milestone is found as by `milestone`; an unknown one exits 1. Both options together keep the issues that meet both. An issue that an open pull request closes stays in the list and carries `pull_requests` as `show` does, so that nobody starts it twice.
 - `blocked` lists the open issues that have an open or unknown blocker, with those blockers. A blocker closed as not planned or as a duplicate is not listed here, but it still keeps its issue out of `ready`.
-- `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, parent, sub-issues, blockers, body and comments (oldest first). In JSON, `parent` is `{\"repo\", \"number\"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync.
+- `show <nr>` prints title, state, labels, milestone, assignees, author, timestamps, parent, sub-issues, blockers, body and comments (oldest first). In JSON, `parent` is `{\"repo\", \"number\"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync. The JSON also holds `node_id`, `author_details`, `milestone_details`, `label_details` and `assignee_details`, the [details](/library#issue-details) `gh` prints for them. When open pull requests close the issue, `pull_requests` lists them by number with `number`, `title`, `is_draft` and `head_ref_name`; the field is left out when there are none.
 - `tree <nr>` prints the issue and its sub-issues, all levels, with their state.
 - `milestone <title>` prints number, title, description, state, due date, URL, the open and closed counts and the open and closed issues of a milestone. A milestone without issues has an empty list. The counts are those of GitHub, which include pull requests. The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed. The fields other than the title and the issues are `null` while only the issues name the milestone, which is the case in a copy of an older pinax until its next refresh.
 - `milestone` without a title lists all milestones, open and closed, by number, with the same fields and without the issues.
+- `search <terms>...` finds the issues whose title, body or comments contain the terms, without a request to GitHub search and its quota. The best match comes first, ranked by `bm25`; each issue has its number, title, state, labels and a snippet of the match with the matched words between `**`. The terms are joined with spaces and passed on in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax): words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Case and diacritics are ignored. Quote the terms for the shell. A query that is no valid FTS5 syntax exits 2 with the reason. `--state` and `--limit` work as for `list`, with at most 20 issues by default. Pull requests and the syntax of GitHub search are not supported.
+- `prs` lists the pull requests of the repository, the most recently updated first; of two updated at the same time, the higher number first. `--state` selects `open` (default), `closed` (closed or merged), `merged` or `all`, and `--limit <n>` keeps the first `n`. In JSON each pull request has its number, node id, title, state (`open`, `closed` without a merge, or `merged`), draft flag, head and base branch, author, review decision (`null`: none required), URL, timestamps, labels and the issues it closes. Comments, reviews and checks are not mirrored.
 
 A sub-issue in another repository of the same owner is looked up in the local copy of that repository; without one it is unknown. A [blocker in another repository](/refresh#blockers-in-other-repositories) has the state a refresh read from GitHub, or the newer one of the local copy of that repository. Without either it is unknown, and an unknown blocker counts as open. `show` names a blocker of another owner as `owner/name` in `repo`.
 
@@ -111,6 +118,8 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `tree` | [`tree`](https://github.com/GravionLabs/pinax/blob/main/schema/tree.schema.json) | `{"as_of", "result": {"issue", "title", "level", "state", "sub_issues"}}` |
 | `milestone <title>` | [`milestone`](https://github.com/GravionLabs/pinax/blob/main/schema/milestone.schema.json) | `{"as_of", "result": {"title", "number", "description", "state", "due_on", "html_url", "open_issues", "closed_issues", "issues"}}` |
 | `milestone` | [`milestones`](https://github.com/GravionLabs/pinax/blob/main/schema/milestones.schema.json) | `{"as_of", "result": [milestone without issues, …]}` |
+| `search` | [`search`](https://github.com/GravionLabs/pinax/blob/main/schema/search.schema.json) | `{"as_of", "result": [{"number", "title", "state", "labels", "snippet"}, …]}` |
+| `prs` | [`prs`](https://github.com/GravionLabs/pinax/blob/main/schema/prs.schema.json) | `{"as_of", "result": [{"number", "title", "state", "is_draft", "head_ref_name", "closes", …}, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
@@ -129,6 +138,6 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | --- | --- |
 | 0 | ok |
 | 1 | Error, with a message on stderr; also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
-| 2 | Usage error; also no `--repo` outside a repository with an `origin`, and a `--day` that is no date. |
+| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, and a `search` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

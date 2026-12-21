@@ -3,6 +3,8 @@
 //! GraphQL cost, as GitHub computes it from the connections of a query: a page
 //! of the full sync (100 issues, four connections each) about 4 points, a batch
 //! of 50 changed issues about 2 points, a further page of one connection 1 point.
+//! Pull requests are asked in queries of their own, with two connections each:
+//! a page of the full sync and a batch of changed ones about 2 points each.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -12,15 +14,20 @@ use serde_json::{Value, json};
 
 use super::account::{Api, Token};
 use super::{Cost, Error, Result};
-use crate::store::{BlockerState, Comment, Issue, IssueRef, MilestoneInfo, State};
+use crate::store::{
+    Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
+    PullRequest, PullRequestState, State,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
 /// Changed issues per GraphQL query.
 const BATCH: usize = 50;
 
-const LABEL: &str = "name";
-const ASSIGNEE: &str = "login";
+const LABEL: &str = "id name color description";
+const ASSIGNEE: &str = "__typename id login name";
+/// Every kind of author is a node; only a user has a name.
+const AUTHOR: &str = "__typename login ... on Node { id } ... on User { name }";
 const LINK: &str = "number repository { name owner { login } }";
 /// The connections of an issue and the fields of their nodes.
 const CONNECTIONS: [(&str, &str); 4] = [
@@ -29,6 +36,25 @@ const CONNECTIONS: [(&str, &str); 4] = [
     ("subIssues", LINK),
     ("blockedBy", LINK),
 ];
+/// The connections of a pull request and the fields of their nodes.
+const PULL_REQUEST_CONNECTIONS: [(&str, &str); 2] =
+    [("labels", LABEL), ("closingIssuesReferences", LINK)];
+
+/// The GraphQL field of an issue or a pull request, by number.
+#[derive(Clone, Copy)]
+enum Kind {
+    Issue,
+    PullRequest,
+}
+
+impl Kind {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::PullRequest => "pullRequest",
+        }
+    }
+}
 
 /// The answer to a conditional REST read.
 pub(super) enum Page {
@@ -314,10 +340,10 @@ impl<'a> Client<'a> {
                 .ok_or_else(|| Error::Response(format!("issue {number} has no {field}")))
         };
         let [labels, assignees, sub_issues, blocked_by] = CONNECTIONS;
-        let labels = self.connection(node, number, labels)?;
-        let assignees = self.connection(node, number, assignees)?;
-        let sub_issues = self.connection(node, number, sub_issues)?;
-        let blocked_by = self.connection(node, number, blocked_by)?;
+        let labels = self.connection(Kind::Issue, node, number, labels)?;
+        let assignees = self.connection(Kind::Issue, node, number, assignees)?;
+        let sub_issues = self.connection(Kind::Issue, node, number, sub_issues)?;
+        let blocked_by = self.connection(Kind::Issue, node, number, blocked_by)?;
         Ok(Issue {
             number,
             title: text("title")?,
@@ -330,8 +356,13 @@ impl<'a> Client<'a> {
             },
             state_reason: node["stateReason"].as_str().map(str::to_ascii_lowercase),
             milestone: node["milestone"]["title"].as_str().map(str::to_owned),
-            labels: names(&labels, LABEL),
-            assignees: names(&assignees, ASSIGNEE),
+            labels: names(&labels, "name"),
+            assignees: names(&assignees, "login"),
+            node_id: node["id"].as_str().map(str::to_owned),
+            author_details: actor(&node["author"]),
+            milestone_details: issue_milestone(&node["milestone"]),
+            label_details: labels.iter().filter_map(label).collect(),
+            assignee_details: assignees.iter().filter_map(actor).collect(),
             created_at: text("createdAt")?,
             updated_at: text("updatedAt")?,
             closed_at: node["closedAt"].as_str().map(str::to_owned),
@@ -346,21 +377,136 @@ impl<'a> Client<'a> {
         })
     }
 
-    /// Every node of a connection of the issue, reading further pages.
+    /// All pull requests with the issues they close.
+    pub(super) fn all_pull_requests(&mut self) -> Result<Vec<PullRequest>> {
+        let query = format!(
+            "query($owner: String!, $repo: String!, $after: String) {{
+              rateLimit {{ cost }}
+              repository(owner: $owner, name: $repo) {{
+                pullRequests(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+                  nodes {{ {} }}
+                  pageInfo {{ hasNextPage endCursor }}
+                }}
+              }}
+            }}",
+            pull_request_fields()
+        );
+        let mut pull_requests = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
+            let (data, errors) = self.graphql(&query, &variables)?;
+            if !errors.is_empty() {
+                return Err(graphql_error(&errors));
+            }
+            let connection = &data["repository"]["pullRequests"];
+            for node in nodes(connection)? {
+                pull_requests.push(self.pull_request(node)?);
+            }
+            after = next_cursor(connection);
+            if after.is_none() {
+                return Ok(pull_requests);
+            }
+        }
+    }
+
+    /// The pull requests `numbers`; a number that is no pull request is left
+    /// out.
+    pub(super) fn pull_requests(&mut self, numbers: &[u64]) -> Result<Vec<PullRequest>> {
+        let mut pull_requests = Vec::new();
+        for batch in numbers.chunks(BATCH) {
+            let mut aliases = String::new();
+            for number in batch {
+                // Writing to a String cannot fail.
+                let _ = writeln!(
+                    aliases,
+                    "p{number}: pullRequest(number: {number}) {{ {} }}",
+                    pull_request_fields()
+                );
+            }
+            let query = format!(
+                "query($owner: String!, $repo: String!) {{
+                  rateLimit {{ cost }}
+                  repository(owner: $owner, name: $repo) {{ {aliases} }}
+                }}"
+            );
+            let variables = json!({ "owner": self.owner, "repo": self.repo });
+            let (data, errors) = self.graphql(&query, &variables)?;
+            if errors.iter().any(|error| error["type"] != "NOT_FOUND") {
+                return Err(graphql_error(&errors));
+            }
+            for number in batch {
+                let node = &data["repository"][format!("p{number}")];
+                if node.is_object() {
+                    pull_requests.push(self.pull_request(node)?);
+                }
+            }
+        }
+        Ok(pull_requests)
+    }
+
+    fn pull_request(&mut self, node: &Value) -> Result<PullRequest> {
+        let number = node["number"]
+            .as_u64()
+            .ok_or_else(|| Error::Response("a pull request without a number".to_owned()))?;
+        let text = |field: &str| {
+            node[field]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Response(format!("pull request {number} has no {field}")))
+        };
+        let [labels, closes] = PULL_REQUEST_CONNECTIONS;
+        let labels = self.connection(Kind::PullRequest, node, number, labels)?;
+        let closes = self.connection(Kind::PullRequest, node, number, closes)?;
+        let mut closes = self.links(&closes);
+        closes.sort();
+        closes.dedup();
+        let mut labels: Vec<Label> = labels.iter().filter_map(label).collect();
+        labels.sort_by(|a, b| a.name.cmp(&b.name));
+        labels.dedup_by(|a, b| a.name == b.name);
+        Ok(PullRequest {
+            number,
+            node_id: text("id")?,
+            title: text("title")?,
+            state: match text("state")?.as_str() {
+                "OPEN" => PullRequestState::Open,
+                "MERGED" => PullRequestState::Merged,
+                _ => PullRequestState::Closed,
+            },
+            is_draft: node["isDraft"] == true,
+            head_ref_name: text("headRefName")?,
+            base_ref_name: text("baseRefName")?,
+            author: node["author"]["login"].as_str().map(str::to_owned),
+            author_details: actor(&node["author"]),
+            review_decision: node["reviewDecision"].as_str().map(str::to_owned),
+            url: text("url")?,
+            created_at: text("createdAt")?,
+            updated_at: text("updatedAt")?,
+            closed_at: node["closedAt"].as_str().map(str::to_owned),
+            merged_at: node["mergedAt"].as_str().map(str::to_owned),
+            labels,
+            closes,
+        })
+    }
+
+    /// Every node of a connection of the issue or pull request, reading
+    /// further pages.
     fn connection(
         &mut self,
-        issue: &Value,
+        kind: Kind,
+        item: &Value,
         number: u64,
         (name, fields): (&str, &str),
     ) -> Result<Vec<Value>> {
-        let mut all = nodes(&issue[name])?.clone();
-        let mut after = next_cursor(&issue[name]);
+        let mut all = nodes(&item[name])?.clone();
+        let mut after = next_cursor(&item[name]);
+        let field = kind.field();
         while let Some(cursor) = after {
             let query = format!(
                 "query($owner: String!, $repo: String!, $number: Int!, $after: String!) {{
                   rateLimit {{ cost }}
                   repository(owner: $owner, name: $repo) {{
-                    issue(number: $number) {{
+                    item: {field}(number: $number) {{
                       page: {name}(first: 100, after: $after) {{
                         nodes {{ {fields} }} pageInfo {{ hasNextPage endCursor }}
                       }}
@@ -375,7 +521,7 @@ impl<'a> Client<'a> {
             if !errors.is_empty() {
                 return Err(graphql_error(&errors));
             }
-            let page = &data["repository"]["issue"]["page"];
+            let page = &data["repository"]["item"]["page"];
             all.extend(nodes(page)?.iter().cloned());
             after = next_cursor(page);
         }
@@ -464,9 +610,10 @@ fn header(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<Str
 }
 
 fn issue_fields() -> String {
-    let mut fields = "number title body state stateReason createdAt updatedAt closedAt
-        author { login } milestone { title }"
-        .to_owned();
+    let mut fields = format!(
+        "id number title body state stateReason createdAt updatedAt closedAt
+        author {{ {AUTHOR} }} milestone {{ number title description dueOn }}"
+    );
     let _ = write!(fields, " parent {{ {LINK} }}");
     for (name, node) in CONNECTIONS {
         // GitHub allows 10 assignees.
@@ -474,6 +621,20 @@ fn issue_fields() -> String {
         let _ = write!(
             fields,
             " {name}(first: {size}) {{ nodes {{ {node} }} pageInfo {{ hasNextPage endCursor }} }}"
+        );
+    }
+    fields
+}
+
+fn pull_request_fields() -> String {
+    let mut fields = format!(
+        "id number title state isDraft headRefName baseRefName reviewDecision url
+        createdAt updatedAt closedAt mergedAt author {{ {AUTHOR} }}"
+    );
+    for (name, node) in PULL_REQUEST_CONNECTIONS {
+        let _ = write!(
+            fields,
+            " {name}(first: 100) {{ nodes {{ {node} }} pageInfo {{ hasNextPage endCursor }} }}"
         );
     }
     fields
@@ -497,6 +658,40 @@ fn names(nodes: &[Value], field: &str) -> Vec<String> {
         .iter()
         .filter_map(|node| node[field].as_str().map(str::to_owned))
         .collect()
+}
+
+fn text(node: &Value, field: &str) -> Option<String> {
+    node[field].as_str().map(str::to_owned)
+}
+
+/// A label node of [`LABEL`]; `None` when it lacks a detail.
+fn label(node: &Value) -> Option<Label> {
+    Some(Label {
+        id: text(node, "id")?,
+        name: text(node, "name")?,
+        color: text(node, "color")?,
+        description: text(node, "description"),
+    })
+}
+
+/// An actor node of [`AUTHOR`] or [`ASSIGNEE`]; `None` when it lacks a detail.
+fn actor(node: &Value) -> Option<Actor> {
+    Some(Actor {
+        id: text(node, "id")?,
+        login: text(node, "login")?,
+        name: text(node, "name"),
+        is_bot: node["__typename"] == "Bot",
+    })
+}
+
+/// A milestone node of an issue; `None` without one.
+fn issue_milestone(node: &Value) -> Option<IssueMilestone> {
+    Some(IssueMilestone {
+        number: node["number"].as_u64()?,
+        title: text(node, "title")?,
+        description: text(node, "description"),
+        due_on: text(node, "dueOn"),
+    })
 }
 
 /// The `rel="next"` URL of a `Link` header.

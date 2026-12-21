@@ -33,6 +33,7 @@ pub fn validate(value: &Value, schema: &Value, root: &Value, at: &str) -> Result
                         Some("array") => value.is_array(),
                         Some("string") => value.is_string(),
                         Some("integer") => value.is_u64() || value.is_i64(),
+                        Some("boolean") => value.is_boolean(),
                         Some("null") => value.is_null(),
                         _ => return Err(format!("{at}: unknown type {name}")),
                     };

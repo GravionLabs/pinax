@@ -40,16 +40,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `refresh` | Brings the copy up to date, see [Refresh and freshness](/refresh). Returns the outcome and the cost. |
 | `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features). |
 | `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
-| `show` | One issue with links and comments. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
+| `show` | One issue with links, comments and the [details](#issue-details) of author, milestone, labels and assignees. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
 | `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
 | `status` | Store path, age, last full resync and last quota cost. |
+| `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
 
 The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone`, `milestones` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
+
+## Issue details
+
+Beside the names in `author`, `milestone`, `labels` and `assignees`, an `Issue` holds the details `gh issue view --json` prints for them:
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `node_id` | `Option<String>` | The GraphQL node id of the issue (`id` in `gh`). |
+| `author_details` | `Option<Actor>` | `id`, `login`, `name` (`None` for a bot or a user without one) and `is_bot`. |
+| `milestone_details` | `Option<IssueMilestone>` | `number`, `title`, `description` and `due_on` (RFC 3339). |
+| `label_details` | `Vec<Label>` | Per label `id`, `name`, `color` (six hexadecimal digits without `#`) and `description`, by name. |
+| `assignee_details` | `Vec<Actor>` | Per assignee as for the author, by login. |
+
+They are `None` or empty until a refresh reads them; a store of an older pinax reads them with its next refresh, a full resync. A recolored or redescribed label does not change its issues on GitHub, so the copy shows it after the next full resync; a changed milestone shows after the next refresh.
 
 ## List the issues
 
@@ -75,16 +90,45 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
 
 `IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`) and the `limit`, the number of the newest issues to keep (default `None`: all).
 
-Each `ListedIssue` has the fields of an `Issue` without body and comments, and:
+Each `ListedIssue` has the fields of an `Issue` without body, comments and details, and:
 
 - `level`: the level of a `[Level] …` title.
 - `parent`: the `IssueRef` of its parent, also in another repository, or `None`.
 - `sub_issues_total` and `sub_issues_completed`: the sub-issues, and those known to be closed as completed (not as not planned or as a duplicate).
 - `blocked_by`: every blocker, closed ones included, as `owner/repo#n` with its `state`; `None` when the copy does not know it.
 
+## Pull requests
+
+`Mirror::pull_requests(&PullRequestsFilter)` lists the stored pull requests, the most recently updated first. `PullRequestsFilter` holds the `state` (`PullRequestStateFilter::Open`, the default, `Closed`, which includes merged ones as in `gh pr list`, `Merged` or `All`) and the `limit` (default `None`: all). `Mirror::pull_request(n)` answers one, `None` when the copy has no pull request `n`. Both return an `Answer` with `as_of`. An issue is never in their answer, and a pull request never in that of an issue query.
+
+A `PullRequest` holds:
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `number`, `title`, `url` | | As on GitHub. |
+| `node_id` | `String` | The GraphQL node id. |
+| `state` | `PullRequestState` | `Open`, `Closed` (without merge) or `Merged`. |
+| `is_draft` | `bool` | Whether it is a draft. |
+| `head_ref_name`, `base_ref_name` | `String` | The branch of the changes and the one it merges into. |
+| `author`, `author_details` | `Option<String>`, `Option<Actor>` | As for an issue. |
+| `review_decision` | `Option<String>` | `APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED`; `None` when no review is required. |
+| `created_at`, `updated_at`, `closed_at`, `merged_at` | | RFC 3339. |
+| `labels` | `Vec<Label>` | By name. |
+| `closes` | `Vec<IssueRef>` | The issues it closes when merged, also in other repositories. |
+
+Comments, reviews, checks and files are not mirrored. See [Pull requests](/refresh#pull-requests) for how a refresh reads them.
+
+## Search the text
+
+`Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
+
+The store keeps the index in step with every write and fills it when a store of an older pinax is opened.
+
 ## Refresh options
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
+
+`Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too.
 
 ## Token and environment
 

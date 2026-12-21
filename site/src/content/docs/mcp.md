@@ -60,6 +60,8 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 | `blocked` | | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
 | `milestone` | `title` (optional) | as the command with `--json`; all milestones without `title` |
+| `search` | `query` (FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20) | as `pinax search <query>` with `--json` and the same options |
+| `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional) | as `pinax prs` with `--json` and the same options |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | | as the command with `--json`, plus `as_of` |
 

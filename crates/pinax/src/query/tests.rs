@@ -11,7 +11,9 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::store::{BlockerState, RefreshState, Stale, SyncState, Update};
+use crate::store::{
+    BlockerState, PullRequest, PullRequestState, RefreshState, Stale, SyncState, Update,
+};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -46,6 +48,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
         milestones: None,
         issues,
         comments: Vec::new(),
+        pull_requests: Vec::new(),
         blockers: BTreeMap::new(),
         replace_all: true,
         state: SyncState::default(),
@@ -75,6 +78,11 @@ fn issue(number: u64, title: &str) -> Issue {
         parent: None,
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
+        node_id: None,
+        author_details: None,
+        milestone_details: None,
+        label_details: Vec::new(),
+        assignee_details: Vec::new(),
     }
 }
 
@@ -276,6 +284,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
         milestones: None,
         issues: Vec::new(),
         comments: Vec::new(),
+        pull_requests: Vec::new(),
         blockers: BTreeMap::from([
             (reference("poimen", 1), read(State::Open, 5)),
             (reference("poimen", 2), read(State::Closed, 5)),
@@ -621,5 +630,69 @@ fn issues_are_read_without_one_query_per_issue() -> TestResult {
     assert_eq!(answer.result.len(), 2000);
     let statements = statements.load(Ordering::Relaxed);
     assert!((1..20).contains(&statements), "{statements} statements");
+    Ok(())
+}
+
+fn pull_request(number: u64, state: PullRequestState, updated_at: &str) -> PullRequest {
+    PullRequest {
+        number,
+        node_id: format!("PR_{number}"),
+        title: format!("pull request {number}"),
+        state,
+        is_draft: false,
+        head_ref_name: "feat/x".to_owned(),
+        base_ref_name: "main".to_owned(),
+        author: None,
+        author_details: None,
+        review_decision: None,
+        url: format!("https://github.com/GravionLabs/pinax/pull/{number}"),
+        created_at: "2026-12-01T00:00:00Z".to_owned(),
+        updated_at: updated_at.to_owned(),
+        closed_at: None,
+        merged_at: None,
+        labels: Vec::new(),
+        closes: Vec::new(),
+    }
+}
+
+#[test]
+fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
+    mirror.apply(&Update {
+        milestones: None,
+        issues: Vec::new(),
+        comments: Vec::new(),
+        pull_requests: vec![
+            pull_request(1, PullRequestState::Open, "2026-12-03T00:00:00Z"),
+            pull_request(2, PullRequestState::Closed, "2026-12-02T00:00:00Z"),
+            pull_request(3, PullRequestState::Merged, "2026-12-04T00:00:00Z"),
+            pull_request(4, PullRequestState::Open, "2026-12-03T00:00:00Z"),
+        ],
+        blockers: BTreeMap::new(),
+        replace_all: false,
+        state: SyncState::default(),
+        refresh: RefreshState {
+            last_refresh: Some(NOW),
+            ..RefreshState::default()
+        },
+        stale: Stale::default(),
+    })?;
+    let numbers = |state, limit| -> Result<Vec<u64>> {
+        let filter = PullRequestsFilter { state, limit };
+        let answer = mirror.pull_requests(&filter)?;
+        assert_eq!(answer.as_of.as_deref(), Some("2026-12-20T10:00:00Z"));
+        Ok(answer.result.iter().map(|found| found.number).collect())
+    };
+
+    assert_eq!(numbers(PullRequestStateFilter::Open, None)?, [4, 1]);
+    assert_eq!(numbers(PullRequestStateFilter::Closed, None)?, [3, 2]);
+    assert_eq!(numbers(PullRequestStateFilter::Merged, None)?, [3]);
+    assert_eq!(numbers(PullRequestStateFilter::All, None)?, [3, 4, 1, 2]);
+    assert_eq!(numbers(PullRequestStateFilter::All, Some(2))?, [3, 4]);
+    assert_eq!(
+        numbers(PullRequestStateFilter::default(), Some(0))?,
+        Vec::<u64>::new()
+    );
     Ok(())
 }

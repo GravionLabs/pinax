@@ -101,17 +101,7 @@ impl Environment for System {
     }
 
     fn gh_token(&self, host: &str, user: Option<&str>) -> std::result::Result<Token, String> {
-        let output = gh_command(host, user)
-            .output()
-            .map_err(|error| format!("cannot run gh: {error}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-        }
-        let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if token.is_empty() {
-            return Err("gh printed no token".to_owned());
-        }
-        Ok(Token(token))
+        gh_token_of(Command::new("gh"), host, user)
     }
 
     fn config_file(&self) -> Option<PathBuf> {
@@ -119,8 +109,26 @@ impl Environment for System {
     }
 }
 
-fn gh_command(host: &str, user: Option<&str>) -> Command {
-    let mut command = Command::new("gh");
+/// The token `command`, a `gh`, prints for `host` and `user`.
+pub(crate) fn gh_token_of(
+    command: Command,
+    host: &str,
+    user: Option<&str>,
+) -> std::result::Result<Token, String> {
+    let output = gh_command(command, host, user)
+        .output()
+        .map_err(|error| format!("cannot run gh: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if token.is_empty() {
+        return Err("gh printed no token".to_owned());
+    }
+    Ok(Token(token))
+}
+
+fn gh_command(mut command: Command, host: &str, user: Option<&str>) -> Command {
     command.args(["auth", "token", "--hostname", host]);
     if let Some(user) = user {
         command.args(["--user", user]);
@@ -236,7 +244,7 @@ mod tests {
 
     #[test]
     fn gh_is_asked_for_the_named_account_without_the_token_variables() {
-        let command = gh_command("github.com", Some("jdoe"));
+        let command = gh_command(Command::new("gh"), "github.com", Some("jdoe"));
 
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(

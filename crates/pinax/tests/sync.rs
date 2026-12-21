@@ -13,8 +13,9 @@ use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
-    Comment, Cost, IssueRef, MilestoneInfo, Mirror, Outcome, ReadyFilter, Refresh, RefreshOptions,
-    State,
+    Actor, Comment, Cost, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo, Mirror,
+    Outcome, PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter,
+    ReadyFilter, Refresh, RefreshOptions, State, StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -52,6 +53,8 @@ struct FakeIssue {
     blocked_by: Vec<(String, u64)>,
     /// Closed as not planned otherwise.
     open: bool,
+    /// A bot wrote it, not a user.
+    bot_author: bool,
 }
 
 fn fake_issue(number: u64) -> FakeIssue {
@@ -64,6 +67,25 @@ fn fake_issue(number: u64) -> FakeIssue {
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
         open: false,
+        bot_author: false,
+    }
+}
+
+#[derive(Clone)]
+struct FakePullRequest {
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    state: &'static str,
+    updated_at: String,
+    labels: Vec<String>,
+    closes: Vec<(String, u64)>,
+}
+
+fn fake_pull_request(updated_at: &str) -> FakePullRequest {
+    FakePullRequest {
+        state: "OPEN",
+        updated_at: updated_at.to_owned(),
+        labels: vec!["a".to_owned(), "b".to_owned()],
+        closes: vec![("r".to_owned(), 1), ("stranger/r".to_owned(), 5)],
     }
 }
 
@@ -98,7 +120,9 @@ struct Data {
     /// The only token with access to the repository.
     token: String,
     issues: BTreeMap<u64, FakeIssue>,
-    /// (id, issue number), oldest first.
+    /// Numbered apart from the issues, as on GitHub.
+    pull_requests: BTreeMap<u64, FakePullRequest>,
+    /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
     /// By id, which also gives the order of creation.
@@ -115,6 +139,8 @@ struct Data {
     elsewhere_refusal: Option<(u16, &'static str)>,
     /// The REST list of milestones.
     milestones: Vec<Value>,
+    /// By label name; `ededed` for any other one.
+    label_colors: BTreeMap<String, String>,
 }
 
 struct FakeGitHub {
@@ -271,7 +297,13 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
         .rev()
         .skip((page - 1) * data.events_per_page)
         .take(data.events_per_page)
-        .map(|(id, number)| json!({ "id": id, "issue": { "number": number } }))
+        .map(|(id, number)| {
+            let mut issue = json!({ "number": number });
+            if data.pull_requests.contains_key(number) {
+                issue["pull_request"] = json!({});
+            }
+            json!({ "id": id, "issue": issue })
+        })
         .collect();
     let next = (page * data.events_per_page < data.events.len()).then_some(page + 1);
     (Value::Array(items), next)
@@ -336,11 +368,27 @@ fn listed(data: &Data, path: &str) -> Value {
     issues.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
     let mut items: Vec<_> = issues
         .iter()
-        .map(|(number, issue)| json!({ "number": number, "updated_at": issue.updated_at }))
+        .map(|(number, issue)| {
+            (
+                issue.updated_at.clone(),
+                json!({ "number": number, "updated_at": issue.updated_at }),
+            )
+        })
         .collect();
     // The REST list holds pull requests too.
-    items.push(json!({ "number": 900, "updated_at": since, "pull_request": {} }));
-    Value::Array(items)
+    items.extend(
+        data.pull_requests
+            .iter()
+            .filter(|(_, pull_request)| pull_request.updated_at.as_str() >= since.as_str())
+            .map(|(number, pull_request)| {
+                let item = json!({
+                    "number": number, "updated_at": pull_request.updated_at, "pull_request": {},
+                });
+                (pull_request.updated_at.clone(), item)
+            }),
+    );
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    Value::Array(items.into_iter().map(|(_, item)| item).collect())
 }
 
 /// One issue per page and one label per page, to exercise the pagination.
@@ -366,7 +414,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .iter()
             .skip(after)
             .take(1)
-            .map(|(number, issue)| node(*number, issue))
+            .map(|(number, issue)| node(data, *number, issue))
             .collect();
         let newest = data.issues.values().map(|issue| &issue.updated_at).max();
         json!({
@@ -379,13 +427,42 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 },
             },
         })
+    } else if query.contains("pullRequests(") {
+        let nodes: Vec<_> = data
+            .pull_requests
+            .iter()
+            .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
+            .collect();
+        json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
     } else if query.contains("page: labels") {
-        let labels = &data.issues[&variables["number"].as_u64().unwrap_or(0)].labels;
+        let number = variables["number"].as_u64().unwrap_or(0);
+        let labels = if query.contains("item: pullRequest(") {
+            &data.pull_requests[&number].labels
+        } else {
+            &data.issues[&number].labels
+        };
         let after: usize = variables["after"]
             .as_str()
             .and_then(|after| after.parse().ok())
             .unwrap_or(0);
-        json!({ "issue": { "page": label_page(labels, after) } })
+        json!({ "item": { "page": label_page(data, labels, after) } })
+    } else if query.contains("pullRequest(number: ") {
+        let mut repository = serde_json::Map::new();
+        for part in query.split("pullRequest(number: ").skip(1) {
+            let number: u64 = part
+                .split_once(')')
+                .and_then(|(number, _)| number.parse().ok())
+                .unwrap_or(0);
+            let value = data
+                .pull_requests
+                .get(&number)
+                .map(|pull_request| pull_request_node(data, number, pull_request));
+            if value.is_none() {
+                errors.push(json!({ "type": "NOT_FOUND", "message": "no pull request" }));
+            }
+            repository.insert(format!("p{number}"), json!(value));
+        }
+        Value::Object(repository)
     } else {
         let mut repository = serde_json::Map::new();
         for part in query.split("issue(number: ").skip(1) {
@@ -393,7 +470,10 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 .split_once(')')
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
-            let value = data.issues.get(&number).map(|issue| node(number, issue));
+            let value = data
+                .issues
+                .get(&number)
+                .map(|issue| node(data, number, issue));
             if value.is_none() {
                 errors.push(json!({ "type": "NOT_FOUND", "message": "no issue" }));
             }
@@ -404,12 +484,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
 }
 
-fn label_page(labels: &[String], after: usize) -> Value {
+fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
     let nodes: Vec<_> = labels
         .iter()
         .skip(after)
         .take(1)
-        .map(|name| json!({ "name": name }))
+        .map(|name| {
+            let color = data.label_colors.get(name).map_or("ededed", String::as_str);
+            let description = (name == "a").then_some("The first");
+            json!({ "id": format!("LA_{name}"), "name": name, "color": color, "description": description })
+        })
         .collect();
     json!({
         "nodes": nodes,
@@ -420,7 +504,7 @@ fn label_page(labels: &[String], after: usize) -> Value {
     })
 }
 
-fn node(number: u64, issue: &FakeIssue) -> Value {
+fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
     let link = |(name, number): &(String, u64)| {
         let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
         json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
@@ -429,7 +513,14 @@ fn node(number: u64, issue: &FakeIssue) -> Value {
         let nodes: Vec<_> = links.iter().map(link).collect();
         json!({ "nodes": nodes, "pageInfo": { "hasNextPage": false } })
     };
+    let author = if issue.bot_author {
+        json!({ "__typename": "Bot", "login": "dependabot", "id": "BOT_1" })
+    } else {
+        json!({ "__typename": "User", "login": "octocat", "id": "U_1", "name": "The Octocat" })
+    };
+    let hubot = json!({ "__typename": "User", "id": "U_2", "login": "hubot", "name": null });
     json!({
+        "id": format!("I_{number}"),
         "number": number,
         "title": issue.title,
         "body": issue.body,
@@ -438,13 +529,50 @@ fn node(number: u64, issue: &FakeIssue) -> Value {
         "createdAt": "2026-11-01T00:00:00Z",
         "updatedAt": issue.updated_at,
         "closedAt": "2026-11-02T00:00:00Z",
-        "author": { "login": "octocat" },
-        "milestone": { "title": "M001" },
-        "labels": label_page(&issue.labels, 0),
-        "assignees": { "nodes": [{ "login": "hubot" }], "pageInfo": { "hasNextPage": false } },
+        "author": author,
+        "milestone": {
+            "number": 1,
+            "title": "M001",
+            "description": "First release",
+            "dueOn": "2027-01-31T00:00:00Z",
+        },
+        "labels": label_page(data, &issue.labels, 0),
+        "assignees": { "nodes": [hubot], "pageInfo": { "hasNextPage": false } },
         "parent": issue.parent.as_ref().map(link),
         "subIssues": links(&issue.sub_issues),
         "blockedBy": links(&issue.blocked_by),
+    })
+}
+
+fn link(name: &str, number: u64) -> Value {
+    let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
+    json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
+}
+
+fn pull_request_node(data: &Data, number: u64, pull_request: &FakePullRequest) -> Value {
+    let closes: Vec<_> = pull_request
+        .closes
+        .iter()
+        .map(|(name, number)| link(name, *number))
+        .collect();
+    let done = pull_request.state != "OPEN";
+    json!({
+        "id": format!("PR_{number}"),
+        "number": number,
+        "title": format!("feat: pull request {number}"),
+        "state": pull_request.state,
+        "isDraft": false,
+        "headRefName": format!("feat/{number}-x"),
+        "baseRefName": "main",
+        "reviewDecision": "APPROVED",
+        "url": format!("https://github.com/o/r/pull/{number}"),
+        "createdAt": "2026-11-01T00:00:00Z",
+        "updatedAt": pull_request.updated_at,
+        "closedAt": done.then_some(&pull_request.updated_at),
+        "mergedAt": (pull_request.state == "MERGED").then_some(&pull_request.updated_at),
+        "author": { "__typename": "User", "login": "octocat", "id": "U_1", "name": "The Octocat" },
+        "labels": label_page(data, &pull_request.labels, 0),
+        "closingIssuesReferences": { "nodes": closes, "pageInfo": { "hasNextPage": false } },
     })
 }
 
@@ -615,6 +743,145 @@ fn the_first_refresh_stores_every_issue_with_its_links() -> TestResult {
     Ok(())
 }
 
+fn label(name: &str, color: &str, description: Option<&str>) -> Label {
+    Label {
+        id: format!("LA_{name}"),
+        name: name.to_owned(),
+        color: color.to_owned(),
+        description: description.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_refresh_stores_the_details_gh_prints() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().label_colors = [("b".to_owned(), "d73a4a".to_owned())].into();
+
+    fixture.refresh()?;
+
+    let shown = fixture
+        .mirror()?
+        .show(2)?
+        .result
+        .ok_or("issue 2 is missing")?;
+    let issue = shown.issue;
+    assert_eq!(issue.node_id.as_deref(), Some("I_2"));
+    assert_eq!(
+        issue.author_details,
+        Some(Actor {
+            id: "U_1".to_owned(),
+            login: "octocat".to_owned(),
+            name: Some("The Octocat".to_owned()),
+            is_bot: false,
+        })
+    );
+    assert_eq!(
+        issue.milestone_details,
+        Some(IssueMilestone {
+            number: 1,
+            title: "M001".to_owned(),
+            description: Some("First release".to_owned()),
+            due_on: Some("2027-01-31T00:00:00Z".to_owned()),
+        })
+    );
+    // The second label comes from a further page.
+    assert_eq!(
+        issue.label_details,
+        [
+            label("a", "ededed", Some("The first")),
+            label("b", "d73a4a", None)
+        ]
+    );
+    assert_eq!(
+        issue.assignee_details,
+        [Actor {
+            id: "U_2".to_owned(),
+            login: "hubot".to_owned(),
+            name: None,
+            is_bot: false,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_author_that_is_a_bot_has_the_bot_flag() -> TestResult {
+    let fixture = Fixture::new()?;
+    if let Some(issue) = fixture.server.data().issues.get_mut(&1) {
+        issue.bot_author = true;
+    }
+
+    fixture.refresh()?;
+
+    let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+    assert_eq!(issue.author.as_deref(), Some("dependabot"));
+    assert_eq!(
+        issue.author_details,
+        Some(Actor {
+            id: "BOT_1".to_owned(),
+            login: "dependabot".to_owned(),
+            name: None,
+            is_bot: true,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // A label change does not move `updated_at` of its issues.
+    fixture.server.data().label_colors = [("a".to_owned(), "0e8a16".to_owned())].into();
+    let color = || -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+        Ok(issue.label_details.first().map(|label| label.color.clone()))
+    };
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(color()?.as_deref(), Some("ededed"));
+
+    fixture.environment.wait(24 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(color()?.as_deref(), Some("0e8a16"));
+    Ok(())
+}
+
+/// Takes a store of version 10 back to version 7, before it kept the details,
+/// the search index and the pull requests.
+const TO_VERSION_7: &str = "
+    DROP TABLE closes;
+    DROP TABLE pull_request_label;
+    DROP TABLE pull_request;
+    DROP TABLE issue_search;
+    ALTER TABLE issue DROP COLUMN node_id;
+    ALTER TABLE issue DROP COLUMN author_id;
+    ALTER TABLE issue DROP COLUMN author_name;
+    ALTER TABLE issue DROP COLUMN author_is_bot;
+    ALTER TABLE issue DROP COLUMN milestone_number;
+    ALTER TABLE issue DROP COLUMN milestone_description;
+    ALTER TABLE issue DROP COLUMN milestone_due_on;
+    ALTER TABLE issue_label DROP COLUMN id;
+    ALTER TABLE issue_label DROP COLUMN color;
+    ALTER TABLE issue_label DROP COLUMN description;
+    ALTER TABLE issue_assignee DROP COLUMN id;
+    ALTER TABLE issue_assignee DROP COLUMN name;
+    ALTER TABLE issue_assignee DROP COLUMN is_bot;
+    PRAGMA user_version = 7;";
+
+#[test]
+fn a_store_of_schema_version_7_gets_the_details_with_its_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let path = fixture.mirror()?.path().to_owned();
+    rusqlite::Connection::open(path)?.execute_batch(TO_VERSION_7)?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+    assert_eq!(issue.node_id.as_deref(), Some("I_2"));
+    Ok(())
+}
+
 #[test]
 fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
     let fixture = Fixture::synced()?;
@@ -774,7 +1041,9 @@ fn a_store_of_schema_version_5_gets_the_parents_with_its_next_refresh() -> TestR
         issue.parent = Some(("r".to_owned(), 1));
     }
     let path = fixture.mirror()?.path().to_owned();
-    rusqlite::Connection::open(path)?.execute_batch(
+    let connection = rusqlite::Connection::open(path)?;
+    connection.execute_batch(TO_VERSION_7)?;
+    connection.execute_batch(
         "DROP TABLE milestone;
          ALTER TABLE issue DROP COLUMN parent_repo;
          ALTER TABLE issue DROP COLUMN parent_number;
@@ -922,11 +1191,11 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     fixture.refresh()?;
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    // Full: the events, the comments and the milestones, three pages of issues
-    // and three further pages of labels.
+    // Full: the events, the comments and the milestones, three pages of issues,
+    // three further pages of labels and one page of pull requests.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t6\n\
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\n\
          2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\n"
     );
     Ok(())
@@ -1436,6 +1705,199 @@ fn a_comment_of_a_pull_request_is_not_stored() -> TestResult {
     Ok(())
 }
 
+fn all_pull_requests() -> PullRequestsFilter {
+    PullRequestsFilter {
+        state: PullRequestStateFilter::All,
+        limit: None,
+    }
+}
+
+/// The numbers and states of the stored pull requests, by number.
+fn pull_requests(fixture: &Fixture) -> pinax::Result<Vec<(u64, PullRequestState)>> {
+    let mut stored: Vec<_> = fixture
+        .mirror()?
+        .pull_requests(&all_pull_requests())?
+        .result
+        .into_iter()
+        .map(|pull_request| (pull_request.number, pull_request.state))
+        .collect();
+    stored.sort_unstable_by_key(|(number, _)| *number);
+    Ok(stored)
+}
+
+#[test]
+fn a_listed_pull_request_is_stored_with_its_closing_issues_and_later_as_merged() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture
+        .server
+        .data()
+        .pull_requests
+        .insert(4, fake_pull_request("2026-12-10T00:00:00Z"));
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    let requests = fixture.server.take_requests();
+    assert_eq!(
+        methods(&requests),
+        [
+            ("GET", 304),
+            ("GET", 200),
+            ("POST", 200),
+            ("POST", 200),
+            ("GET", 304),
+            ("GET", 304)
+        ]
+    );
+    // The batch of pull requests and the further page of its second label.
+    assert_eq!(refresh.cost.graphql_points, 2);
+    let answer = fixture.mirror()?.pull_request(4)?;
+    assert!(answer.as_of.is_some());
+    assert_eq!(
+        answer.result,
+        Some(PullRequest {
+            number: 4,
+            node_id: "PR_4".to_owned(),
+            title: "feat: pull request 4".to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            head_ref_name: "feat/4-x".to_owned(),
+            base_ref_name: "main".to_owned(),
+            author: Some("octocat".to_owned()),
+            author_details: Some(Actor {
+                id: "U_1".to_owned(),
+                login: "octocat".to_owned(),
+                name: Some("The Octocat".to_owned()),
+                is_bot: false,
+            }),
+            review_decision: Some("APPROVED".to_owned()),
+            url: "https://github.com/o/r/pull/4".to_owned(),
+            created_at: "2026-11-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-10T00:00:00Z".to_owned(),
+            closed_at: None,
+            merged_at: None,
+            labels: vec![
+                label("a", "ededed", Some("The first")),
+                label("b", "ededed", None)
+            ],
+            closes: vec![reference("r", 1), reference("stranger/r", 5)],
+        })
+    );
+
+    if let Some(pull_request) = fixture.server.data().pull_requests.get_mut(&4) {
+        pull_request.state = "MERGED";
+        pull_request.updated_at = "2026-12-11T00:00:00Z".to_owned();
+    }
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let merged = fixture
+        .mirror()?
+        .pull_request(4)?
+        .result
+        .ok_or("pull request 4 is missing")?;
+    assert_eq!(merged.state, PullRequestState::Merged);
+    assert_eq!(merged.merged_at.as_deref(), Some("2026-12-11T00:00:00Z"));
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_named_only_by_an_event_is_read_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture
+        .server
+        .data()
+        .pull_requests
+        .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+    fixture.refresh()?;
+    fixture.refresh()?;
+    {
+        // A change that does not move `updated_at`.
+        let mut data = fixture.server.data();
+        if let Some(pull_request) = data.pull_requests.get_mut(&4) {
+            pull_request.closes = vec![("r".to_owned(), 2)];
+        }
+        data.events.push((11, 4));
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let pull_request = fixture
+        .mirror()?
+        .pull_request(4)?
+        .result
+        .ok_or("pull request 4 is missing")?;
+    assert_eq!(pull_request.closes, [reference("r", 2)]);
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_reads_all_pull_requests_and_removes_one_github_no_longer_has() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests
+            .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+        let closed = FakePullRequest {
+            state: "CLOSED",
+            ..fake_pull_request("2026-12-01T00:00:00Z")
+        };
+        data.pull_requests.insert(5, closed);
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(
+        pull_requests(&fixture)?,
+        [(4, PullRequestState::Open), (5, PullRequestState::Closed)]
+    );
+
+    fixture.server.data().pull_requests.remove(&4);
+    fixture.environment.wait(24 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    assert_eq!(pull_requests(&fixture)?, [(5, PullRequestState::Closed)]);
+    Ok(())
+}
+
+#[test]
+fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        if let Some(issue) = data.issues.get_mut(&1) {
+            issue.open = true;
+        }
+        data.pull_requests
+            .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+        data.events.push((11, 4));
+    }
+    fixture.refresh()?;
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    let ready: Vec<u64> = mirror
+        .ready(&ReadyFilter::default())?
+        .result
+        .iter()
+        .map(|issue| issue.number)
+        .collect();
+    assert_eq!(ready, [1]);
+    let listed: Vec<u64> = mirror
+        .issues(&IssuesFilter {
+            state: StateFilter::All,
+            limit: None,
+        })?
+        .result
+        .iter()
+        .map(|issue| issue.number)
+        .collect();
+    assert_eq!(listed, [3, 2, 1]);
+    assert_eq!(mirror.show(4)?.result, None);
+    assert_eq!(mirror.issue(4)?, None);
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    assert_eq!(mirror.pull_request(1)?.result, None);
+    Ok(())
+}
+
 #[test]
 fn a_refresh_without_a_comment_change_asks_since_the_last_one_and_gets_304() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1647,6 +2109,33 @@ fn a_new_changed_closed_and_deleted_milestone_is_followed() -> TestResult {
 }
 
 #[test]
+fn the_milestone_details_of_the_issues_follow_a_changed_and_deleted_milestone() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let details = || -> Result<Option<IssueMilestone>, Box<dyn Error + Send + Sync>> {
+        let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+        Ok(issue.milestone_details)
+    };
+
+    // Neither change moves `updated_at` of the issues.
+    fixture.server.data().milestones = vec![fake_milestone(1, "M001 renamed")];
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        details()?,
+        Some(IssueMilestone {
+            number: 1,
+            title: "M001 renamed".to_owned(),
+            description: Some("about 1".to_owned()),
+            due_on: Some("2027-01-31T08:00:00Z".to_owned()),
+        })
+    );
+
+    fixture.server.data().milestones.clear();
+    fixture.refresh()?;
+    assert_eq!(details()?, None);
+    Ok(())
+}
+
+#[test]
 fn a_milestone_without_issues_is_found() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.server.data().milestones = vec![fake_milestone(2, "M002 empty (1.2.0)")];
@@ -1698,13 +2187,16 @@ fn a_store_of_schema_version_6_gets_the_milestones_with_its_next_refresh() -> Te
     fixture.refresh()?;
     let path = fixture.mirror()?.path().to_owned();
     // A store of that version has no `ETag` of the milestones.
-    rusqlite::Connection::open(path)?.execute_batch(
+    let connection = rusqlite::Connection::open(path)?;
+    connection.execute_batch(TO_VERSION_7)?;
+    connection.execute_batch(
         "DROP TABLE milestone;
          DELETE FROM etag WHERE url LIKE '%/milestones?%';
          PRAGMA user_version = 6;",
     )?;
 
-    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    // Migration 8 makes it a full resync, which reads the issue details.
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
     assert_eq!(milestones(&fixture)?, [(1, "M001".to_owned(), State::Open)]);
     Ok(())

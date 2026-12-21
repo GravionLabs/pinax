@@ -2,7 +2,7 @@
 //! refresh reads them again although the copy is young.
 //!
 //! The wrapper knows these writes: the writing `gh issue` subcommands,
-//! `gh pr merge`, `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on an issue
+//! the writing `gh pr` subcommands, `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on an issue
 //! route, `gh api -X PUT` on the merge route of a pull request and GraphQL
 //! mutations through `gh api graphql`. A call whose issues it cannot name marks
 //! the whole repository. Marking never changes the call: an error goes to
@@ -37,7 +37,9 @@ pub(super) enum Write {
         linked: Vec<String>,
         destination: Option<String>,
     },
-    /// `gh pr merge`: it closes issues the call does not name.
+    /// A writing `gh pr` subcommand (`merge`, `create`, `edit`, `close`,
+    /// `reopen`, `ready`, `comment`): it changes the pull requests of the copy,
+    /// and a merge closes issues the call does not name. The whole repository.
     Merge {
         repo: Option<String>,
         pull: Option<String>,
@@ -75,10 +77,27 @@ pub(super) fn write_of(args: &[OsString]) -> Option<Write> {
                 "merge",
                 "rebase",
                 "squash",
+                "fill",
+                "fill-first",
+                "fill-verbose",
+                "draft",
+                "web",
+                "dry-run",
+                "editor",
+                "no-maintainer-edit",
+                "create-if-none",
+                "delete-last",
+                "edit-last",
+                "yes",
+                "remove-milestone",
             ];
-            let parsed = parse(rest, &booleans, &['d', 'm', 'r', 's']);
+            let parsed = parse(rest, &booleans, &['d', 'm', 'r', 's', 'f', 'w', 'e']);
             let (&command, pulls) = parsed.words.split_first()?;
-            (command == "merge" && !parsed.help).then(|| Write::Merge {
+            let writes = matches!(
+                command,
+                "merge" | "create" | "new" | "edit" | "close" | "reopen" | "ready" | "comment"
+            );
+            (writes && !parsed.help).then(|| Write::Merge {
                 repo: parsed.last(&["repo", "R"]),
                 pull: pulls.first().map(|&pull| pull.to_owned()),
             })
@@ -179,7 +198,9 @@ fn api_write(args: &[&str], rest: &[&str]) -> Option<Write> {
             }
         })
         .map(str::to_owned);
-    if route.trim_start_matches('/') == "graphql" {
+    // The call of a GraphQL query carries its operation name after the route.
+    let graphql_route = route.split(' ').next().unwrap_or(route);
+    if graphql_route.trim_start_matches('/') == "graphql" {
         return graphql(rest, hostname);
     }
     let is = |name: &str| method.eq_ignore_ascii_case(name);
@@ -568,7 +589,7 @@ impl Write {
 }
 
 /// Host, owner and repository.
-type Repository = (String, String, String);
+pub(crate) type Repository = (String, String, String);
 type Targets = BTreeMap<Repository, Option<BTreeSet<u64>>>;
 
 /// Adds an issue, or with `None` the whole repository.
@@ -630,7 +651,7 @@ fn variable(name: &str) -> Option<String> {
 }
 
 /// The repository of a command: `-R`, else `GH_REPO`, else a git remote.
-fn repository(named: Option<&str>) -> Option<Repository> {
+pub(crate) fn repository(named: Option<&str>) -> Option<Repository> {
     match named.map(str::to_owned).or_else(|| variable("GH_REPO")) {
         Some(name) => named_repository(&name),
         None => remote_repository(),

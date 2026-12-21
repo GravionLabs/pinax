@@ -3,25 +3,27 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::process::{Command, ExitCode};
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pinax::sync::{Api, Environment, System, Token};
 use pinax::{
-    Answer, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Mirror, Outcome, ReadyFilter,
-    RefreshOptions, State, StateFilter, Status, TreeNode,
+    Answer, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Mirror, Outcome, PullRequest,
+    PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, RefreshOptions,
+    SearchFilter, SearchHit, State, StateFilter, Status, TreeNode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{config, init, mcp};
 
-const COMMANDS: [&str; 11] = [
+const COMMANDS: [&str; 13] = [
     "list",
     "ready",
     "blocked",
     "show",
     "tree",
     "milestone",
+    "search",
+    "prs",
     "refresh",
     "status",
     "mcp",
@@ -76,6 +78,29 @@ enum Verb {
     /// One milestone with its issues, or all milestones without a title
     Milestone {
         title: Option<String>,
+        #[command(flatten)]
+        query: Query,
+    },
+    /// Issues whose title, body or comments match the words, the best first
+    Search {
+        /// FTS5 query syntax: words, "phrases", OR, NOT, prefixes word*
+        #[arg(required = true, value_name = "TERMS")]
+        terms: Vec<String>,
+        #[arg(long, value_enum, default_value_t)]
+        state: ListState,
+        /// At most this many, the best
+        #[arg(long, value_name = "N", default_value_t = 20)]
+        limit: usize,
+        #[command(flatten)]
+        query: Query,
+    },
+    /// Pull requests, the most recently updated first
+    Prs {
+        #[arg(long, value_enum, default_value_t)]
+        state: PrState,
+        /// At most this many, the most recently updated [default: all]
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
         #[command(flatten)]
         query: Query,
     },
@@ -141,6 +166,29 @@ impl From<ListState> for StateFilter {
             ListState::Open => Self::Open,
             ListState::Closed => Self::Closed,
             ListState::All => Self::All,
+        }
+    }
+}
+
+/// Which pull requests `prs` shows by their state, on the command line and
+/// over MCP.
+#[derive(Clone, Copy, Default, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PrState {
+    #[default]
+    Open,
+    Closed,
+    Merged,
+    All,
+}
+
+impl From<PrState> for PullRequestStateFilter {
+    fn from(state: PrState) -> Self {
+        match state {
+            PrState::Open => Self::Open,
+            PrState::Closed => Self::Closed,
+            PrState::Merged => Self::Merged,
+            PrState::All => Self::All,
         }
     }
 }
@@ -367,25 +415,15 @@ pub(crate) fn refresh(
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
-/// N of the ADR, when nobody names another one.
-const DEFAULT_MAX_AGE: u64 = 30;
-
 /// The store, refreshed first when it is older than `--max-age`.
 pub(crate) fn current(
     mut mirror: Mirror,
     account: Option<String>,
     max_age: Option<u64>,
 ) -> Result<Mirror, Failure> {
-    let max_age = match max_age {
-        Some(seconds) => seconds,
-        None => config::max_age()?.unwrap_or(DEFAULT_MAX_AGE),
-    };
-    let options = RefreshOptions {
-        account,
-        min_age: Duration::from_secs(max_age),
-        ..RefreshOptions::default()
-    };
-    refresh(&mut mirror, &options)?;
+    mirror
+        .refresh_by_age_in(&Process, account, max_age)
+        .map_err(|error| Failure::Error(error.to_string()))?;
     Ok(mirror)
 }
 
@@ -475,6 +513,78 @@ fn list(query: &Query, state: ListState, limit: Option<usize>) -> Result<String,
     render(query.target.json, &answer, || listed(&answer.result))
 }
 
+/// The answer of `prs` and of the MCP tool.
+pub(crate) fn prs(
+    mirror: &Mirror,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<Answer<Vec<PullRequest>>, Failure> {
+    let filter = PullRequestsFilter {
+        state: state.into(),
+        limit,
+    };
+    Ok(mirror.pull_requests(&filter)?)
+}
+
+/// `prs`: one line per pull request.
+fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<String, Failure> {
+    let answer = prs(&of(query)?, state, limit)?;
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for pull_request in &answer.result {
+            let name = match pull_request.state {
+                PullRequestState::Open if pull_request.is_draft => "draft",
+                PullRequestState::Open => "open",
+                PullRequestState::Closed => "closed",
+                PullRequestState::Merged => "merged",
+            };
+            line(
+                &mut text,
+                &format!(
+                    "#{}  {name}  {}  ({})",
+                    pull_request.number, pull_request.title, pull_request.head_ref_name
+                ),
+            );
+        }
+        text
+    })
+}
+
+/// The answer of `search` and of the MCP tool; an invalid query is a usage error.
+pub(crate) fn search(
+    mirror: &Mirror,
+    terms: &str,
+    state: ListState,
+    limit: usize,
+) -> Result<Answer<Vec<SearchHit>>, Failure> {
+    let filter = SearchFilter {
+        state: state.into(),
+        limit: Some(limit),
+    };
+    mirror.search(terms, &filter).map_err(|error| match error {
+        pinax::Error::InvalidQuery(_) => Failure::Usage(error.to_string()),
+        error => error.into(),
+    })
+}
+
+/// `search`: one line per issue with its snippet below.
+fn search_command(
+    query: &Query,
+    terms: &[String],
+    state: ListState,
+    limit: usize,
+) -> Result<String, Failure> {
+    let answer = search(&of(query)?, &terms.join(" "), state, limit)?;
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for hit in &answer.result {
+            summary(&mut text, hit.number, hit.state, &hit.title);
+            line(&mut text, &format!("    {}", hit.snippet));
+        }
+        text
+    })
+}
+
 /// `blocked`, each issue with what blocks it.
 fn blocked(query: &Query) -> Result<String, Failure> {
     let answer = of(query)?.blocked()?;
@@ -530,6 +640,17 @@ fn answer(command: Verb) -> Result<String, Failure> {
             Some(title) => milestone(&query, &title),
             None => milestones(&query),
         },
+        Verb::Search {
+            terms,
+            state,
+            limit,
+            query,
+        } => search_command(&query, &terms, state, limit),
+        Verb::Prs {
+            state,
+            limit,
+            query,
+        } => prs_command(&query, state, limit),
         Verb::Refresh {
             full,
             target,
@@ -662,8 +783,27 @@ fn summaries(issues: &[IssueSummary]) -> String {
     let mut text = String::new();
     for issue in issues {
         summary(&mut text, issue.number, issue.state, &issue.title);
+        if !issue.pull_requests.is_empty() {
+            line(&mut text, &format!("    {}", closing(&issue.pull_requests)));
+        }
     }
     text
+}
+
+/// `closed by: #12 (draft), #14`.
+fn closing(pull_requests: &[pinax::ClosingPullRequest]) -> String {
+    let names: Vec<String> = pull_requests
+        .iter()
+        .map(|pull_request| {
+            let draft = if pull_request.is_draft {
+                " (draft)"
+            } else {
+                ""
+            };
+            format!("#{}{draft}", pull_request.number)
+        })
+        .collect();
+    format!("closed by: {}", names.join(", "))
 }
 
 fn listed(issues: &[ListedIssue]) -> String {
@@ -731,6 +871,25 @@ fn detail(detail: &IssueDetail) -> String {
         format!("parent: {}", links(issue.parent.as_slice())),
         format!("sub-issues: {}", links(&issue.sub_issues)),
         format!("blocked by: {}", links(&issue.blocked_by)),
+        format!(
+            "pull requests: {}",
+            list(
+                &detail
+                    .pull_requests
+                    .iter()
+                    .map(|pull_request| format!(
+                        "#{} {}{}",
+                        pull_request.number,
+                        pull_request.head_ref_name,
+                        if pull_request.is_draft {
+                            " (draft)"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        ),
         String::new(),
     ] {
         line(&mut text, &row);

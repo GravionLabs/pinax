@@ -5,7 +5,10 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, process, thread};
 
-use pinax::{Issue, IssueRef, Mirror, State, SyncState};
+use pinax::{
+    Actor, Issue, IssueMilestone, IssueRef, Label, Mirror, PullRequestStateFilter,
+    PullRequestsFilter, SearchFilter, State, StateFilter, SyncState,
+};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -62,6 +65,41 @@ fn issue(number: u64) -> Issue {
         parent: Some(reference("skills", 2)),
         sub_issues: vec![reference("pinax", 7), reference("poimen", 7)],
         blocked_by: vec![reference("pinax", 3), reference("skills", 12)],
+        node_id: Some(format!("I_kw{number}")),
+        author_details: Some(actor("U_1", "octocat", Some("The Octocat"), false)),
+        milestone_details: Some(IssueMilestone {
+            number: 1,
+            title: "M001".to_owned(),
+            description: Some("First release".to_owned()),
+            due_on: Some("2027-01-31T00:00:00Z".to_owned()),
+        }),
+        label_details: vec![
+            Label {
+                id: "LA_1".to_owned(),
+                name: "area:store".to_owned(),
+                color: "d73a4a".to_owned(),
+                description: Some("The store".to_owned()),
+            },
+            Label {
+                id: "LA_2".to_owned(),
+                name: "size:S".to_owned(),
+                color: "ededed".to_owned(),
+                description: None,
+            },
+        ],
+        assignee_details: vec![
+            actor("BOT_1", "hubot", None, true),
+            actor("U_1", "octocat", Some("The Octocat"), false),
+        ],
+    }
+}
+
+fn actor(id: &str, login: &str, name: Option<&str>, is_bot: bool) -> Actor {
+    Actor {
+        id: id.to_owned(),
+        login: login.to_owned(),
+        name: name.map(str::to_owned),
+        is_bot,
     }
 }
 
@@ -95,6 +133,11 @@ fn writing_an_issue_again_replaces_its_lists_and_links() -> TestResult {
         parent: None,
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
+        node_id: None,
+        author_details: None,
+        milestone_details: None,
+        label_details: Vec::new(),
+        assignee_details: Vec::new(),
         ..issue(5)
     };
 
@@ -169,7 +212,7 @@ fn a_name_that_leaves_the_store_directory_is_refused() -> TestResult {
 fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     let root = TempDir::new()?;
     let path = open(root.path())?.path().to_owned();
-    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 9)?;
+    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 11)?;
 
     let result = open(root.path());
 
@@ -178,8 +221,194 @@ fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     };
     assert_eq!(
         error.to_string(),
-        "the store has schema version 9, this pinax supports up to version 7; update pinax"
+        "the store has schema version 11, this pinax supports up to version 10; update pinax"
     );
+    Ok(())
+}
+
+/// Takes a store back to version 9, before it kept the pull requests.
+const TO_VERSION_9: &str = "
+    DROP TABLE closes;
+    DROP TABLE pull_request_label;
+    DROP TABLE pull_request;
+    PRAGMA user_version = 9;";
+
+#[test]
+fn a_store_of_version_9_keeps_its_issues_and_is_due_for_a_full_resync() -> TestResult {
+    let root = TempDir::new()?;
+    let path = open(root.path())?.path().to_owned();
+    let mut mirror = open(root.path())?;
+    mirror.write_issue(&issue(5))?;
+    mirror.write_sync_state(&SyncState {
+        since: Some("2026-12-20T00:00:00Z".to_owned()),
+        etags: [("issues".to_owned(), "\"a\"".to_owned())].into(),
+        last_full_resync: Some("2026-12-19T00:00:00Z".to_owned()),
+    })?;
+    drop(mirror);
+    rusqlite::Connection::open(&path)?.execute_batch(TO_VERSION_9)?;
+
+    let mirror = open(root.path())?;
+
+    assert_eq!(mirror.issue(5)?, Some(issue(5)));
+    let all = PullRequestsFilter {
+        state: PullRequestStateFilter::All,
+        limit: None,
+    };
+    assert_eq!(mirror.pull_requests(&all)?.result, []);
+    let state = mirror.sync_state()?;
+    assert_eq!(state.since.as_deref(), Some("2026-12-20T00:00:00Z"));
+    assert_eq!(state.last_full_resync, None);
+    Ok(())
+}
+
+/// A store as pinax wrote it before it kept the details `gh` prints.
+fn store_of_version_7(root: &Path) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let path = open(root)?.path().to_owned();
+    let mut mirror = open(root)?;
+    mirror.write_issue(&issue(5))?;
+    mirror.write_sync_state(&SyncState {
+        since: Some("2026-12-20T00:00:00Z".to_owned()),
+        etags: [("issues".to_owned(), "\"a\"".to_owned())].into(),
+        last_full_resync: Some("2026-12-19T00:00:00Z".to_owned()),
+    })?;
+    drop(mirror);
+    rusqlite::Connection::open(&path)?.execute_batch(TO_VERSION_9)?;
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "DROP TABLE issue_search;
+         ALTER TABLE issue DROP COLUMN node_id;
+         ALTER TABLE issue DROP COLUMN author_id;
+         ALTER TABLE issue DROP COLUMN author_name;
+         ALTER TABLE issue DROP COLUMN author_is_bot;
+         ALTER TABLE issue DROP COLUMN milestone_number;
+         ALTER TABLE issue DROP COLUMN milestone_description;
+         ALTER TABLE issue DROP COLUMN milestone_due_on;
+         ALTER TABLE issue_label DROP COLUMN id;
+         ALTER TABLE issue_label DROP COLUMN color;
+         ALTER TABLE issue_label DROP COLUMN description;
+         ALTER TABLE issue_assignee DROP COLUMN id;
+         ALTER TABLE issue_assignee DROP COLUMN name;
+         ALTER TABLE issue_assignee DROP COLUMN is_bot;
+         PRAGMA user_version = 7;",
+    )?;
+    Ok(path)
+}
+
+#[test]
+fn a_store_of_version_7_keeps_its_issues_and_is_due_for_a_full_resync() -> TestResult {
+    let root = TempDir::new()?;
+    store_of_version_7(root.path())?;
+
+    let mirror = open(root.path())?;
+
+    let without_details = Issue {
+        node_id: None,
+        author_details: None,
+        milestone_details: None,
+        label_details: Vec::new(),
+        assignee_details: Vec::new(),
+        ..issue(5)
+    };
+    assert_eq!(mirror.issue(5)?, Some(without_details));
+    let state = mirror.sync_state()?;
+    assert_eq!(state.since.as_deref(), Some("2026-12-20T00:00:00Z"));
+    assert_eq!(state.last_full_resync, None);
+    Ok(())
+}
+
+fn searched(mirror: &Mirror, query: &str) -> pinax::Result<Vec<(u64, String)>> {
+    let filter = SearchFilter {
+        state: StateFilter::All,
+        limit: None,
+    };
+    Ok(mirror
+        .search(query, &filter)?
+        .result
+        .into_iter()
+        .map(|hit| (hit.number, hit.snippet))
+        .collect())
+}
+
+#[test]
+fn a_store_of_version_8_is_migrated_with_its_issues_and_comments_in_the_index() -> TestResult {
+    let root = TempDir::new()?;
+    let path = open(root.path())?.path().to_owned();
+    let mut mirror = open(root.path())?;
+    mirror.write_issue(&issue(5))?;
+    mirror.write_issue(&Issue {
+        title: "[Bug] fix(sync): lost pages".to_owned(),
+        body: "Paging stops early.".to_owned(),
+        ..issue(6)
+    })?;
+    drop(mirror);
+    rusqlite::Connection::open(&path)?.execute_batch(TO_VERSION_9)?;
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "DROP TABLE issue_search;
+         INSERT INTO comment VALUES
+             (2, 6, 'hubot', 'MEMBER', '2026-12-04T10:00:00Z', '2026-12-04T10:00:00Z',
+              'Seen with a zebra repository.'),
+             (1, 6, 'octocat', 'MEMBER', '2026-12-03T10:00:00Z', '2026-12-03T10:00:00Z',
+              'First comment.');
+         PRAGMA user_version = 8;",
+    )?;
+
+    let mirror = open(root.path())?;
+
+    assert_eq!(
+        searched(&mirror, "zebra")?,
+        [(
+            6,
+            "First comment.\nSeen with a **zebra** repository.".to_owned()
+        )]
+    );
+    assert_eq!(
+        searched(&mirror, "umlauts")?,
+        [(5, "## Overview\n\nText with **ümlauts**.".to_owned())]
+    );
+    assert_eq!(
+        searched(&mirror, "store")?,
+        [(5, "[PBI] feat(**store**): a **store**".to_owned())]
+    );
+    assert_eq!(searched(&mirror, "missing")?, []);
+    Ok(())
+}
+
+#[test]
+fn a_query_that_is_no_fts5_syntax_is_an_invalid_query() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    mirror.write_issue(&issue(5))?;
+
+    for query in ["\"open", "store AND", "nosuchcolumn: store"] {
+        let result = searched(&mirror, query);
+
+        assert!(
+            matches!(&result, Err(pinax::Error::InvalidQuery(reason)) if !reason.is_empty()),
+            "{query}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_migration_leaves_the_store_at_its_old_version() -> TestResult {
+    let root = TempDir::new()?;
+    let path = store_of_version_7(root.path())?;
+    // Migration 8 adds this column again and fails.
+    rusqlite::Connection::open(&path)?
+        .execute_batch("ALTER TABLE issue_assignee ADD COLUMN is_bot INTEGER;")?;
+
+    let result = open(root.path());
+
+    assert!(result.is_err(), "{result:?}");
+    let connection = rusqlite::Connection::open(&path)?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, 7);
+    let added: i64 = connection.query_row(
+        "SELECT count(*) FROM pragma_table_info('issue') WHERE name = 'node_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(added, 0);
     Ok(())
 }
 

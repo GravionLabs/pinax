@@ -126,7 +126,9 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "milestone",
             "refresh",
             "status",
-            "list"
+            "list",
+            "search",
+            "prs"
         ]
     );
 
@@ -139,6 +141,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "tree" => json!({ "nr": 1 }),
             "milestone" => json!({ "title": "M1" }),
             "refresh" => json!({ "full": true }),
+            "search" => json!({ "query": "comment" }),
             _ => json!({}),
         };
         let result = server.call(name, &arguments)?;
@@ -162,6 +165,8 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[5]["outcome"], "full");
     assert_eq!(answers[6]["repository"], "github.com/o/r");
     assert_eq!(answers[7]["result"][0]["number"], 4);
+    assert_eq!(answers[8]["result"][0]["number"], 2);
+    assert_eq!(answers[9]["result"][0]["number"], 10);
 
     assert!(!fixture.requests().is_empty());
     assert_eq!(fixture.writes(), Vec::<String>::new());
@@ -261,6 +266,133 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
     for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
         let result = server.call("list", &arguments)?;
         assert_eq!(result["isError"], true, "{arguments}");
+    }
+    Ok(())
+}
+
+#[test]
+fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let prs = tools
+        .iter()
+        .find(|tool| tool["name"] == "prs")
+        .ok_or("no prs")?;
+    let properties = &prs["inputSchema"]["properties"];
+    assert_eq!(
+        properties["state"]["enum"],
+        json!(["open", "closed", "merged", "all"])
+    );
+    assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(prs["inputSchema"]["required"], json!([]));
+
+    for (arguments, options) in [
+        (json!({}), &[][..]),
+        (json!({ "state": "closed" }), &["--state", "closed"]),
+        (json!({ "state": "merged" }), &["--state", "merged"]),
+        (
+            json!({ "state": "all", "limit": 3 }),
+            &["--state", "all", "--limit", "3"],
+        ),
+    ] {
+        let result = server.call("prs", &arguments)?;
+        check(&result["structuredContent"], &prs["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["prs", "--repo", "o/r", "--json"])
+            .args(options)
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{arguments}"
+        );
+    }
+    let merged = server.call("prs", &json!({ "state": "merged" }))?;
+    assert_eq!(merged["structuredContent"]["result"][0]["number"], 12);
+
+    for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
+        let result = server.call("prs", &arguments)?;
+        assert_eq!(result["isError"], true, "{arguments}");
+    }
+
+    let shown = server.call("show", &json!({ "nr": 2 }))?;
+    assert_eq!(
+        shown["structuredContent"]["result"]["pull_requests"][0]["number"],
+        10
+    );
+    Ok(())
+}
+
+#[test]
+fn search_answers_as_the_command_with_its_query_state_and_limit_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let search = tools
+        .iter()
+        .find(|tool| tool["name"] == "search")
+        .ok_or("no search")?;
+    let properties = &search["inputSchema"]["properties"];
+    assert_eq!(properties["query"]["type"], "string");
+    assert_eq!(
+        properties["state"]["enum"],
+        json!(["open", "closed", "all"])
+    );
+    assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(search["inputSchema"]["required"], json!(["query"]));
+
+    for (arguments, options) in [
+        (json!({ "query": "comment" }), &["comment"][..]),
+        (json!({ "query": "body" }), &["body"]),
+        (
+            json!({ "query": "body", "state": "closed" }),
+            &["body", "--state", "closed"],
+        ),
+        (
+            json!({ "query": "body", "state": "all", "limit": 3 }),
+            &["body", "--state", "all", "--limit", "3"],
+        ),
+        (
+            json!({ "query": "four OR fiv*", "state": "all" }),
+            &["four OR fiv*", "--state", "all"],
+        ),
+    ] {
+        let result = server.call("search", &arguments)?;
+        check(&result["structuredContent"], &search["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["search", "--repo", "o/r", "--json"])
+            .args(options)
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{arguments}"
+        );
+        assert!(
+            result["structuredContent"]["result"]
+                .as_array()
+                .is_some_and(|hits| !hits.is_empty()),
+            "{arguments}"
+        );
+    }
+
+    for (arguments, message) in [
+        (json!({ "query": "\"body" }), "invalid search query: "),
+        (json!({}), "missing field `query`"),
+        (json!({ "query": "x", "state": "x" }), "unknown variant"),
+        (json!({ "query": "x", "limit": -1 }), "invalid value"),
+    ] {
+        let result = server.call("search", &arguments)?;
+        assert_eq!(result["isError"], true, "{arguments}");
+        let text = result["content"][0]["text"].as_str().ok_or("no text")?;
+        assert!(text.contains(message), "{arguments}: {text}");
     }
     Ok(())
 }

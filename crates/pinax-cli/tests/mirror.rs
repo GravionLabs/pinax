@@ -162,7 +162,8 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     let first = fixture.json("refresh", &["refresh"])?;
     assert_eq!(first["outcome"], "full");
     assert_eq!(first["rest_calls"], 3);
-    assert_eq!(first["graphql_points"], 1);
+    // The issues and the pull requests, one query each.
+    assert_eq!(first["graphql_points"], 2);
 
     let status = fixture.json("status", &["status"])?;
     assert_eq!(status["repository"], "github.com/o/r");
@@ -174,7 +175,7 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     assert!(status["age_seconds"].as_u64().is_some_and(|age| age < 60));
     assert!(status["last_full_resync"].is_string());
     assert_eq!(status["last_cost"]["rest_calls"], 3);
-    assert_eq!(status["last_cost"]["graphql_points"], 1);
+    assert_eq!(status["last_cost"]["graphql_points"], 2);
 
     // Forced although the copy is new.
     assert_eq!(
@@ -209,7 +210,7 @@ fn without_json_a_short_table_without_control_characters() -> TestResult {
 
     assert_eq!(
         fixture.text(&["ready", "--repo", "o/r"])?,
-        "#2  open  [PBI] two\n#4  open  [PBI] four\n"
+        "#2  open  [PBI] two\n    closed by: #10, #11 (draft)\n#4  open  [PBI] four\n"
     );
     assert_eq!(
         fixture.text(&["blocked", "--repo", "o/r"])?,
@@ -415,5 +416,186 @@ fn list_takes_the_repository_the_account_and_the_max_age() -> TestResult {
     for args in [&["list", "--state", "x"][..], &["list", "--limit", "-1"]] {
         assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn search_finds_a_word_only_in_a_comment_and_an_edited_body_after_a_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let commented = fixture.json("search", &["search", "comment"])?;
+    assert_eq!(
+        commented["result"],
+        json!([{
+            "number": 2,
+            "title": "[PBI] two",
+            "state": "open",
+            "labels": ["ready"],
+            "snippet": "**comment** 11\n**comment** 12",
+        }])
+    );
+    assert_eq!(
+        fixture.text(&["search", "comment", "--repo", "o/r"])?,
+        "#2  open  [PBI] two\n    **comment** 11 **comment** 12\n"
+    );
+
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({ "3": "now about a pelican" }).to_string(),
+    )?;
+    assert_eq!(
+        numbers(&fixture.json("search", &["search", "pelican"])?),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        fixture.json("refresh", &["refresh"])?["outcome"],
+        "incremental"
+    );
+    assert_eq!(
+        numbers(&fixture.json("search", &["search", "pelican"])?),
+        [3]
+    );
+    assert_eq!(
+        numbers(&fixture.json("search", &["search", "second"])?),
+        [1, 4, 2],
+        "the old body is no longer found"
+    );
+    Ok(())
+}
+
+#[test]
+fn search_takes_the_state_the_limit_and_fts5_query_syntax() -> TestResult {
+    let fixture = Fixture::new()?;
+    let found = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        Ok(numbers(
+            &fixture.json("search", &[&["search"][..], args].concat())?,
+        ))
+    };
+
+    // The comments make issue 2 longer: bm25 ranks it below the others.
+    assert_eq!(found(&["body"])?, [1, 3, 4, 2], "open by default");
+    assert_eq!(found(&["body", "--state", "open"])?, [1, 3, 4, 2]);
+    assert_eq!(found(&["body", "--state", "closed"])?, [5]);
+    assert_eq!(found(&["body", "--state", "all"])?, [1, 3, 4, 5, 2]);
+    assert_eq!(found(&["body", "--limit", "2"])?, [1, 3]);
+    assert_eq!(
+        found(&["body", "--state", "all", "--limit", "0"])?,
+        Vec::<u64>::new()
+    );
+    assert_eq!(found(&["\"body 3\""])?, [3], "a phrase");
+    assert_eq!(found(&["four", "OR", "five", "--state", "all"])?, [4, 5]);
+    assert_eq!(found(&["fou*"])?, [4], "a prefix");
+    assert_eq!(found(&["body", "NOT", "two"])?, [1, 3, 4]);
+    // The word in the title ranks above the same word in a comment.
+    assert_eq!(found(&["two", "OR", "comment"])?, [2]);
+    Ok(())
+}
+
+#[test]
+fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let out = fixture.pinax(&["search", "\"body", "--repo", "o/r", "--json"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        message.starts_with("pinax: invalid search query: "),
+        "{message}"
+    );
+
+    for args in [
+        &["search", "--repo", "o/r"][..],
+        &["search", "x", "--state", "x", "--repo", "o/r"],
+        &["search", "x", "--limit", "-1", "--repo", "o/r"],
+    ] {
+        assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn prs_lists_each_state_as_json_of_its_schema() -> TestResult {
+    let fixture = Fixture::new()?;
+    let numbers = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        let answer = fixture.json("prs", &[&["prs"][..], args].concat())?;
+        assert!(answer["as_of"].is_string(), "{answer}");
+        Ok(numbers(&answer))
+    };
+
+    assert_eq!(numbers(&[])?, [10, 11], "open is the default");
+    assert_eq!(numbers(&["--state", "open"])?, [10, 11]);
+    assert_eq!(numbers(&["--state", "closed"])?, [12, 13]);
+    assert_eq!(numbers(&["--state", "merged"])?, [12]);
+    assert_eq!(numbers(&["--state", "all"])?, [10, 11, 12, 13]);
+    assert_eq!(numbers(&["--state", "all", "--limit", "3"])?, [10, 11, 12]);
+    assert_eq!(numbers(&["--limit", "0"])?, Vec::<u64>::new());
+
+    let all = fixture.json("prs", &["prs", "--state", "all"])?;
+    let first = &all["result"][0];
+    assert_eq!(first["title"], "feat: pull request 10");
+    assert_eq!(first["state"], "open");
+    assert_eq!(first["is_draft"], false);
+    assert_eq!(first["head_ref_name"], "feat/10-x");
+    assert_eq!(first["closes"], json!([{ "repo": "r", "number": 2 }]));
+    assert_eq!(all["result"][1]["is_draft"], true);
+    assert_eq!(all["result"][2]["state"], "merged");
+    assert_eq!(all["result"][3]["state"], "closed");
+    Ok(())
+}
+
+#[test]
+fn prs_prints_a_short_table_and_rejects_a_wrong_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    assert_eq!(
+        fixture.text(&["prs", "--repo", "o/r", "--state", "all"])?,
+        "#10  open  feat: pull request 10  (feat/10-x)\n\
+         #11  draft  feat: pull request 11  (feat/11-x)\n\
+         #12  merged  feat: pull request 12  (feat/12-x)\n\
+         #13  closed  feat: pull request 13  (feat/13-x)\n"
+    );
+    for args in [&["prs", "--state", "x"][..], &["prs", "--limit", "-1"]] {
+        assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn show_and_ready_list_the_open_pull_requests_that_close_an_issue() -> TestResult {
+    let fixture = Fixture::new()?;
+    let closing = json!([
+        { "number": 10, "title": "feat: pull request 10", "is_draft": false,
+          "head_ref_name": "feat/10-x" },
+        { "number": 11, "title": "feat: pull request 11", "is_draft": true,
+          "head_ref_name": "feat/11-x" },
+    ]);
+
+    let shown = fixture.json("show", &["show", "2"])?;
+    assert_eq!(shown["result"]["pull_requests"], closing);
+    // A merged or closed pull request, and one that closes another repository's
+    // issue, are not listed.
+    for number in ["3", "4"] {
+        let shown = fixture.json("show", &["show", number])?;
+        assert_eq!(shown["result"].get("pull_requests"), None, "#{number}");
+    }
+    assert!(
+        fixture
+            .text(&["show", "2", "--repo", "o/r"])?
+            .contains("\npull requests: #10 feat/10-x, #11 feat/11-x (draft)\n")
+    );
+
+    let ready = fixture.json("ready", &["ready"])?;
+    assert_eq!(
+        numbers(&ready),
+        [2, 4],
+        "ready keeps an issue with a pull request"
+    );
+    assert_eq!(ready["result"][0]["pull_requests"], closing);
+    assert_eq!(ready["result"][1].get("pull_requests"), None);
+    assert!(
+        fixture
+            .text(&["ready", "--repo", "o/r"])?
+            .contains("#2  open  [PBI] two\n    closed by: #10, #11 (draft)\n")
+    );
     Ok(())
 }

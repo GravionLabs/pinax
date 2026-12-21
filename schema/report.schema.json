@@ -21,21 +21,56 @@
     "calls": {
       "type": "object",
       "description": "The gh calls by the quota they draw on, without the mirror's refreshes.",
-      "required": ["total", "rest", "graphql", "other", "cache"],
+      "required": ["total", "rest", "graphql", "other", "cache", "quota", "saved"],
       "additionalProperties": false,
       "properties": {
+        "quota": {
+          "type": "object",
+          "description": "The quota the calls cost, estimated from the call log: a hit or mirror call costs 0, any other call of a class 1. The mirror's refreshes are not in it.",
+          "required": ["rest_requests", "graphql_points", "search_requests"],
+          "additionalProperties": false,
+          "properties": {
+            "rest_requests": {
+              "$ref": "#/$defs/count",
+              "description": "REST requests against the core limit, search requests excluded."
+            },
+            "graphql_points": {
+              "$ref": "#/$defs/count",
+              "description": "An estimate and a floor: 1 point per GraphQL call, the real cost is not in the log."
+            },
+            "search_requests": {
+              "$ref": "#/$defs/count",
+              "description": "Calls of api search/… and gh search, which have a limit of their own."
+            }
+          }
+        },
+        "saved": {
+          "type": "object",
+          "description": "Calls that cost no quota.",
+          "required": ["calls", "cache_hit", "mirror"],
+          "additionalProperties": false,
+          "properties": {
+            "calls": { "$ref": "#/$defs/count", "description": "cache_hit + mirror." },
+            "cache_hit": { "$ref": "#/$defs/count" },
+            "mirror": { "$ref": "#/$defs/count" }
+          }
+        },
         "total": { "$ref": "#/$defs/count" },
         "rest": { "$ref": "#/$defs/count" },
         "graphql": { "$ref": "#/$defs/count" },
         "other": { "$ref": "#/$defs/count" },
         "cache": {
           "type": "object",
-          "required": ["hit", "miss", "pass"],
+          "required": ["hit", "miss", "pass", "mirror"],
           "additionalProperties": false,
           "properties": {
             "hit": { "$ref": "#/$defs/count" },
             "miss": { "$ref": "#/$defs/count" },
-            "pass": { "$ref": "#/$defs/count" }
+            "pass": { "$ref": "#/$defs/count" },
+            "mirror": {
+              "$ref": "#/$defs/count",
+              "description": "Answered from the mirror, without asking GitHub."
+            }
           }
         }
       }
@@ -68,7 +103,15 @@
             "properties": {
               "cwd": { "type": "string" },
               "agent": { "type": "string" },
-              "calls": { "$ref": "#/$defs/count" }
+              "calls": { "$ref": "#/$defs/count" },
+              "parent": {
+                "type": ["string", "null"],
+                "description": "On a row without an agent: the command name of the process that ran gh, null when unknown. Absent on the other rows."
+              },
+              "grandparent": {
+                "type": ["string", "null"],
+                "description": "On a row without an agent: the command name of the parent's parent, null when unknown. Absent on the other rows."
+              }
             }
           }
         },

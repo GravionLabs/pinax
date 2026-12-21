@@ -15,6 +15,10 @@ const USAGE: &str = "usage: pinax --version
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax list [--state open|closed|all] [--limit <n>]
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
+       pinax search <terms>... [--state open|closed|all] [--limit <n>]
+             [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
+       pinax prs [--state open|closed|merged|all] [--limit <n>]
+             [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax blocked|show <nr>|tree <nr>|milestone [<title>]
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax refresh [--full] [--repo [host/]owner/repo] [--account <name>] [--json]
@@ -61,7 +65,7 @@ fn is_gh(program: &Path) -> bool {
 
 /// The exit code of `gh` may be any number, which `ExitCode` cannot hold.
 fn run_gh(args: &[OsString]) -> ! {
-    std::process::exit(wrapper::run(args))
+    std::process::exit(wrapper::run_in(args, &mirror::Process))
 }
 
 fn usage() -> ExitCode {

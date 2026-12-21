@@ -19,11 +19,15 @@ const DAY: &str = "2026-12-19";
 
 const EXPECTED: &str =
     "2026-12-19 (UTC): 8 calls: REST 3, GraphQL 4, other 1; cache: hit 1, miss 1, pass 1
+estimated quota: REST core 2, GraphQL points 4 (at least), search 0
+saved: 1 calls (cache hit 1, mirror 0)
 
 07:00 UTC: 7 calls: REST 3, GraphQL 4, other 0; cache: hit 1, miss 1, pass 1
+  estimated quota: REST core 2, GraphQL points 4 (at least), search 0
+  saved: 1 calls (cache hit 1, mirror 0)
   by directory and agent:
      5  /w/a  claude
-     2  /w/b  -
+     2  /w/b  - (zsh > node)
   by call:
      3  graphql  pr checks
      2  rest     api repos/o/r/pulls
@@ -34,8 +38,10 @@ const EXPECTED: &str =
      2  api repos/o/r/pulls  /w/a  shortest gap 60 s
 
 09:00 UTC: 1 call: REST 0, GraphQL 0, other 1
+  estimated quota: REST core 0, GraphQL points 0 (at least), search 0
+  saved: 0 calls (cache hit 0, mirror 0)
   by directory and agent:
-     1  /w/b  -
+     1  /w/b  - (zsh > node)
   by call:
      1  other    auth status
   polls: none
@@ -176,6 +182,171 @@ fn lists_hours_callers_calls_and_polls_of_a_day_from_a_fixed_log() -> TestResult
     Ok(())
 }
 
+/// Rows without an agent: a parent and its parent, a parent alone, nothing
+/// known, and a row with an agent that names no process.
+fn agentless_log() -> String {
+    [
+        "2026-12-19T07:00:00Z\tnode\tlaunchd\t/w/a\t-\t-\tlogin\tGET\tapi repos/o/r/pulls",
+        "2026-12-19T07:10:00Z\tzsh\t-\t/w/a\t-\t-\tlogin\tGET\trun watch",
+        "2026-12-19T07:20:00Z\t-\t-\t/w/b\t-\t-\tlogin\tGET\tapi repos/o/r/pulls",
+        "2026-12-19T07:30:00Z\tnode\tlaunchd\t/w/c\t-\tclaude\tlogin\tGET\trun watch",
+    ]
+    .join("\n")
+}
+
+#[test]
+fn agentless_rows_name_their_processes_in_text_and_json() -> TestResult {
+    let state = State::new("processes")?;
+    fs::write(state.calls(DAY), agentless_log())?;
+    assert_eq!(
+        state.text(DAY)?,
+        "2026-12-19 (UTC): 4 calls: REST 4, GraphQL 0, other 0
+estimated quota: REST core 4, GraphQL points 0 (at least), search 0
+saved: 0 calls (cache hit 0, mirror 0)
+
+07:00 UTC: 4 calls: REST 4, GraphQL 0, other 0
+  estimated quota: REST core 4, GraphQL points 0 (at least), search 0
+  saved: 0 calls (cache hit 0, mirror 0)
+  by directory and agent:
+     1  /w/a  - (launchd > node)
+     1  /w/a  - (zsh)
+     1  /w/b  -
+     1  /w/c  claude
+  by call:
+     2  rest     api repos/o/r/pulls
+     2  rest     run watch
+  polls: none
+"
+    );
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["hours"][0]["by_directory_and_agent"],
+        json!([
+            {"cwd": "/w/a", "agent": "-", "calls": 1, "parent": "node", "grandparent": "launchd"},
+            {"cwd": "/w/a", "agent": "-", "calls": 1, "parent": "zsh", "grandparent": null},
+            {"cwd": "/w/b", "agent": "-", "calls": 1, "parent": null, "grandparent": null},
+            {"cwd": "/w/c", "agent": "claude", "calls": 1}
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn calls_answered_from_the_mirror_are_counted_as_mirror() -> TestResult {
+    let state = State::new("answered")?;
+    let view = "issue view";
+    let log = [
+        line(
+            "2026-12-19T07:00:00Z",
+            "/w/a",
+            "claude",
+            "-",
+            view,
+            "mirror",
+        ),
+        line(
+            "2026-12-19T07:01:00Z",
+            "/w/a",
+            "claude",
+            "-",
+            view,
+            "mirror",
+        ),
+        line("2026-12-19T07:02:00Z", "/w/a", "claude", "-", view, "pass"),
+    ]
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    assert!(state.text(DAY)?.starts_with(
+        "2026-12-19 (UTC): 3 calls: REST 0, GraphQL 3, other 0; cache: hit 0, miss 0, pass 1, mirror 2\n"
+    ));
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["calls"]["cache"],
+        json!({"hit": 0, "miss": 0, "pass": 1, "mirror": 2})
+    );
+    Ok(())
+}
+
+#[test]
+fn estimates_the_quota_per_resource_and_the_calls_saved() -> TestResult {
+    let state = State::new("quota")?;
+    let rows = [
+        ("07:00:00", "api repos/o/r/pulls", "miss"),
+        ("07:01:00", "api repos/o/r/pulls", "pass"),
+        ("07:02:00", "api repos/o/r/pulls", "hit"),
+        ("07:03:00", "api repos/o/r/pulls", "hit"),
+        ("07:04:00", "api search/issues", "miss"),
+        ("07:05:00", "api search/code", "hit"),
+        ("07:06:00", "search prs", "pass"),
+        ("07:07:00", "issue view", "mirror"),
+        ("07:08:00", "issue view", "pass"),
+        ("07:09:00", "api graphql", "pass"),
+        ("08:00:00", "issue list", "mirror"),
+        ("08:01:00", "auth status", "-"),
+    ];
+    let log = rows
+        .map(|(time, call, cache)| {
+            line(
+                &format!("{DAY}T{time}Z"),
+                "/w/a",
+                "claude",
+                "-",
+                call,
+                cache,
+            )
+        })
+        .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.starts_with(
+            "2026-12-19 (UTC): 12 calls: REST 6, GraphQL 4, other 2; cache: hit 3, miss 2, pass 4, mirror 2
+estimated quota: REST core 2, GraphQL points 2 (at least), search 2
+saved: 5 calls (cache hit 3, mirror 2)
+
+07:00 UTC: 10 calls"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "08:00 UTC: 2 calls: REST 0, GraphQL 1, other 1; cache: hit 0, miss 0, pass 0, mirror 1
+  estimated quota: REST core 0, GraphQL points 0 (at least), search 0
+  saved: 1 calls (cache hit 0, mirror 1)
+"
+        ),
+        "{text}"
+    );
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["calls"]["quota"],
+        json!({"rest_requests": 2, "graphql_points": 2, "search_requests": 2})
+    );
+    assert_eq!(
+        report["calls"]["saved"],
+        json!({"calls": 5, "cache_hit": 3, "mirror": 2})
+    );
+    assert_eq!(
+        report["hours"][0]["calls"]["quota"],
+        json!({"rest_requests": 2, "graphql_points": 2, "search_requests": 2})
+    );
+    assert_eq!(
+        report["hours"][1]["calls"]["saved"],
+        json!({"calls": 1, "cache_hit": 0, "mirror": 1})
+    );
+    Ok(())
+}
+
 #[test]
 fn says_so_for_a_day_without_a_log() -> TestResult {
     let state = State::new("empty")?;
@@ -193,13 +364,13 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
     fs::write(state.refreshes(DAY), REFRESH_LOG)?;
     let expected = EXPECTED
         .replacen(
-            "pass 1\n\n",
-            "pass 1\nmirror refreshes: 3, REST calls 7, GraphQL points 6\n\n",
+            "mirror 0)\n\n07:00",
+            "mirror 0)\nmirror refreshes: 3, REST calls 7, GraphQL points 6\n\n07:00",
             1,
         )
         .replacen(
-            "pass 1\n  by directory",
-            "pass 1\n  mirror refreshes: 2, REST calls 4, GraphQL points 1\n  by directory",
+            "mirror 0)\n  by directory",
+            "mirror 0)\n  mirror refreshes: 2, REST calls 4, GraphQL points 1\n  by directory",
             1,
         )
         + "
@@ -235,7 +406,9 @@ fn json_holds_the_numbers_and_matches_the_schema() -> TestResult {
     assert_eq!(
         report["calls"],
         json!({"total": 8, "rest": 3, "graphql": 4, "other": 1,
-               "cache": {"hit": 1, "miss": 1, "pass": 1}})
+               "cache": {"hit": 1, "miss": 1, "pass": 1, "mirror": 0},
+               "quota": {"rest_requests": 2, "graphql_points": 4, "search_requests": 0},
+               "saved": {"calls": 1, "cache_hit": 1, "mirror": 0}})
     );
     assert_eq!(
         report["mirror"],

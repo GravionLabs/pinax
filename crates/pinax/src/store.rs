@@ -135,7 +135,84 @@ const MIGRATIONS: &[&str] = &[
         closed_issues INTEGER NOT NULL
     );
 ",
+    "
+    -- The details `gh` prints; NULL until a refresh reads them.
+    ALTER TABLE issue ADD COLUMN node_id TEXT;
+    ALTER TABLE issue ADD COLUMN author_id TEXT;
+    ALTER TABLE issue ADD COLUMN author_name TEXT;
+    ALTER TABLE issue ADD COLUMN author_is_bot INTEGER;
+    ALTER TABLE issue ADD COLUMN milestone_number INTEGER;
+    ALTER TABLE issue ADD COLUMN milestone_description TEXT;
+    ALTER TABLE issue ADD COLUMN milestone_due_on TEXT;
+    ALTER TABLE issue_label ADD COLUMN id TEXT;
+    ALTER TABLE issue_label ADD COLUMN color TEXT;
+    ALTER TABLE issue_label ADD COLUMN description TEXT;
+    ALTER TABLE issue_assignee ADD COLUMN id TEXT;
+    ALTER TABLE issue_assignee ADD COLUMN name TEXT;
+    ALTER TABLE issue_assignee ADD COLUMN is_bot INTEGER;
+    -- The next refresh is a full resync, which reads them.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
+    "
+    -- The words of each issue, keyed by its number: its comments are one text,
+    -- oldest first. Kept in step with `issue` and `comment` by every write.
+    CREATE VIRTUAL TABLE issue_search USING fts5 (title, body, comments);
+    INSERT INTO issue_search (rowid, title, body, comments)
+        SELECT number, title, body,
+            coalesce((SELECT group_concat(c.body, char(10) ORDER BY c.created_at, c.id)
+                      FROM comment c WHERE c.issue = issue.number), '')
+        FROM issue;
+",
+    "
+    -- Pull requests are kept apart from issues: no issue query reads them.
+    CREATE TABLE pull_request (
+        number          INTEGER PRIMARY KEY,
+        node_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        state           TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+        is_draft        INTEGER NOT NULL,
+        head_ref_name   TEXT NOT NULL,
+        base_ref_name   TEXT NOT NULL,
+        author          TEXT,
+        author_id       TEXT,
+        author_name     TEXT,
+        author_is_bot   INTEGER,
+        review_decision TEXT,
+        url             TEXT NOT NULL,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        closed_at       TEXT,
+        merged_at       TEXT
+    );
+    CREATE TABLE pull_request_label (
+        number      INTEGER NOT NULL REFERENCES pull_request ON DELETE CASCADE,
+        name        TEXT NOT NULL,
+        id          TEXT NOT NULL,
+        color       TEXT NOT NULL,
+        description TEXT,
+        PRIMARY KEY (number, name)
+    );
+    -- The issues a pull request closes when it is merged; the issue may be one
+    -- of another repository.
+    CREATE TABLE closes (
+        number       INTEGER NOT NULL REFERENCES pull_request ON DELETE CASCADE,
+        issue_repo   TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        PRIMARY KEY (number, issue_repo, issue_number)
+    );
+    -- The next refresh is a full resync, which reads the pull requests.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
+
+/// Adds the stored issues to the search index, as the last migration does; a
+/// `WHERE` clause appended narrows them.
+const INDEX_ISSUES: &str = "
+    INSERT INTO issue_search (rowid, title, body, comments)
+        SELECT number, title, body,
+            coalesce((SELECT group_concat(c.body, char(10) ORDER BY c.created_at, c.id)
+                      FROM comment c WHERE c.issue = issue.number), '')
+        FROM issue";
 
 /// Why the store could not be opened, read or written.
 #[derive(Debug)]
@@ -149,6 +226,8 @@ pub enum Error {
         found: i64,
         supported: i64,
     },
+    /// A search query that is not valid FTS5 query syntax, with the reason.
+    InvalidQuery(String),
     Io(io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -165,6 +244,7 @@ impl fmt::Display for Error {
                 "the store has schema version {found}, this pinax supports up to version \
                  {supported}; update pinax"
             ),
+            Self::InvalidQuery(reason) => write!(f, "invalid search query: {reason}"),
             Self::Io(error) => write!(f, "store file: {error}"),
             Self::Sqlite(error) => write!(f, "store database: {error}"),
         }
@@ -176,7 +256,10 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
-            Self::InvalidName(_) | Self::NoStateDirectory | Self::NewerSchema { .. } => None,
+            Self::InvalidName(_)
+            | Self::NoStateDirectory
+            | Self::NewerSchema { .. }
+            | Self::InvalidQuery(_) => None,
         }
     }
 }
@@ -231,6 +314,52 @@ pub struct Issue {
     pub parent: Option<IssueRef>,
     pub sub_issues: Vec<IssueRef>,
     pub blocked_by: Vec<IssueRef>,
+    /// The GraphQL node id; `None` until a refresh reads it.
+    pub node_id: Option<String>,
+    /// The details of `author`, whose login it repeats; `None` without an
+    /// author and until a refresh reads them.
+    pub author_details: Option<Actor>,
+    /// The details of `milestone`, whose title it repeats; `None` without a
+    /// milestone and until a refresh reads them.
+    pub milestone_details: Option<IssueMilestone>,
+    /// The details of `labels` by name; a label without them is left out, one
+    /// not in `labels` is not stored.
+    pub label_details: Vec<Label>,
+    /// The details of `assignees` by login; an assignee without them is left
+    /// out, one not in `assignees` is not stored.
+    pub assignee_details: Vec<Actor>,
+}
+
+/// A label of an issue, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Label {
+    /// The GraphQL node id.
+    pub id: String,
+    pub name: String,
+    /// Six hexadecimal digits without `#`, for example `d73a4a`.
+    pub color: String,
+    pub description: Option<String>,
+}
+
+/// A user or bot, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Actor {
+    /// The GraphQL node id.
+    pub id: String,
+    pub login: String,
+    /// `None` for a bot and a user without a name.
+    pub name: Option<String>,
+    pub is_bot: bool,
+}
+
+/// The milestone of an issue, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueMilestone {
+    pub number: u64,
+    pub title: String,
+    pub description: Option<String>,
+    /// RFC 3339; `None` without a due date.
+    pub due_on: Option<String>,
 }
 
 impl Issue {
@@ -240,6 +369,49 @@ impl Issue {
         let (level, _) = self.title.strip_prefix('[')?.split_once(']')?;
         (!level.is_empty()).then_some(level)
     }
+}
+
+/// The state of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestState {
+    Open,
+    /// Closed without being merged.
+    Closed,
+    Merged,
+}
+
+/// A pull request of the repository, without its comments, reviews and checks.
+/// Timestamps are kept as GitHub sends them (RFC 3339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PullRequest {
+    pub number: u64,
+    /// The GraphQL node id.
+    pub node_id: String,
+    pub title: String,
+    pub state: PullRequestState,
+    pub is_draft: bool,
+    /// The branch the changes are on.
+    pub head_ref_name: String,
+    /// The branch it merges into.
+    pub base_ref_name: String,
+    /// `None` when GitHub names no author.
+    pub author: Option<String>,
+    /// The details of `author`, whose login it repeats; `None` without them.
+    pub author_details: Option<Actor>,
+    /// As GitHub names it: `APPROVED`, `CHANGES_REQUESTED` or
+    /// `REVIEW_REQUIRED`; `None` when no review is required.
+    pub review_decision: Option<String>,
+    pub url: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+    pub merged_at: Option<String>,
+    /// By name.
+    pub labels: Vec<Label>,
+    /// The issues it closes when merged, named as [`IssueRef::repo`] says;
+    /// sorted.
+    pub closes: Vec<IssueRef>,
 }
 
 /// A milestone of the repository, as GitHub describes it.
@@ -325,11 +497,14 @@ pub(crate) struct BlockerState {
 pub(crate) struct Update {
     pub(crate) issues: Vec<Issue>,
     pub(crate) comments: Vec<Comment>,
+    /// With `replace_all` all there are, as `issues`.
+    pub(crate) pull_requests: Vec<PullRequest>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
     /// All there are: every other one is removed.
     pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
-    /// `issues` and `comments` are all there are: every other copy is removed.
+    /// `issues`, `comments` and `pull_requests` are all there are: every other
+    /// copy is removed.
     pub(crate) replace_all: bool,
     pub(crate) state: SyncState,
     pub(crate) refresh: RefreshState,
@@ -433,6 +608,7 @@ impl Mirror {
         let repo = self.repo.clone();
         let transaction = self.write_transaction()?;
         insert_issue(&transaction, &repo, issue)?;
+        reindex(&transaction, issue.number)?;
         Ok(transaction.commit()?)
     }
 
@@ -475,22 +651,50 @@ impl Mirror {
         Ok(comments)
     }
 
+    /// The numbers of the issues whose title, body or comments match the FTS5
+    /// `query`, best first by `bm25`, each with a snippet of the match between
+    /// `**`; only those in `state` when there is one, at most `limit`.
+    pub(crate) fn search_index(
+        &self,
+        query: &str,
+        state: Option<State>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(u64, String)>> {
+        let limit = limit.map_or(Ok(-1), |limit| {
+            i64::try_from(limit).map_err(|error| {
+                Error::from(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            })
+        })?;
+        let mut statement = self.connection.prepare(
+            "SELECT s.rowid, snippet(issue_search, -1, '**', '**', '…', 16)
+             FROM issue_search s JOIN issue i ON i.number = s.rowid
+             WHERE issue_search MATCH ?1 AND (?2 IS NULL OR i.state = ?2)
+             ORDER BY bm25(issue_search), s.rowid
+             LIMIT ?3",
+        )?;
+        let hits = statement
+            .query_map(params![query, state.map(state_name), limit], |row| {
+                Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        // The statement is fixed: an error of SQL is one of the query.
+        hits.map_err(|error| match error {
+            rusqlite::Error::SqliteFailure(failure, Some(reason))
+                if failure.code == ErrorCode::Unknown =>
+            {
+                Error::InvalidQuery(reason)
+            }
+            error => error.into(),
+        })
+    }
+
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         let transaction = self.connection.unchecked_transaction()?;
-        let issues = read_issues(&transaction, &self.repo)?;
-        let last_refresh: Option<i64> = transaction
-            .query_row(
-                "SELECT last_refresh FROM refresh_state WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
         Ok(Snapshot {
-            issues,
+            issues: read_issues(&transaction, &self.repo)?,
             blockers: read_blocker_states(&transaction)?,
             milestones: read_milestones(&transaction)?,
-            last_refresh: last_refresh.map(i64::unsigned_abs),
+            last_refresh: read_last_refresh(&transaction)?,
         })
     }
 
@@ -640,6 +844,30 @@ impl Mirror {
             .optional()?)
     }
 
+    /// The `updated_at` of the stored copy of pull request `number`.
+    pub(crate) fn pull_request_updated_at(&self, number: u64) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT updated_at FROM pull_request WHERE number = ?1",
+                [sql_number(number)?],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every stored pull request by number, and the last refresh in seconds
+    /// since the Unix epoch, as one point in time.
+    pub(crate) fn pull_request_snapshot(
+        &self,
+    ) -> Result<(BTreeMap<u64, PullRequest>, Option<u64>)> {
+        let transaction = self.connection.unchecked_transaction()?;
+        Ok((
+            read_pull_requests(&transaction)?,
+            read_last_refresh(&transaction)?,
+        ))
+    }
+
     pub(crate) fn blocker_states(&self) -> Result<BTreeMap<IssueRef, BlockerState>> {
         read_blocker_states(&self.connection)
     }
@@ -677,6 +905,8 @@ impl Mirror {
             transaction.execute("DELETE FROM comment", [])?;
             transaction.execute("DELETE FROM sub_issue WHERE parent_repo = ?1", [&repo])?;
             transaction.execute("DELETE FROM blocked_by WHERE repo = ?1", [&repo])?;
+            // The cascade removes their labels and closed issues.
+            transaction.execute("DELETE FROM pull_request", [])?;
         }
         // Before the issues: those just read name the current titles.
         if let Some(milestones) = &update.milestones {
@@ -685,8 +915,26 @@ impl Mirror {
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
         }
+        for pull_request in &update.pull_requests {
+            insert_pull_request(&transaction, pull_request)?;
+        }
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
+        }
+        // After the comments, which are part of the text of their issue.
+        if update.replace_all {
+            transaction.execute("DELETE FROM issue_search", [])?;
+            transaction.execute(INDEX_ISSUES, [])?;
+        } else {
+            let changed: BTreeSet<u64> = update
+                .issues
+                .iter()
+                .map(|issue| issue.number)
+                .chain(update.comments.iter().map(|comment| comment.issue))
+                .collect();
+            for number in changed {
+                reindex(&transaction, number)?;
+            }
         }
         replace_blocker_states(&transaction, &update.blockers)?;
         replace_sync_state(&transaction, &update.state)?;
@@ -716,23 +964,45 @@ impl Mirror {
 }
 
 const SELECT_ISSUE: &str = "SELECT number, title, body, author, state, state_reason,
-    milestone, created_at, updated_at, closed_at, parent_repo, parent_number FROM issue";
+    milestone, created_at, updated_at, closed_at, parent_repo, parent_number, node_id,
+    author_id, author_name, author_is_bot, milestone_number, milestone_description,
+    milestone_due_on FROM issue";
 
 /// An issue without its labels, assignees and links to other issues but the
 /// parent, from a row of [`SELECT_ISSUE`].
 fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
+    let author: Option<String> = row.get(3)?;
+    let author_details = match (&author, row.get::<_, Option<String>>(13)?) {
+        (Some(login), Some(id)) => Some(Actor {
+            id,
+            login: login.clone(),
+            name: row.get(14)?,
+            is_bot: row.get::<_, Option<bool>>(15)?.unwrap_or(false),
+        }),
+        _ => None,
+    };
+    let milestone: Option<String> = row.get(6)?;
+    let milestone_details = match (&milestone, row.get::<_, Option<i64>>(16)?) {
+        (Some(title), Some(number)) => Some(IssueMilestone {
+            number: number.unsigned_abs(),
+            title: title.clone(),
+            description: row.get(17)?,
+            due_on: row.get(18)?,
+        }),
+        _ => None,
+    };
     Ok(Issue {
         number: row.get::<_, i64>(0)?.unsigned_abs(),
         title: row.get(1)?,
         body: row.get(2)?,
-        author: row.get(3)?,
+        author,
         state: if row.get::<_, String>(4)? == "open" {
             State::Open
         } else {
             State::Closed
         },
         state_reason: row.get(5)?,
-        milestone: row.get(6)?,
+        milestone,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
         closed_at: row.get(9)?,
@@ -747,7 +1017,45 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
         assignees: Vec::new(),
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
+        node_id: row.get(12)?,
+        author_details,
+        milestone_details,
+        label_details: Vec::new(),
+        assignee_details: Vec::new(),
     })
+}
+
+const SELECT_LABELS: &str = "SELECT number, name, id, color, description FROM issue_label";
+const SELECT_ASSIGNEES: &str = "SELECT number, login, id, name, is_bot FROM issue_assignee";
+
+/// Adds a row of [`SELECT_LABELS`] to `issue`.
+fn add_label(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
+    let name: String = row.get(1)?;
+    if let (Some(id), Some(color)) = (row.get(2)?, row.get(3)?) {
+        issue.label_details.push(Label {
+            id,
+            name: name.clone(),
+            color,
+            description: row.get(4)?,
+        });
+    }
+    issue.labels.push(name);
+    Ok(())
+}
+
+/// Adds a row of [`SELECT_ASSIGNEES`] to `issue`.
+fn add_assignee(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
+    let login: String = row.get(1)?;
+    if let Some(id) = row.get(2)? {
+        issue.assignee_details.push(Actor {
+            id,
+            login: login.clone(),
+            name: row.get(3)?,
+            is_bot: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
+        });
+    }
+    issue.assignees.push(login);
+    Ok(())
 }
 
 /// Every stored issue of the repository `repo`, with one query per table.
@@ -759,23 +1067,17 @@ fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64
         .collect::<rusqlite::Result<_>>()?;
     for_each_of_issue(
         transaction,
-        "SELECT number, name FROM issue_label ORDER BY number, name",
+        &format!("{SELECT_LABELS} ORDER BY number, name"),
         [],
         &mut issues,
-        |issue, row| {
-            issue.labels.push(row.get(1)?);
-            Ok(())
-        },
+        add_label,
     )?;
     for_each_of_issue(
         transaction,
-        "SELECT number, login FROM issue_assignee ORDER BY number, login",
+        &format!("{SELECT_ASSIGNEES} ORDER BY number, login"),
         [],
         &mut issues,
-        |issue, row| {
-            issue.assignees.push(row.get(1)?);
-            Ok(())
-        },
+        add_assignee,
     )?;
     for_each_of_issue(
         transaction,
@@ -844,16 +1146,22 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
     let Some(mut issue) = issue else {
         return Ok(None);
     };
-    issue.labels = read_names(
-        transaction,
-        "SELECT name FROM issue_label WHERE number = ?1 ORDER BY name",
-        key,
-    )?;
-    issue.assignees = read_names(
-        transaction,
-        "SELECT login FROM issue_assignee WHERE number = ?1 ORDER BY login",
-        key,
-    )?;
+    for (query, add) in [
+        (
+            format!("{SELECT_LABELS} WHERE number = ?1 ORDER BY name"),
+            add_label as fn(&mut Issue, &Row<'_>) -> rusqlite::Result<()>,
+        ),
+        (
+            format!("{SELECT_ASSIGNEES} WHERE number = ?1 ORDER BY login"),
+            add_assignee,
+        ),
+    ] {
+        let mut statement = transaction.prepare(&query)?;
+        let mut rows = statement.query([key])?;
+        while let Some(row) = rows.next()? {
+            add(&mut issue, row)?;
+        }
+    }
     issue.sub_issues = read_links(
         transaction,
         "SELECT child_repo, child_number FROM sub_issue
@@ -867,6 +1175,154 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
         (repo, key),
     )?;
     Ok(Some(issue))
+}
+
+/// Seconds since the Unix epoch; `None` before the first refresh.
+fn read_last_refresh(connection: &Connection) -> Result<Option<u64>> {
+    let last_refresh: Option<i64> = connection
+        .query_row(
+            "SELECT last_refresh FROM refresh_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(last_refresh.map(i64::unsigned_abs))
+}
+
+fn pull_request_state_name(state: PullRequestState) -> &'static str {
+    match state {
+        PullRequestState::Open => "open",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Merged => "merged",
+    }
+}
+
+/// Every stored pull request with its labels and closed issues, by number.
+fn read_pull_requests(connection: &Connection) -> Result<BTreeMap<u64, PullRequest>> {
+    let mut pull_requests: BTreeMap<u64, PullRequest> = connection
+        .prepare(
+            "SELECT number, node_id, title, state, is_draft, head_ref_name, base_ref_name,
+                 author, author_id, author_name, author_is_bot, review_decision, url,
+                 created_at, updated_at, closed_at, merged_at
+             FROM pull_request",
+        )?
+        .query_map([], |row| {
+            let author: Option<String> = row.get(7)?;
+            let author_details = match (&author, row.get::<_, Option<String>>(8)?) {
+                (Some(login), Some(id)) => Some(Actor {
+                    id,
+                    login: login.clone(),
+                    name: row.get(9)?,
+                    is_bot: row.get::<_, Option<bool>>(10)?.unwrap_or(false),
+                }),
+                _ => None,
+            };
+            let number = row.get::<_, i64>(0)?.unsigned_abs();
+            let pull_request = PullRequest {
+                number,
+                node_id: row.get(1)?,
+                title: row.get(2)?,
+                state: match row.get::<_, String>(3)?.as_str() {
+                    "open" => PullRequestState::Open,
+                    "merged" => PullRequestState::Merged,
+                    _ => PullRequestState::Closed,
+                },
+                is_draft: row.get(4)?,
+                head_ref_name: row.get(5)?,
+                base_ref_name: row.get(6)?,
+                author,
+                author_details,
+                review_decision: row.get(11)?,
+                url: row.get(12)?,
+                created_at: row.get(13)?,
+                updated_at: row.get(14)?,
+                closed_at: row.get(15)?,
+                merged_at: row.get(16)?,
+                labels: Vec::new(),
+                closes: Vec::new(),
+            };
+            Ok((number, pull_request))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut statement = connection.prepare(
+        "SELECT number, name, id, color, description FROM pull_request_label
+         ORDER BY number, name",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(pull_request) = pull_requests.get_mut(&row.get::<_, i64>(0)?.unsigned_abs()) {
+            pull_request.labels.push(Label {
+                name: row.get(1)?,
+                id: row.get(2)?,
+                color: row.get(3)?,
+                description: row.get(4)?,
+            });
+        }
+    }
+    let mut statement = connection
+        .prepare("SELECT number, issue_repo, issue_number FROM closes ORDER BY 1, 2, 3")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(pull_request) = pull_requests.get_mut(&row.get::<_, i64>(0)?.unsigned_abs()) {
+            pull_request.closes.push(link_from_row(row, 1)?);
+        }
+    }
+    Ok(pull_requests)
+}
+
+/// Stores `pull_request` in place of an earlier copy.
+fn insert_pull_request(transaction: &Transaction<'_>, pull_request: &PullRequest) -> Result<()> {
+    let number = sql_number(pull_request.number)?;
+    // The cascade removes the labels and closed issues of the earlier copy.
+    transaction.execute("DELETE FROM pull_request WHERE number = ?1", [number])?;
+    let author = pull_request
+        .author
+        .as_ref()
+        .and(pull_request.author_details.as_ref());
+    transaction.execute(
+        "INSERT INTO pull_request (number, node_id, title, state, is_draft, head_ref_name,
+             base_ref_name, author, author_id, author_name, author_is_bot, review_decision,
+             url, created_at, updated_at, closed_at, merged_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            number,
+            pull_request.node_id,
+            pull_request.title,
+            pull_request_state_name(pull_request.state),
+            pull_request.is_draft,
+            pull_request.head_ref_name,
+            pull_request.base_ref_name,
+            pull_request.author,
+            author.map(|author| &author.id),
+            author.and_then(|author| author.name.as_ref()),
+            author.map(|author| author.is_bot),
+            pull_request.review_decision,
+            pull_request.url,
+            pull_request.created_at,
+            pull_request.updated_at,
+            pull_request.closed_at,
+            pull_request.merged_at,
+        ],
+    )?;
+    for label in &pull_request.labels {
+        transaction.execute(
+            "INSERT OR IGNORE INTO pull_request_label (number, name, id, color, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![number, label.name, label.id, label.color, label.description],
+        )?;
+    }
+    for issue in &pull_request.closes {
+        transaction.execute(
+            "INSERT OR IGNORE INTO closes (number, issue_repo, issue_number) VALUES (?1, ?2, ?3)",
+            params![
+                number,
+                issue.repo.to_ascii_lowercase(),
+                sql_number(issue.number)?
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn read_blocker_states(connection: &Connection) -> Result<BTreeMap<IssueRef, BlockerState>> {
@@ -974,6 +1430,17 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
     }
     transaction.execute("DELETE FROM milestone", [])?;
     for milestone in milestones {
+        // An issue that knows the number of its milestone follows it by number.
+        transaction.execute(
+            "UPDATE issue SET milestone = ?2, milestone_description = ?3, milestone_due_on = ?4
+             WHERE milestone_number = ?1",
+            params![
+                sql_number(milestone.number)?,
+                milestone.title,
+                milestone.description,
+                milestone.due_on,
+            ],
+        )?;
         transaction.execute(
             "INSERT OR REPLACE INTO milestone (number, title, description, state, due_on,
                  html_url, open_issues, closed_issues)
@@ -990,6 +1457,13 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
             ],
         )?;
     }
+    transaction.execute(
+        "UPDATE issue SET milestone = NULL, milestone_number = NULL,
+             milestone_description = NULL, milestone_due_on = NULL
+         WHERE milestone IS NULL
+             OR milestone_number NOT IN (SELECT number FROM milestone)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -1005,10 +1479,18 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     let number = sql_number(issue.number)?;
     // The cascade removes the labels and assignees of the earlier copy.
     transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
+    let author = issue.author.as_ref().and(issue.author_details.as_ref());
+    let milestone = issue
+        .milestone
+        .as_ref()
+        .and(issue.milestone_details.as_ref());
     transaction.execute(
         "INSERT INTO issue (number, title, level, body, author, state, state_reason,
-             milestone, created_at, updated_at, closed_at, parent_repo, parent_number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             milestone, created_at, updated_at, closed_at, parent_repo, parent_number,
+             node_id, author_id, author_name, author_is_bot, milestone_number,
+             milestone_description, milestone_due_on)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+             ?17, ?18, ?19, ?20)",
         params![
             number,
             issue.title,
@@ -1030,18 +1512,46 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
                 .as_ref()
                 .map(|parent| sql_number(parent.number))
                 .transpose()?,
+            issue.node_id,
+            author.map(|author| &author.id),
+            author.and_then(|author| author.name.as_ref()),
+            author.map(|author| author.is_bot),
+            milestone
+                .map(|milestone| sql_number(milestone.number))
+                .transpose()?,
+            milestone.and_then(|milestone| milestone.description.as_ref()),
+            milestone.and_then(|milestone| milestone.due_on.as_ref()),
         ],
     )?;
-    for label in &issue.labels {
+    for name in &issue.labels {
+        let label = issue.label_details.iter().find(|label| &label.name == name);
         transaction.execute(
-            "INSERT OR IGNORE INTO issue_label (number, name) VALUES (?1, ?2)",
-            params![number, label],
+            "INSERT OR IGNORE INTO issue_label (number, name, id, color, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                number,
+                name,
+                label.map(|label| &label.id),
+                label.map(|label| &label.color),
+                label.and_then(|label| label.description.as_ref()),
+            ],
         )?;
     }
     for login in &issue.assignees {
+        let assignee = issue
+            .assignee_details
+            .iter()
+            .find(|assignee| &assignee.login == login);
         transaction.execute(
-            "INSERT OR IGNORE INTO issue_assignee (number, login) VALUES (?1, ?2)",
-            params![number, login],
+            "INSERT OR IGNORE INTO issue_assignee (number, login, id, name, is_bot)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                number,
+                login,
+                assignee.map(|assignee| &assignee.id),
+                assignee.and_then(|assignee| assignee.name.as_ref()),
+                assignee.map(|assignee| assignee.is_bot),
+            ],
         )?;
     }
     write_links(
@@ -1058,6 +1568,15 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
         (repo, number),
         &issue.blocked_by,
     )?;
+    Ok(())
+}
+
+/// Replaces the entry of issue `number` in the search index with its stored
+/// copy; without one the entry is removed.
+fn reindex(transaction: &Transaction<'_>, number: u64) -> Result<()> {
+    let number = sql_number(number)?;
+    transaction.execute("DELETE FROM issue_search WHERE rowid = ?1", [number])?;
+    transaction.execute(&format!("{INDEX_ISSUES} WHERE number = ?1"), [number])?;
     Ok(())
 }
 
@@ -1125,14 +1644,6 @@ fn read_links(
         .query_map(params![from.0, from.1], |row| link_from_row(row, 0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(links)
-}
-
-fn read_names(transaction: &Transaction<'_>, query: &str, number: i64) -> Result<Vec<String>> {
-    let names = transaction
-        .prepare(query)?
-        .query_map([number], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(names)
 }
 
 /// SQLite integers are signed.
@@ -1238,6 +1749,152 @@ fn migrate(connection: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn issue(number: u64, title: &str, body: &str) -> Issue {
+        Issue {
+            number,
+            title: title.to_owned(),
+            body: body.to_owned(),
+            author: None,
+            state: State::Open,
+            state_reason: None,
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            closed_at: None,
+            parent: None,
+            sub_issues: Vec::new(),
+            blocked_by: Vec::new(),
+            node_id: None,
+            author_details: None,
+            milestone_details: None,
+            label_details: Vec::new(),
+            assignee_details: Vec::new(),
+        }
+    }
+
+    fn comment(id: u64, issue: u64, created_at: &str, body: &str) -> Comment {
+        Comment {
+            id,
+            issue,
+            author: None,
+            author_association: "NONE".to_owned(),
+            created_at: created_at.to_owned(),
+            updated_at: created_at.to_owned(),
+            body: body.to_owned(),
+        }
+    }
+
+    fn update(issues: Vec<Issue>, comments: Vec<Comment>, replace_all: bool) -> Update {
+        Update {
+            issues,
+            comments,
+            pull_requests: Vec::new(),
+            milestones: None,
+            blockers: BTreeMap::new(),
+            replace_all,
+            state: SyncState::default(),
+            refresh: RefreshState::default(),
+            stale: Stale::default(),
+        }
+    }
+
+    /// Every entry of the search index: number, title, body and comments.
+    fn index(mirror: &Mirror) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
+        mirror
+            .connection
+            .prepare("SELECT rowid, title, body, comments FROM issue_search ORDER BY rowid")?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    }
+
+    fn entry(
+        number: i64,
+        title: &str,
+        body: &str,
+        comments: &str,
+    ) -> (i64, String, String, String) {
+        (
+            number,
+            title.to_owned(),
+            body.to_owned(),
+            comments.to_owned(),
+        )
+    }
+
+    #[test]
+    fn after_every_apply_the_index_holds_exactly_the_issues_and_comments_of_the_store()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("pinax-index-{}", std::process::id()));
+        let mut mirror = Mirror::open_in(&root, "github.com", "o", "r")?;
+
+        mirror.apply(&update(
+            vec![issue(1, "one", "first body"), issue(2, "two", "")],
+            vec![
+                comment(11, 1, "2026-12-02T00:00:00Z", "later"),
+                comment(10, 1, "2026-12-01T00:00:00Z", "earlier"),
+            ],
+            true,
+        ))?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "first body", "earlier\nlater"),
+                entry(2, "two", "", "")
+            ]
+        );
+
+        // An edited body, a comment of an issue not read again, a new issue.
+        mirror.apply(&update(
+            vec![issue(1, "one", "edited body"), issue(3, "three", "x")],
+            vec![comment(12, 2, "2026-12-03T00:00:00Z", "new comment")],
+            false,
+        ))?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "edited body", "earlier\nlater"),
+                entry(2, "two", "", "new comment"),
+                entry(3, "three", "x", "")
+            ]
+        );
+
+        // An edited comment, and one of an issue the store does not have.
+        mirror.apply(&update(
+            Vec::new(),
+            vec![
+                comment(11, 1, "2026-12-02T00:00:00Z", "changed"),
+                comment(13, 9, "2026-12-03T00:00:00Z", "orphan"),
+            ],
+            false,
+        ))?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "edited body", "earlier\nchanged"),
+                entry(2, "two", "", "new comment"),
+                entry(3, "three", "x", "")
+            ]
+        );
+
+        // A full resync removes what GitHub no longer has.
+        mirror.apply(&update(
+            vec![issue(3, "three", "y")],
+            vec![comment(14, 3, "2026-12-04T00:00:00Z", "only")],
+            true,
+        ))?;
+        assert_eq!(index(&mirror)?, [entry(3, "three", "y", "only")]);
+
+        mirror.write_issue(&issue(3, "renamed", "z"))?;
+        assert_eq!(index(&mirror)?, [entry(3, "renamed", "z", "only")]);
+        drop(mirror);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 
     #[test]
     fn a_store_of_version_2_keeps_its_issues_and_is_due_for_a_full_resync()
