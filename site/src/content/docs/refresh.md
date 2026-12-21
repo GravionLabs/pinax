@@ -13,9 +13,17 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 ## What a refresh reads
 
-The first refresh reads every issue, issue comment and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues with GraphQL. Comments of pull requests are not mirrored.
+The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL.
 
-All issues and comments are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues and deleted comments, and picks up renamed labels.
+## Pull requests
+
+GitHub lists pull requests among the changed issues and names them in the issue events. A refresh reads those with a GraphQL query of their own, one per 50 pull requests, whose points count in the cost like those of the issues: number, title, state (open, closed or merged), draft flag, head and base branch, author, review decision, URL, node id, the times of creation, update, close and merge, labels, and the issues it closes. A full resync reads all of them with one more query per 100.
+
+Pull requests are kept apart from the issues: no issue query (`ready`, `list`, `show` and the others) answers one. Their comments, reviews, checks and files are not mirrored.
+
+## Full resync
+
+All issues, comments and pull requests are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 

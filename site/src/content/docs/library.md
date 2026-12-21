@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
 | `status` | Store path, age, last full resync and last quota cost. |
+| `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
 
@@ -95,6 +96,27 @@ Each `ListedIssue` has the fields of an `Issue` without body, comments and detai
 - `parent`: the `IssueRef` of its parent, also in another repository, or `None`.
 - `sub_issues_total` and `sub_issues_completed`: the sub-issues, and those known to be closed as completed (not as not planned or as a duplicate).
 - `blocked_by`: every blocker, closed ones included, as `owner/repo#n` with its `state`; `None` when the copy does not know it.
+
+## Pull requests
+
+`Mirror::pull_requests(&PullRequestsFilter)` lists the stored pull requests, the most recently updated first. `PullRequestsFilter` holds the `state` (`PullRequestStateFilter::Open`, the default, `Closed`, which includes merged ones as in `gh pr list`, `Merged` or `All`) and the `limit` (default `None`: all). `Mirror::pull_request(n)` answers one, `None` when the copy has no pull request `n`. Both return an `Answer` with `as_of`. An issue is never in their answer, and a pull request never in that of an issue query.
+
+A `PullRequest` holds:
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `number`, `title`, `url` | | As on GitHub. |
+| `node_id` | `String` | The GraphQL node id. |
+| `state` | `PullRequestState` | `Open`, `Closed` (without merge) or `Merged`. |
+| `is_draft` | `bool` | Whether it is a draft. |
+| `head_ref_name`, `base_ref_name` | `String` | The branch of the changes and the one it merges into. |
+| `author`, `author_details` | `Option<String>`, `Option<Actor>` | As for an issue. |
+| `review_decision` | `Option<String>` | `APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED`; `None` when no review is required. |
+| `created_at`, `updated_at`, `closed_at`, `merged_at` | | RFC 3339. |
+| `labels` | `Vec<Label>` | By name. |
+| `closes` | `Vec<IssueRef>` | The issues it closes when merged, also in other repositories. |
+
+Comments, reviews, checks and files are not mirrored. See [Pull requests](/refresh#pull-requests) for how a refresh reads them.
 
 ## Search the text
 

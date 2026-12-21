@@ -13,8 +13,9 @@ use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
-    Actor, Comment, Cost, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror, Outcome,
-    ReadyFilter, Refresh, RefreshOptions, State,
+    Actor, Comment, Cost, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo, Mirror,
+    Outcome, PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter,
+    ReadyFilter, Refresh, RefreshOptions, State, StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -71,6 +72,24 @@ fn fake_issue(number: u64) -> FakeIssue {
 }
 
 #[derive(Clone)]
+struct FakePullRequest {
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    state: &'static str,
+    updated_at: String,
+    labels: Vec<String>,
+    closes: Vec<(String, u64)>,
+}
+
+fn fake_pull_request(updated_at: &str) -> FakePullRequest {
+    FakePullRequest {
+        state: "OPEN",
+        updated_at: updated_at.to_owned(),
+        labels: vec!["a".to_owned(), "b".to_owned()],
+        closes: vec![("r".to_owned(), 1), ("stranger/r".to_owned(), 5)],
+    }
+}
+
+#[derive(Clone)]
 struct FakeComment {
     issue: u64,
     body: String,
@@ -101,7 +120,9 @@ struct Data {
     /// The only token with access to the repository.
     token: String,
     issues: BTreeMap<u64, FakeIssue>,
-    /// (id, issue number), oldest first.
+    /// Numbered apart from the issues, as on GitHub.
+    pull_requests: BTreeMap<u64, FakePullRequest>,
+    /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
     /// By id, which also gives the order of creation.
@@ -276,7 +297,13 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
         .rev()
         .skip((page - 1) * data.events_per_page)
         .take(data.events_per_page)
-        .map(|(id, number)| json!({ "id": id, "issue": { "number": number } }))
+        .map(|(id, number)| {
+            let mut issue = json!({ "number": number });
+            if data.pull_requests.contains_key(number) {
+                issue["pull_request"] = json!({});
+            }
+            json!({ "id": id, "issue": issue })
+        })
         .collect();
     let next = (page * data.events_per_page < data.events.len()).then_some(page + 1);
     (Value::Array(items), next)
@@ -341,11 +368,27 @@ fn listed(data: &Data, path: &str) -> Value {
     issues.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
     let mut items: Vec<_> = issues
         .iter()
-        .map(|(number, issue)| json!({ "number": number, "updated_at": issue.updated_at }))
+        .map(|(number, issue)| {
+            (
+                issue.updated_at.clone(),
+                json!({ "number": number, "updated_at": issue.updated_at }),
+            )
+        })
         .collect();
     // The REST list holds pull requests too.
-    items.push(json!({ "number": 900, "updated_at": since, "pull_request": {} }));
-    Value::Array(items)
+    items.extend(
+        data.pull_requests
+            .iter()
+            .filter(|(_, pull_request)| pull_request.updated_at.as_str() >= since.as_str())
+            .map(|(number, pull_request)| {
+                let item = json!({
+                    "number": number, "updated_at": pull_request.updated_at, "pull_request": {},
+                });
+                (pull_request.updated_at.clone(), item)
+            }),
+    );
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    Value::Array(items.into_iter().map(|(_, item)| item).collect())
 }
 
 /// One issue per page and one label per page, to exercise the pagination.
@@ -384,13 +427,42 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 },
             },
         })
+    } else if query.contains("pullRequests(") {
+        let nodes: Vec<_> = data
+            .pull_requests
+            .iter()
+            .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
+            .collect();
+        json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
     } else if query.contains("page: labels") {
-        let labels = &data.issues[&variables["number"].as_u64().unwrap_or(0)].labels;
+        let number = variables["number"].as_u64().unwrap_or(0);
+        let labels = if query.contains("item: pullRequest(") {
+            &data.pull_requests[&number].labels
+        } else {
+            &data.issues[&number].labels
+        };
         let after: usize = variables["after"]
             .as_str()
             .and_then(|after| after.parse().ok())
             .unwrap_or(0);
-        json!({ "issue": { "page": label_page(data, labels, after) } })
+        json!({ "item": { "page": label_page(data, labels, after) } })
+    } else if query.contains("pullRequest(number: ") {
+        let mut repository = serde_json::Map::new();
+        for part in query.split("pullRequest(number: ").skip(1) {
+            let number: u64 = part
+                .split_once(')')
+                .and_then(|(number, _)| number.parse().ok())
+                .unwrap_or(0);
+            let value = data
+                .pull_requests
+                .get(&number)
+                .map(|pull_request| pull_request_node(data, number, pull_request));
+            if value.is_none() {
+                errors.push(json!({ "type": "NOT_FOUND", "message": "no pull request" }));
+            }
+            repository.insert(format!("p{number}"), json!(value));
+        }
+        Value::Object(repository)
     } else {
         let mut repository = serde_json::Map::new();
         for part in query.split("issue(number: ").skip(1) {
@@ -469,6 +541,38 @@ fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
         "parent": issue.parent.as_ref().map(link),
         "subIssues": links(&issue.sub_issues),
         "blockedBy": links(&issue.blocked_by),
+    })
+}
+
+fn link(name: &str, number: u64) -> Value {
+    let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
+    json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
+}
+
+fn pull_request_node(data: &Data, number: u64, pull_request: &FakePullRequest) -> Value {
+    let closes: Vec<_> = pull_request
+        .closes
+        .iter()
+        .map(|(name, number)| link(name, *number))
+        .collect();
+    let done = pull_request.state != "OPEN";
+    json!({
+        "id": format!("PR_{number}"),
+        "number": number,
+        "title": format!("feat: pull request {number}"),
+        "state": pull_request.state,
+        "isDraft": false,
+        "headRefName": format!("feat/{number}-x"),
+        "baseRefName": "main",
+        "reviewDecision": "APPROVED",
+        "url": format!("https://github.com/o/r/pull/{number}"),
+        "createdAt": "2026-11-01T00:00:00Z",
+        "updatedAt": pull_request.updated_at,
+        "closedAt": done.then_some(&pull_request.updated_at),
+        "mergedAt": (pull_request.state == "MERGED").then_some(&pull_request.updated_at),
+        "author": { "__typename": "User", "login": "octocat", "id": "U_1", "name": "The Octocat" },
+        "labels": label_page(data, &pull_request.labels, 0),
+        "closingIssuesReferences": { "nodes": closes, "pageInfo": { "hasNextPage": false } },
     })
 }
 
@@ -742,9 +846,12 @@ fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestRes
     Ok(())
 }
 
-/// Takes a store of version 9 back to version 7, before it kept the details and
-/// the search index.
+/// Takes a store of version 10 back to version 7, before it kept the details,
+/// the search index and the pull requests.
 const TO_VERSION_7: &str = "
+    DROP TABLE closes;
+    DROP TABLE pull_request_label;
+    DROP TABLE pull_request;
     DROP TABLE issue_search;
     ALTER TABLE issue DROP COLUMN node_id;
     ALTER TABLE issue DROP COLUMN author_id;
@@ -1084,11 +1191,11 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     fixture.refresh()?;
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    // Full: the events, the comments and the milestones, three pages of issues
-    // and three further pages of labels.
+    // Full: the events, the comments and the milestones, three pages of issues,
+    // three further pages of labels and one page of pull requests.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t6\n\
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\n\
          2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\n"
     );
     Ok(())
@@ -1595,6 +1702,199 @@ fn a_comment_of_a_pull_request_is_not_stored() -> TestResult {
     fixture.refresh()?;
 
     assert_eq!(fixture.mirror()?.comments(900)?, []);
+    Ok(())
+}
+
+fn all_pull_requests() -> PullRequestsFilter {
+    PullRequestsFilter {
+        state: PullRequestStateFilter::All,
+        limit: None,
+    }
+}
+
+/// The numbers and states of the stored pull requests, by number.
+fn pull_requests(fixture: &Fixture) -> pinax::Result<Vec<(u64, PullRequestState)>> {
+    let mut stored: Vec<_> = fixture
+        .mirror()?
+        .pull_requests(&all_pull_requests())?
+        .result
+        .into_iter()
+        .map(|pull_request| (pull_request.number, pull_request.state))
+        .collect();
+    stored.sort_unstable_by_key(|(number, _)| *number);
+    Ok(stored)
+}
+
+#[test]
+fn a_listed_pull_request_is_stored_with_its_closing_issues_and_later_as_merged() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture
+        .server
+        .data()
+        .pull_requests
+        .insert(4, fake_pull_request("2026-12-10T00:00:00Z"));
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    let requests = fixture.server.take_requests();
+    assert_eq!(
+        methods(&requests),
+        [
+            ("GET", 304),
+            ("GET", 200),
+            ("POST", 200),
+            ("POST", 200),
+            ("GET", 304),
+            ("GET", 304)
+        ]
+    );
+    // The batch of pull requests and the further page of its second label.
+    assert_eq!(refresh.cost.graphql_points, 2);
+    let answer = fixture.mirror()?.pull_request(4)?;
+    assert!(answer.as_of.is_some());
+    assert_eq!(
+        answer.result,
+        Some(PullRequest {
+            number: 4,
+            node_id: "PR_4".to_owned(),
+            title: "feat: pull request 4".to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            head_ref_name: "feat/4-x".to_owned(),
+            base_ref_name: "main".to_owned(),
+            author: Some("octocat".to_owned()),
+            author_details: Some(Actor {
+                id: "U_1".to_owned(),
+                login: "octocat".to_owned(),
+                name: Some("The Octocat".to_owned()),
+                is_bot: false,
+            }),
+            review_decision: Some("APPROVED".to_owned()),
+            url: "https://github.com/o/r/pull/4".to_owned(),
+            created_at: "2026-11-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-10T00:00:00Z".to_owned(),
+            closed_at: None,
+            merged_at: None,
+            labels: vec![
+                label("a", "ededed", Some("The first")),
+                label("b", "ededed", None)
+            ],
+            closes: vec![reference("r", 1), reference("stranger/r", 5)],
+        })
+    );
+
+    if let Some(pull_request) = fixture.server.data().pull_requests.get_mut(&4) {
+        pull_request.state = "MERGED";
+        pull_request.updated_at = "2026-12-11T00:00:00Z".to_owned();
+    }
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let merged = fixture
+        .mirror()?
+        .pull_request(4)?
+        .result
+        .ok_or("pull request 4 is missing")?;
+    assert_eq!(merged.state, PullRequestState::Merged);
+    assert_eq!(merged.merged_at.as_deref(), Some("2026-12-11T00:00:00Z"));
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_named_only_by_an_event_is_read_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture
+        .server
+        .data()
+        .pull_requests
+        .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+    fixture.refresh()?;
+    fixture.refresh()?;
+    {
+        // A change that does not move `updated_at`.
+        let mut data = fixture.server.data();
+        if let Some(pull_request) = data.pull_requests.get_mut(&4) {
+            pull_request.closes = vec![("r".to_owned(), 2)];
+        }
+        data.events.push((11, 4));
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let pull_request = fixture
+        .mirror()?
+        .pull_request(4)?
+        .result
+        .ok_or("pull request 4 is missing")?;
+    assert_eq!(pull_request.closes, [reference("r", 2)]);
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_reads_all_pull_requests_and_removes_one_github_no_longer_has() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests
+            .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+        let closed = FakePullRequest {
+            state: "CLOSED",
+            ..fake_pull_request("2026-12-01T00:00:00Z")
+        };
+        data.pull_requests.insert(5, closed);
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(
+        pull_requests(&fixture)?,
+        [(4, PullRequestState::Open), (5, PullRequestState::Closed)]
+    );
+
+    fixture.server.data().pull_requests.remove(&4);
+    fixture.environment.wait(24 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    assert_eq!(pull_requests(&fixture)?, [(5, PullRequestState::Closed)]);
+    Ok(())
+}
+
+#[test]
+fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        if let Some(issue) = data.issues.get_mut(&1) {
+            issue.open = true;
+        }
+        data.pull_requests
+            .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+        data.events.push((11, 4));
+    }
+    fixture.refresh()?;
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    let ready: Vec<u64> = mirror
+        .ready(&ReadyFilter::default())?
+        .result
+        .iter()
+        .map(|issue| issue.number)
+        .collect();
+    assert_eq!(ready, [1]);
+    let listed: Vec<u64> = mirror
+        .issues(&IssuesFilter {
+            state: StateFilter::All,
+            limit: None,
+        })?
+        .result
+        .iter()
+        .map(|issue| issue.number)
+        .collect();
+    assert_eq!(listed, [3, 2, 1]);
+    assert_eq!(mirror.show(4)?.result, None);
+    assert_eq!(mirror.issue(4)?, None);
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    assert_eq!(mirror.pull_request(1)?.result, None);
     Ok(())
 }
 
