@@ -1,5 +1,7 @@
-# fmt, clippy and tests on the three supported systems. The rulesets require the checks ubuntu-latest,
-# macos-latest and windows-latest; keep the job name. Pushes to main run these through release.yml (workflow_call).
+# fmt, clippy and tests on the three supported systems. The job `ci` always runs last and is the single check to
+# require on a branch (with `pr-checks / PR checks`). The matrix job names ubuntu-latest, macos-latest and
+# windows-latest stay as they are, so a ruleset that still requires them stays satisfied.
+# Pushes to main run these through release.yml (workflow_call).
 name: CI
 
 on:
@@ -31,3 +33,23 @@ jobs:
         with:
           persist-credentials: false
       - uses: GravionLabs/ci/rust/ci@v1
+
+  # The one check to require: red when a needed job failed or was cancelled.
+  ci:
+    name: ci
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check the needed jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needed job results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "a needed job ended as $r"; exit 1 ;;
+            esac
+          done
