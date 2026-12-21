@@ -100,6 +100,8 @@ Each `ListedIssue` has the fields of an `Issue` without body, comments and detai
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
 
+`Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too.
+
 ## Token and environment
 
 `refresh` chooses the token by the [account rules](/configuration#accounts). `Mirror::refresh_in` takes an implementation of `pinax::sync::Environment` instead of the process environment: variables, `gh` tokens, the configuration file, the API endpoints and the clock.

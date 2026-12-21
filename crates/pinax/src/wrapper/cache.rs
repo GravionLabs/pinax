@@ -94,11 +94,7 @@ fn parse_read<'a>(args: &[&'a str]) -> Option<Read<'a>> {
 /// The answer to a call from a revalidated or a new response; `None` when the
 /// call is not cached. Nothing is printed here.
 pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
-    let off = env::var_os("GITHUB_QUOTA_CACHE").is_some_and(|value| value == "off");
-    // `gh` formats for a terminal.
-    let terminal = env::var_os("GH_FORCE_TTY").is_some_and(|value| !value.is_empty())
-        || std::io::stdout().is_terminal();
-    if off || terminal {
+    if !may_answer() {
         return None;
     }
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
@@ -158,6 +154,15 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
         stderr: if hit { Vec::new() } else { output.stderr },
         hit,
     })
+}
+
+/// Whether a call may be answered without the real `gh`: not with
+/// `GITHUB_QUOTA_CACHE=off`, and not for a terminal, for which `gh` formats.
+pub(super) fn may_answer() -> bool {
+    let off = env::var_os("GITHUB_QUOTA_CACHE").is_some_and(|value| value == "off");
+    let terminal = env::var_os("GH_FORCE_TTY").is_some_and(|value| !value.is_empty())
+        || std::io::stdout().is_terminal();
+    !off && !terminal
 }
 
 /// The token `gh` will use, only to keep the entries of accounts apart.
@@ -327,7 +332,7 @@ fn parse_include(output: &[u8]) -> Option<Response<'_>> {
     })
 }
 
-fn find_jq() -> Option<PathBuf> {
+pub(super) fn find_jq() -> Option<PathBuf> {
     let name = if cfg!(windows) { "jq.exe" } else { "jq" };
     env::split_paths(&env::var_os("PATH")?)
         .filter(|directory| !directory.as_os_str().is_empty())
@@ -357,7 +362,7 @@ fn run_jq(jq: &Path, args: &[&str], input: &[u8]) -> Option<String> {
 }
 
 /// The output of `gh api --jq <filter>` for a body, by the `jq` binary.
-fn apply_jq(jq: &Path, filter: &str, body: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn apply_jq(jq: &Path, filter: &str, body: &[u8]) -> Option<Vec<u8>> {
     // `gh` runs the filter with gojq, which walks and prints the keys of an
     // object sorted; `-S` does the same, before and after the filter.
     let sorted = run_jq(jq, &["-S", "-c", "."], body)?;

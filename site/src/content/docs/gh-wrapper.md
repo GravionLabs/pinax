@@ -1,9 +1,9 @@
 ---
 title: gh wrapper
-description: An optional gh wrapper with an ETag cache and a call log.
+description: An optional gh wrapper that answers issue reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` is answered from the [mirror](#issue-view-from-the-mirror) when it can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
 
 ## Set up
 
@@ -20,6 +20,24 @@ pinax remove-wrapper [--dir <dir>]  # delete it; the log stays
 - `setup-wrapper` needs a real `gh` on `PATH`. It overwrites only its own file and the wrapper of the `github-quota` skill, which it replaces.
 - It changes no shell profile or `PATH` setting: when `<dir>` is not before the real `gh`, it prints what to do.
 
+## Issue view from the mirror
+
+`gh issue view <n> --json <fields>` is answered from the local copy, without asking GitHub, when all of these hold:
+
+- the repository has a copy: the one of `-R`, else `GH_REPO`, else the git remote `gh` takes, on the host of `GH_HOST` (default github.com)
+- every field is one of `number`, `title`, `body`, `state`, `stateReason`, `closed`, `url`, `createdAt`, `updatedAt`, `closedAt`, `labels`, `milestone`, `author`, `assignees` and `id`
+- the only other flags are `--jq` (`jq` must be on `PATH`) and `-R`, each once; the issue is a number or `#<n>`
+- stdout is not a terminal and `GITHUB_QUOTA_CACHE` is not `off`
+- the copy holds the issue and every detail `gh` prints for the fields
+
+First the copy is refreshed when it is older than `max-age`, as the [queries](/commands) do; the token comes from `gh`. The output is that of `gh` byte for byte: the keys as `gh` orders them, labels in the order of their creation, `null` for a missing milestone or close date. Some fields need more than the copy has, and then the call goes to GitHub:
+
+- `url`: the copy keeps the repository name in lower case, so the URL takes its case from a milestone of the repository; without a milestone it is not answered
+- `assignees`: answered for at most one assignee, as the copy does not keep the order GitHub lists them in
+- `author`: answered for a user or a bot, not for a mannequin or a deleted account
+
+Any other field (such as `comments`), flag (`--web`, `--comments`, `--template`), an issue the copy does not have, a failed refresh or a failed `jq` filter runs the real `gh`. The log line of an answered call has the cache result `mirror`.
+
 ## Cache
 
 A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and any error of the cache, runs the real `gh`.
@@ -30,7 +48,7 @@ The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, neve
 
 ## Log
 
-The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss` or `pass`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
+The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass` or `mirror`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
 
 ## Writes mark the mirror stale
 

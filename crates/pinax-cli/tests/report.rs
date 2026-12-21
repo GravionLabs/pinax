@@ -225,6 +225,45 @@ fn agentless_rows_name_their_processes_in_text_and_json() -> TestResult {
 }
 
 #[test]
+fn calls_answered_from_the_mirror_are_counted_as_mirror() -> TestResult {
+    let state = State::new("answered")?;
+    let view = "issue view";
+    let log = [
+        line(
+            "2026-12-19T07:00:00Z",
+            "/w/a",
+            "claude",
+            "-",
+            view,
+            "mirror",
+        ),
+        line(
+            "2026-12-19T07:01:00Z",
+            "/w/a",
+            "claude",
+            "-",
+            view,
+            "mirror",
+        ),
+        line("2026-12-19T07:02:00Z", "/w/a", "claude", "-", view, "pass"),
+    ]
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    assert!(state.text(DAY)?.starts_with(
+        "2026-12-19 (UTC): 3 calls: REST 0, GraphQL 3, other 0; cache: hit 0, miss 0, pass 1, mirror 2\n"
+    ));
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["calls"]["cache"],
+        json!({"hit": 0, "miss": 0, "pass": 1, "mirror": 2})
+    );
+    Ok(())
+}
+
+#[test]
 fn says_so_for_a_day_without_a_log() -> TestResult {
     let state = State::new("empty")?;
     assert_eq!(
@@ -283,7 +322,7 @@ fn json_holds_the_numbers_and_matches_the_schema() -> TestResult {
     assert_eq!(
         report["calls"],
         json!({"total": 8, "rest": 3, "graphql": 4, "other": 1,
-               "cache": {"hit": 1, "miss": 1, "pass": 1}})
+               "cache": {"hit": 1, "miss": 1, "pass": 1, "mirror": 0}})
     );
     assert_eq!(
         report["mirror"],
