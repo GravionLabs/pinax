@@ -135,6 +135,24 @@ const MIGRATIONS: &[&str] = &[
         closed_issues INTEGER NOT NULL
     );
 ",
+    "
+    -- The details `gh` prints; NULL until a refresh reads them.
+    ALTER TABLE issue ADD COLUMN node_id TEXT;
+    ALTER TABLE issue ADD COLUMN author_id TEXT;
+    ALTER TABLE issue ADD COLUMN author_name TEXT;
+    ALTER TABLE issue ADD COLUMN author_is_bot INTEGER;
+    ALTER TABLE issue ADD COLUMN milestone_number INTEGER;
+    ALTER TABLE issue ADD COLUMN milestone_description TEXT;
+    ALTER TABLE issue ADD COLUMN milestone_due_on TEXT;
+    ALTER TABLE issue_label ADD COLUMN id TEXT;
+    ALTER TABLE issue_label ADD COLUMN color TEXT;
+    ALTER TABLE issue_label ADD COLUMN description TEXT;
+    ALTER TABLE issue_assignee ADD COLUMN id TEXT;
+    ALTER TABLE issue_assignee ADD COLUMN name TEXT;
+    ALTER TABLE issue_assignee ADD COLUMN is_bot INTEGER;
+    -- The next refresh is a full resync, which reads them.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Why the store could not be opened, read or written.
@@ -231,6 +249,52 @@ pub struct Issue {
     pub parent: Option<IssueRef>,
     pub sub_issues: Vec<IssueRef>,
     pub blocked_by: Vec<IssueRef>,
+    /// The GraphQL node id; `None` until a refresh reads it.
+    pub node_id: Option<String>,
+    /// The details of `author`, whose login it repeats; `None` without an
+    /// author and until a refresh reads them.
+    pub author_details: Option<Actor>,
+    /// The details of `milestone`, whose title it repeats; `None` without a
+    /// milestone and until a refresh reads them.
+    pub milestone_details: Option<IssueMilestone>,
+    /// The details of `labels` by name; a label without them is left out, one
+    /// not in `labels` is not stored.
+    pub label_details: Vec<Label>,
+    /// The details of `assignees` by login; an assignee without them is left
+    /// out, one not in `assignees` is not stored.
+    pub assignee_details: Vec<Actor>,
+}
+
+/// A label of an issue, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Label {
+    /// The GraphQL node id.
+    pub id: String,
+    pub name: String,
+    /// Six hexadecimal digits without `#`, for example `d73a4a`.
+    pub color: String,
+    pub description: Option<String>,
+}
+
+/// A user or bot, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Actor {
+    /// The GraphQL node id.
+    pub id: String,
+    pub login: String,
+    /// `None` for a bot and a user without a name.
+    pub name: Option<String>,
+    pub is_bot: bool,
+}
+
+/// The milestone of an issue, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueMilestone {
+    pub number: u64,
+    pub title: String,
+    pub description: Option<String>,
+    /// RFC 3339; `None` without a due date.
+    pub due_on: Option<String>,
 }
 
 impl Issue {
@@ -716,23 +780,45 @@ impl Mirror {
 }
 
 const SELECT_ISSUE: &str = "SELECT number, title, body, author, state, state_reason,
-    milestone, created_at, updated_at, closed_at, parent_repo, parent_number FROM issue";
+    milestone, created_at, updated_at, closed_at, parent_repo, parent_number, node_id,
+    author_id, author_name, author_is_bot, milestone_number, milestone_description,
+    milestone_due_on FROM issue";
 
 /// An issue without its labels, assignees and links to other issues but the
 /// parent, from a row of [`SELECT_ISSUE`].
 fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
+    let author: Option<String> = row.get(3)?;
+    let author_details = match (&author, row.get::<_, Option<String>>(13)?) {
+        (Some(login), Some(id)) => Some(Actor {
+            id,
+            login: login.clone(),
+            name: row.get(14)?,
+            is_bot: row.get::<_, Option<bool>>(15)?.unwrap_or(false),
+        }),
+        _ => None,
+    };
+    let milestone: Option<String> = row.get(6)?;
+    let milestone_details = match (&milestone, row.get::<_, Option<i64>>(16)?) {
+        (Some(title), Some(number)) => Some(IssueMilestone {
+            number: number.unsigned_abs(),
+            title: title.clone(),
+            description: row.get(17)?,
+            due_on: row.get(18)?,
+        }),
+        _ => None,
+    };
     Ok(Issue {
         number: row.get::<_, i64>(0)?.unsigned_abs(),
         title: row.get(1)?,
         body: row.get(2)?,
-        author: row.get(3)?,
+        author,
         state: if row.get::<_, String>(4)? == "open" {
             State::Open
         } else {
             State::Closed
         },
         state_reason: row.get(5)?,
-        milestone: row.get(6)?,
+        milestone,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
         closed_at: row.get(9)?,
@@ -747,7 +833,45 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
         assignees: Vec::new(),
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
+        node_id: row.get(12)?,
+        author_details,
+        milestone_details,
+        label_details: Vec::new(),
+        assignee_details: Vec::new(),
     })
+}
+
+const SELECT_LABELS: &str = "SELECT number, name, id, color, description FROM issue_label";
+const SELECT_ASSIGNEES: &str = "SELECT number, login, id, name, is_bot FROM issue_assignee";
+
+/// Adds a row of [`SELECT_LABELS`] to `issue`.
+fn add_label(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
+    let name: String = row.get(1)?;
+    if let (Some(id), Some(color)) = (row.get(2)?, row.get(3)?) {
+        issue.label_details.push(Label {
+            id,
+            name: name.clone(),
+            color,
+            description: row.get(4)?,
+        });
+    }
+    issue.labels.push(name);
+    Ok(())
+}
+
+/// Adds a row of [`SELECT_ASSIGNEES`] to `issue`.
+fn add_assignee(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
+    let login: String = row.get(1)?;
+    if let Some(id) = row.get(2)? {
+        issue.assignee_details.push(Actor {
+            id,
+            login: login.clone(),
+            name: row.get(3)?,
+            is_bot: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
+        });
+    }
+    issue.assignees.push(login);
+    Ok(())
 }
 
 /// Every stored issue of the repository `repo`, with one query per table.
@@ -759,23 +883,17 @@ fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64
         .collect::<rusqlite::Result<_>>()?;
     for_each_of_issue(
         transaction,
-        "SELECT number, name FROM issue_label ORDER BY number, name",
+        &format!("{SELECT_LABELS} ORDER BY number, name"),
         [],
         &mut issues,
-        |issue, row| {
-            issue.labels.push(row.get(1)?);
-            Ok(())
-        },
+        add_label,
     )?;
     for_each_of_issue(
         transaction,
-        "SELECT number, login FROM issue_assignee ORDER BY number, login",
+        &format!("{SELECT_ASSIGNEES} ORDER BY number, login"),
         [],
         &mut issues,
-        |issue, row| {
-            issue.assignees.push(row.get(1)?);
-            Ok(())
-        },
+        add_assignee,
     )?;
     for_each_of_issue(
         transaction,
@@ -844,16 +962,22 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
     let Some(mut issue) = issue else {
         return Ok(None);
     };
-    issue.labels = read_names(
-        transaction,
-        "SELECT name FROM issue_label WHERE number = ?1 ORDER BY name",
-        key,
-    )?;
-    issue.assignees = read_names(
-        transaction,
-        "SELECT login FROM issue_assignee WHERE number = ?1 ORDER BY login",
-        key,
-    )?;
+    for (query, add) in [
+        (
+            format!("{SELECT_LABELS} WHERE number = ?1 ORDER BY name"),
+            add_label as fn(&mut Issue, &Row<'_>) -> rusqlite::Result<()>,
+        ),
+        (
+            format!("{SELECT_ASSIGNEES} WHERE number = ?1 ORDER BY login"),
+            add_assignee,
+        ),
+    ] {
+        let mut statement = transaction.prepare(&query)?;
+        let mut rows = statement.query([key])?;
+        while let Some(row) = rows.next()? {
+            add(&mut issue, row)?;
+        }
+    }
     issue.sub_issues = read_links(
         transaction,
         "SELECT child_repo, child_number FROM sub_issue
@@ -974,6 +1098,17 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
     }
     transaction.execute("DELETE FROM milestone", [])?;
     for milestone in milestones {
+        // An issue that knows the number of its milestone follows it by number.
+        transaction.execute(
+            "UPDATE issue SET milestone = ?2, milestone_description = ?3, milestone_due_on = ?4
+             WHERE milestone_number = ?1",
+            params![
+                sql_number(milestone.number)?,
+                milestone.title,
+                milestone.description,
+                milestone.due_on,
+            ],
+        )?;
         transaction.execute(
             "INSERT OR REPLACE INTO milestone (number, title, description, state, due_on,
                  html_url, open_issues, closed_issues)
@@ -990,6 +1125,13 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
             ],
         )?;
     }
+    transaction.execute(
+        "UPDATE issue SET milestone = NULL, milestone_number = NULL,
+             milestone_description = NULL, milestone_due_on = NULL
+         WHERE milestone IS NULL
+             OR milestone_number NOT IN (SELECT number FROM milestone)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -1005,10 +1147,18 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     let number = sql_number(issue.number)?;
     // The cascade removes the labels and assignees of the earlier copy.
     transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
+    let author = issue.author.as_ref().and(issue.author_details.as_ref());
+    let milestone = issue
+        .milestone
+        .as_ref()
+        .and(issue.milestone_details.as_ref());
     transaction.execute(
         "INSERT INTO issue (number, title, level, body, author, state, state_reason,
-             milestone, created_at, updated_at, closed_at, parent_repo, parent_number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             milestone, created_at, updated_at, closed_at, parent_repo, parent_number,
+             node_id, author_id, author_name, author_is_bot, milestone_number,
+             milestone_description, milestone_due_on)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+             ?17, ?18, ?19, ?20)",
         params![
             number,
             issue.title,
@@ -1030,18 +1180,46 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
                 .as_ref()
                 .map(|parent| sql_number(parent.number))
                 .transpose()?,
+            issue.node_id,
+            author.map(|author| &author.id),
+            author.and_then(|author| author.name.as_ref()),
+            author.map(|author| author.is_bot),
+            milestone
+                .map(|milestone| sql_number(milestone.number))
+                .transpose()?,
+            milestone.and_then(|milestone| milestone.description.as_ref()),
+            milestone.and_then(|milestone| milestone.due_on.as_ref()),
         ],
     )?;
-    for label in &issue.labels {
+    for name in &issue.labels {
+        let label = issue.label_details.iter().find(|label| &label.name == name);
         transaction.execute(
-            "INSERT OR IGNORE INTO issue_label (number, name) VALUES (?1, ?2)",
-            params![number, label],
+            "INSERT OR IGNORE INTO issue_label (number, name, id, color, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                number,
+                name,
+                label.map(|label| &label.id),
+                label.map(|label| &label.color),
+                label.and_then(|label| label.description.as_ref()),
+            ],
         )?;
     }
     for login in &issue.assignees {
+        let assignee = issue
+            .assignee_details
+            .iter()
+            .find(|assignee| &assignee.login == login);
         transaction.execute(
-            "INSERT OR IGNORE INTO issue_assignee (number, login) VALUES (?1, ?2)",
-            params![number, login],
+            "INSERT OR IGNORE INTO issue_assignee (number, login, id, name, is_bot)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                number,
+                login,
+                assignee.map(|assignee| &assignee.id),
+                assignee.and_then(|assignee| assignee.name.as_ref()),
+                assignee.map(|assignee| assignee.is_bot),
+            ],
         )?;
     }
     write_links(
@@ -1125,14 +1303,6 @@ fn read_links(
         .query_map(params![from.0, from.1], |row| link_from_row(row, 0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(links)
-}
-
-fn read_names(transaction: &Transaction<'_>, query: &str, number: i64) -> Result<Vec<String>> {
-    let names = transaction
-        .prepare(query)?
-        .query_map([number], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(names)
 }
 
 /// SQLite integers are signed.

@@ -12,15 +12,19 @@ use serde_json::{Value, json};
 
 use super::account::{Api, Token};
 use super::{Cost, Error, Result};
-use crate::store::{BlockerState, Comment, Issue, IssueRef, MilestoneInfo, State};
+use crate::store::{
+    Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo, State,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
 /// Changed issues per GraphQL query.
 const BATCH: usize = 50;
 
-const LABEL: &str = "name";
-const ASSIGNEE: &str = "login";
+const LABEL: &str = "id name color description";
+const ASSIGNEE: &str = "__typename id login name";
+/// Every kind of author is a node; only a user has a name.
+const AUTHOR: &str = "__typename login ... on Node { id } ... on User { name }";
 const LINK: &str = "number repository { name owner { login } }";
 /// The connections of an issue and the fields of their nodes.
 const CONNECTIONS: [(&str, &str); 4] = [
@@ -330,8 +334,13 @@ impl<'a> Client<'a> {
             },
             state_reason: node["stateReason"].as_str().map(str::to_ascii_lowercase),
             milestone: node["milestone"]["title"].as_str().map(str::to_owned),
-            labels: names(&labels, LABEL),
-            assignees: names(&assignees, ASSIGNEE),
+            labels: names(&labels, "name"),
+            assignees: names(&assignees, "login"),
+            node_id: node["id"].as_str().map(str::to_owned),
+            author_details: actor(&node["author"]),
+            milestone_details: issue_milestone(&node["milestone"]),
+            label_details: labels.iter().filter_map(label).collect(),
+            assignee_details: assignees.iter().filter_map(actor).collect(),
             created_at: text("createdAt")?,
             updated_at: text("updatedAt")?,
             closed_at: node["closedAt"].as_str().map(str::to_owned),
@@ -464,9 +473,10 @@ fn header(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<Str
 }
 
 fn issue_fields() -> String {
-    let mut fields = "number title body state stateReason createdAt updatedAt closedAt
-        author { login } milestone { title }"
-        .to_owned();
+    let mut fields = format!(
+        "id number title body state stateReason createdAt updatedAt closedAt
+        author {{ {AUTHOR} }} milestone {{ number title description dueOn }}"
+    );
     let _ = write!(fields, " parent {{ {LINK} }}");
     for (name, node) in CONNECTIONS {
         // GitHub allows 10 assignees.
@@ -497,6 +507,40 @@ fn names(nodes: &[Value], field: &str) -> Vec<String> {
         .iter()
         .filter_map(|node| node[field].as_str().map(str::to_owned))
         .collect()
+}
+
+fn text(node: &Value, field: &str) -> Option<String> {
+    node[field].as_str().map(str::to_owned)
+}
+
+/// A label node of [`LABEL`]; `None` when it lacks a detail.
+fn label(node: &Value) -> Option<Label> {
+    Some(Label {
+        id: text(node, "id")?,
+        name: text(node, "name")?,
+        color: text(node, "color")?,
+        description: text(node, "description"),
+    })
+}
+
+/// An actor node of [`AUTHOR`] or [`ASSIGNEE`]; `None` when it lacks a detail.
+fn actor(node: &Value) -> Option<Actor> {
+    Some(Actor {
+        id: text(node, "id")?,
+        login: text(node, "login")?,
+        name: text(node, "name"),
+        is_bot: node["__typename"] == "Bot",
+    })
+}
+
+/// A milestone node of an issue; `None` without one.
+fn issue_milestone(node: &Value) -> Option<IssueMilestone> {
+    Some(IssueMilestone {
+        number: node["number"].as_u64()?,
+        title: text(node, "title")?,
+        description: text(node, "description"),
+        due_on: text(node, "dueOn"),
+    })
 }
 
 /// The `rel="next"` URL of a `Link` header.

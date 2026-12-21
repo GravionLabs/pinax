@@ -36,6 +36,11 @@
         "parent",
         "sub_issues",
         "blocked_by",
+        "node_id",
+        "author_details",
+        "milestone_details",
+        "label_details",
+        "assignee_details",
         "comments"
       ],
       "additionalProperties": false,
@@ -127,6 +132,103 @@
             "$ref": "#/$defs/link"
           }
         },
+        "node_id": {
+          "description": "The GraphQL node id; `null` until a refresh reads it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "author_details": {
+          "description": "The details of `author`; `null` without an author and until a refresh reads them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "milestone_details": {
+          "description": "The details of `milestone`; `null` without a milestone and until a refresh reads them.",
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "number",
+                "title",
+                "description",
+                "due_on"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "number": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "title": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "due_on": {
+                  "description": "RFC 3339; `null` without a due date.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label_details": {
+          "type": "array",
+          "description": "The details of `labels` by name; empty until a refresh reads them.",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "color",
+              "description"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "color": {
+                "description": "Six hexadecimal digits without #.",
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "assignee_details": {
+          "type": "array",
+          "description": "The details of `assignees` by login; empty until a refresh reads them.",
+          "items": {
+            "$ref": "#/$defs/actor"
+          }
+        },
         "comments": {
           "type": "array",
           "description": "Oldest first.",
@@ -176,6 +278,34 @@
     }
   },
   "$defs": {
+    "actor": {
+      "type": "object",
+      "description": "A user or bot.",
+      "required": [
+        "id",
+        "login",
+        "name",
+        "is_bot"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "login": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_bot": {
+          "type": "boolean"
+        }
+      }
+    },
     "link": {
       "type": "object",
       "description": "An issue of this or another repository. `repo` is the name, or owner/name for a parent or a blocker of another owner.",

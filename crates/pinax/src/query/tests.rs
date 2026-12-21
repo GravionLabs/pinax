@@ -75,6 +75,11 @@ fn issue(number: u64, title: &str) -> Issue {
         parent: None,
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
+        node_id: None,
+        author_details: None,
+        milestone_details: None,
+        label_details: Vec::new(),
+        assignee_details: Vec::new(),
     }
 }
 

@@ -13,8 +13,8 @@ use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
-    Comment, Cost, IssueRef, MilestoneInfo, Mirror, Outcome, ReadyFilter, Refresh, RefreshOptions,
-    State,
+    Actor, Comment, Cost, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror, Outcome,
+    ReadyFilter, Refresh, RefreshOptions, State,
 };
 use serde_json::{Value, json};
 
@@ -52,6 +52,8 @@ struct FakeIssue {
     blocked_by: Vec<(String, u64)>,
     /// Closed as not planned otherwise.
     open: bool,
+    /// A bot wrote it, not a user.
+    bot_author: bool,
 }
 
 fn fake_issue(number: u64) -> FakeIssue {
@@ -64,6 +66,7 @@ fn fake_issue(number: u64) -> FakeIssue {
         sub_issues: Vec::new(),
         blocked_by: Vec::new(),
         open: false,
+        bot_author: false,
     }
 }
 
@@ -115,6 +118,8 @@ struct Data {
     elsewhere_refusal: Option<(u16, &'static str)>,
     /// The REST list of milestones.
     milestones: Vec<Value>,
+    /// By label name; `ededed` for any other one.
+    label_colors: BTreeMap<String, String>,
 }
 
 struct FakeGitHub {
@@ -366,7 +371,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .iter()
             .skip(after)
             .take(1)
-            .map(|(number, issue)| node(*number, issue))
+            .map(|(number, issue)| node(data, *number, issue))
             .collect();
         let newest = data.issues.values().map(|issue| &issue.updated_at).max();
         json!({
@@ -385,7 +390,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .as_str()
             .and_then(|after| after.parse().ok())
             .unwrap_or(0);
-        json!({ "issue": { "page": label_page(labels, after) } })
+        json!({ "issue": { "page": label_page(data, labels, after) } })
     } else {
         let mut repository = serde_json::Map::new();
         for part in query.split("issue(number: ").skip(1) {
@@ -393,7 +398,10 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 .split_once(')')
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
-            let value = data.issues.get(&number).map(|issue| node(number, issue));
+            let value = data
+                .issues
+                .get(&number)
+                .map(|issue| node(data, number, issue));
             if value.is_none() {
                 errors.push(json!({ "type": "NOT_FOUND", "message": "no issue" }));
             }
@@ -404,12 +412,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
 }
 
-fn label_page(labels: &[String], after: usize) -> Value {
+fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
     let nodes: Vec<_> = labels
         .iter()
         .skip(after)
         .take(1)
-        .map(|name| json!({ "name": name }))
+        .map(|name| {
+            let color = data.label_colors.get(name).map_or("ededed", String::as_str);
+            let description = (name == "a").then_some("The first");
+            json!({ "id": format!("LA_{name}"), "name": name, "color": color, "description": description })
+        })
         .collect();
     json!({
         "nodes": nodes,
@@ -420,7 +432,7 @@ fn label_page(labels: &[String], after: usize) -> Value {
     })
 }
 
-fn node(number: u64, issue: &FakeIssue) -> Value {
+fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
     let link = |(name, number): &(String, u64)| {
         let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
         json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
@@ -429,7 +441,14 @@ fn node(number: u64, issue: &FakeIssue) -> Value {
         let nodes: Vec<_> = links.iter().map(link).collect();
         json!({ "nodes": nodes, "pageInfo": { "hasNextPage": false } })
     };
+    let author = if issue.bot_author {
+        json!({ "__typename": "Bot", "login": "dependabot", "id": "BOT_1" })
+    } else {
+        json!({ "__typename": "User", "login": "octocat", "id": "U_1", "name": "The Octocat" })
+    };
+    let hubot = json!({ "__typename": "User", "id": "U_2", "login": "hubot", "name": null });
     json!({
+        "id": format!("I_{number}"),
         "number": number,
         "title": issue.title,
         "body": issue.body,
@@ -438,10 +457,15 @@ fn node(number: u64, issue: &FakeIssue) -> Value {
         "createdAt": "2026-11-01T00:00:00Z",
         "updatedAt": issue.updated_at,
         "closedAt": "2026-11-02T00:00:00Z",
-        "author": { "login": "octocat" },
-        "milestone": { "title": "M001" },
-        "labels": label_page(&issue.labels, 0),
-        "assignees": { "nodes": [{ "login": "hubot" }], "pageInfo": { "hasNextPage": false } },
+        "author": author,
+        "milestone": {
+            "number": 1,
+            "title": "M001",
+            "description": "First release",
+            "dueOn": "2027-01-31T00:00:00Z",
+        },
+        "labels": label_page(data, &issue.labels, 0),
+        "assignees": { "nodes": [hubot], "pageInfo": { "hasNextPage": false } },
         "parent": issue.parent.as_ref().map(link),
         "subIssues": links(&issue.sub_issues),
         "blockedBy": links(&issue.blocked_by),
@@ -615,6 +639,140 @@ fn the_first_refresh_stores_every_issue_with_its_links() -> TestResult {
     Ok(())
 }
 
+fn label(name: &str, color: &str, description: Option<&str>) -> Label {
+    Label {
+        id: format!("LA_{name}"),
+        name: name.to_owned(),
+        color: color.to_owned(),
+        description: description.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_refresh_stores_the_details_gh_prints() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().label_colors = [("b".to_owned(), "d73a4a".to_owned())].into();
+
+    fixture.refresh()?;
+
+    let shown = fixture
+        .mirror()?
+        .show(2)?
+        .result
+        .ok_or("issue 2 is missing")?;
+    let issue = shown.issue;
+    assert_eq!(issue.node_id.as_deref(), Some("I_2"));
+    assert_eq!(
+        issue.author_details,
+        Some(Actor {
+            id: "U_1".to_owned(),
+            login: "octocat".to_owned(),
+            name: Some("The Octocat".to_owned()),
+            is_bot: false,
+        })
+    );
+    assert_eq!(
+        issue.milestone_details,
+        Some(IssueMilestone {
+            number: 1,
+            title: "M001".to_owned(),
+            description: Some("First release".to_owned()),
+            due_on: Some("2027-01-31T00:00:00Z".to_owned()),
+        })
+    );
+    // The second label comes from a further page.
+    assert_eq!(
+        issue.label_details,
+        [
+            label("a", "ededed", Some("The first")),
+            label("b", "d73a4a", None)
+        ]
+    );
+    assert_eq!(
+        issue.assignee_details,
+        [Actor {
+            id: "U_2".to_owned(),
+            login: "hubot".to_owned(),
+            name: None,
+            is_bot: false,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_author_that_is_a_bot_has_the_bot_flag() -> TestResult {
+    let fixture = Fixture::new()?;
+    if let Some(issue) = fixture.server.data().issues.get_mut(&1) {
+        issue.bot_author = true;
+    }
+
+    fixture.refresh()?;
+
+    let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+    assert_eq!(issue.author.as_deref(), Some("dependabot"));
+    assert_eq!(
+        issue.author_details,
+        Some(Actor {
+            id: "BOT_1".to_owned(),
+            login: "dependabot".to_owned(),
+            name: None,
+            is_bot: true,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // A label change does not move `updated_at` of its issues.
+    fixture.server.data().label_colors = [("a".to_owned(), "0e8a16".to_owned())].into();
+    let color = || -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+        Ok(issue.label_details.first().map(|label| label.color.clone()))
+    };
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(color()?.as_deref(), Some("ededed"));
+
+    fixture.environment.wait(24 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(color()?.as_deref(), Some("0e8a16"));
+    Ok(())
+}
+
+/// Takes a store of version 8 back to version 7, before it kept the details.
+const TO_VERSION_7: &str = "
+    ALTER TABLE issue DROP COLUMN node_id;
+    ALTER TABLE issue DROP COLUMN author_id;
+    ALTER TABLE issue DROP COLUMN author_name;
+    ALTER TABLE issue DROP COLUMN author_is_bot;
+    ALTER TABLE issue DROP COLUMN milestone_number;
+    ALTER TABLE issue DROP COLUMN milestone_description;
+    ALTER TABLE issue DROP COLUMN milestone_due_on;
+    ALTER TABLE issue_label DROP COLUMN id;
+    ALTER TABLE issue_label DROP COLUMN color;
+    ALTER TABLE issue_label DROP COLUMN description;
+    ALTER TABLE issue_assignee DROP COLUMN id;
+    ALTER TABLE issue_assignee DROP COLUMN name;
+    ALTER TABLE issue_assignee DROP COLUMN is_bot;
+    PRAGMA user_version = 7;";
+
+#[test]
+fn a_store_of_schema_version_7_gets_the_details_with_its_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let path = fixture.mirror()?.path().to_owned();
+    rusqlite::Connection::open(path)?.execute_batch(TO_VERSION_7)?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+    assert_eq!(issue.node_id.as_deref(), Some("I_2"));
+    Ok(())
+}
+
 #[test]
 fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
     let fixture = Fixture::synced()?;
@@ -774,7 +932,9 @@ fn a_store_of_schema_version_5_gets_the_parents_with_its_next_refresh() -> TestR
         issue.parent = Some(("r".to_owned(), 1));
     }
     let path = fixture.mirror()?.path().to_owned();
-    rusqlite::Connection::open(path)?.execute_batch(
+    let connection = rusqlite::Connection::open(path)?;
+    connection.execute_batch(TO_VERSION_7)?;
+    connection.execute_batch(
         "DROP TABLE milestone;
          ALTER TABLE issue DROP COLUMN parent_repo;
          ALTER TABLE issue DROP COLUMN parent_number;
@@ -1647,6 +1807,33 @@ fn a_new_changed_closed_and_deleted_milestone_is_followed() -> TestResult {
 }
 
 #[test]
+fn the_milestone_details_of_the_issues_follow_a_changed_and_deleted_milestone() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let details = || -> Result<Option<IssueMilestone>, Box<dyn Error + Send + Sync>> {
+        let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+        Ok(issue.milestone_details)
+    };
+
+    // Neither change moves `updated_at` of the issues.
+    fixture.server.data().milestones = vec![fake_milestone(1, "M001 renamed")];
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        details()?,
+        Some(IssueMilestone {
+            number: 1,
+            title: "M001 renamed".to_owned(),
+            description: Some("about 1".to_owned()),
+            due_on: Some("2027-01-31T08:00:00Z".to_owned()),
+        })
+    );
+
+    fixture.server.data().milestones.clear();
+    fixture.refresh()?;
+    assert_eq!(details()?, None);
+    Ok(())
+}
+
+#[test]
 fn a_milestone_without_issues_is_found() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.server.data().milestones = vec![fake_milestone(2, "M002 empty (1.2.0)")];
@@ -1698,13 +1885,16 @@ fn a_store_of_schema_version_6_gets_the_milestones_with_its_next_refresh() -> Te
     fixture.refresh()?;
     let path = fixture.mirror()?.path().to_owned();
     // A store of that version has no `ETag` of the milestones.
-    rusqlite::Connection::open(path)?.execute_batch(
+    let connection = rusqlite::Connection::open(path)?;
+    connection.execute_batch(TO_VERSION_7)?;
+    connection.execute_batch(
         "DROP TABLE milestone;
          DELETE FROM etag WHERE url LIKE '%/milestones?%';
          PRAGMA user_version = 6;",
     )?;
 
-    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    // Migration 8 makes it a full resync, which reads the issue details.
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
     assert_eq!(milestones(&fixture)?, [(1, "M001".to_owned(), State::Open)]);
     Ok(())
