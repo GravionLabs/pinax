@@ -153,7 +153,26 @@ const MIGRATIONS: &[&str] = &[
     -- The next refresh is a full resync, which reads them.
     UPDATE sync_state SET last_full_resync = NULL;
 ",
+    "
+    -- The words of each issue, keyed by its number: its comments are one text,
+    -- oldest first. Kept in step with `issue` and `comment` by every write.
+    CREATE VIRTUAL TABLE issue_search USING fts5 (title, body, comments);
+    INSERT INTO issue_search (rowid, title, body, comments)
+        SELECT number, title, body,
+            coalesce((SELECT group_concat(c.body, char(10) ORDER BY c.created_at, c.id)
+                      FROM comment c WHERE c.issue = issue.number), '')
+        FROM issue;
+",
 ];
+
+/// Adds the stored issues to the search index, as the last migration does; a
+/// `WHERE` clause appended narrows them.
+const INDEX_ISSUES: &str = "
+    INSERT INTO issue_search (rowid, title, body, comments)
+        SELECT number, title, body,
+            coalesce((SELECT group_concat(c.body, char(10) ORDER BY c.created_at, c.id)
+                      FROM comment c WHERE c.issue = issue.number), '')
+        FROM issue";
 
 /// Why the store could not be opened, read or written.
 #[derive(Debug)]
@@ -167,6 +186,8 @@ pub enum Error {
         found: i64,
         supported: i64,
     },
+    /// A search query that is not valid FTS5 query syntax, with the reason.
+    InvalidQuery(String),
     Io(io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -183,6 +204,7 @@ impl fmt::Display for Error {
                 "the store has schema version {found}, this pinax supports up to version \
                  {supported}; update pinax"
             ),
+            Self::InvalidQuery(reason) => write!(f, "invalid search query: {reason}"),
             Self::Io(error) => write!(f, "store file: {error}"),
             Self::Sqlite(error) => write!(f, "store database: {error}"),
         }
@@ -194,7 +216,10 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
-            Self::InvalidName(_) | Self::NoStateDirectory | Self::NewerSchema { .. } => None,
+            Self::InvalidName(_)
+            | Self::NoStateDirectory
+            | Self::NewerSchema { .. }
+            | Self::InvalidQuery(_) => None,
         }
     }
 }
@@ -497,6 +522,7 @@ impl Mirror {
         let repo = self.repo.clone();
         let transaction = self.write_transaction()?;
         insert_issue(&transaction, &repo, issue)?;
+        reindex(&transaction, issue.number)?;
         Ok(transaction.commit()?)
     }
 
@@ -537,6 +563,43 @@ impl Mirror {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(comments)
+    }
+
+    /// The numbers of the issues whose title, body or comments match the FTS5
+    /// `query`, best first by `bm25`, each with a snippet of the match between
+    /// `**`; only those in `state` when there is one, at most `limit`.
+    pub(crate) fn search_index(
+        &self,
+        query: &str,
+        state: Option<State>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(u64, String)>> {
+        let limit = limit.map_or(Ok(-1), |limit| {
+            i64::try_from(limit).map_err(|error| {
+                Error::from(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            })
+        })?;
+        let mut statement = self.connection.prepare(
+            "SELECT s.rowid, snippet(issue_search, -1, '**', '**', '…', 16)
+             FROM issue_search s JOIN issue i ON i.number = s.rowid
+             WHERE issue_search MATCH ?1 AND (?2 IS NULL OR i.state = ?2)
+             ORDER BY bm25(issue_search), s.rowid
+             LIMIT ?3",
+        )?;
+        let hits = statement
+            .query_map(params![query, state.map(state_name), limit], |row| {
+                Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        // The statement is fixed: an error of SQL is one of the query.
+        hits.map_err(|error| match error {
+            rusqlite::Error::SqliteFailure(failure, Some(reason))
+                if failure.code == ErrorCode::Unknown =>
+            {
+                Error::InvalidQuery(reason)
+            }
+            error => error.into(),
+        })
     }
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
@@ -751,6 +814,21 @@ impl Mirror {
         }
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
+        }
+        // After the comments, which are part of the text of their issue.
+        if update.replace_all {
+            transaction.execute("DELETE FROM issue_search", [])?;
+            transaction.execute(INDEX_ISSUES, [])?;
+        } else {
+            let changed: BTreeSet<u64> = update
+                .issues
+                .iter()
+                .map(|issue| issue.number)
+                .chain(update.comments.iter().map(|comment| comment.issue))
+                .collect();
+            for number in changed {
+                reindex(&transaction, number)?;
+            }
         }
         replace_blocker_states(&transaction, &update.blockers)?;
         replace_sync_state(&transaction, &update.state)?;
@@ -1239,6 +1317,15 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     Ok(())
 }
 
+/// Replaces the entry of issue `number` in the search index with its stored
+/// copy; without one the entry is removed.
+fn reindex(transaction: &Transaction<'_>, number: u64) -> Result<()> {
+    let number = sql_number(number)?;
+    transaction.execute("DELETE FROM issue_search WHERE rowid = ?1", [number])?;
+    transaction.execute(&format!("{INDEX_ISSUES} WHERE number = ?1"), [number])?;
+    Ok(())
+}
+
 /// Stores `comment` in place of an earlier copy.
 fn insert_comment(transaction: &Transaction<'_>, comment: &Comment) -> Result<()> {
     transaction.execute(
@@ -1408,6 +1495,151 @@ fn migrate(connection: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn issue(number: u64, title: &str, body: &str) -> Issue {
+        Issue {
+            number,
+            title: title.to_owned(),
+            body: body.to_owned(),
+            author: None,
+            state: State::Open,
+            state_reason: None,
+            milestone: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            closed_at: None,
+            parent: None,
+            sub_issues: Vec::new(),
+            blocked_by: Vec::new(),
+            node_id: None,
+            author_details: None,
+            milestone_details: None,
+            label_details: Vec::new(),
+            assignee_details: Vec::new(),
+        }
+    }
+
+    fn comment(id: u64, issue: u64, created_at: &str, body: &str) -> Comment {
+        Comment {
+            id,
+            issue,
+            author: None,
+            author_association: "NONE".to_owned(),
+            created_at: created_at.to_owned(),
+            updated_at: created_at.to_owned(),
+            body: body.to_owned(),
+        }
+    }
+
+    fn update(issues: Vec<Issue>, comments: Vec<Comment>, replace_all: bool) -> Update {
+        Update {
+            issues,
+            comments,
+            milestones: None,
+            blockers: BTreeMap::new(),
+            replace_all,
+            state: SyncState::default(),
+            refresh: RefreshState::default(),
+            stale: Stale::default(),
+        }
+    }
+
+    /// Every entry of the search index: number, title, body and comments.
+    fn index(mirror: &Mirror) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
+        mirror
+            .connection
+            .prepare("SELECT rowid, title, body, comments FROM issue_search ORDER BY rowid")?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    }
+
+    fn entry(
+        number: i64,
+        title: &str,
+        body: &str,
+        comments: &str,
+    ) -> (i64, String, String, String) {
+        (
+            number,
+            title.to_owned(),
+            body.to_owned(),
+            comments.to_owned(),
+        )
+    }
+
+    #[test]
+    fn after_every_apply_the_index_holds_exactly_the_issues_and_comments_of_the_store()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("pinax-index-{}", std::process::id()));
+        let mut mirror = Mirror::open_in(&root, "github.com", "o", "r")?;
+
+        mirror.apply(&update(
+            vec![issue(1, "one", "first body"), issue(2, "two", "")],
+            vec![
+                comment(11, 1, "2026-12-02T00:00:00Z", "later"),
+                comment(10, 1, "2026-12-01T00:00:00Z", "earlier"),
+            ],
+            true,
+        ))?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "first body", "earlier\nlater"),
+                entry(2, "two", "", "")
+            ]
+        );
+
+        // An edited body, a comment of an issue not read again, a new issue.
+        mirror.apply(&update(
+            vec![issue(1, "one", "edited body"), issue(3, "three", "x")],
+            vec![comment(12, 2, "2026-12-03T00:00:00Z", "new comment")],
+            false,
+        ))?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "edited body", "earlier\nlater"),
+                entry(2, "two", "", "new comment"),
+                entry(3, "three", "x", "")
+            ]
+        );
+
+        // An edited comment, and one of an issue the store does not have.
+        mirror.apply(&update(
+            Vec::new(),
+            vec![
+                comment(11, 1, "2026-12-02T00:00:00Z", "changed"),
+                comment(13, 9, "2026-12-03T00:00:00Z", "orphan"),
+            ],
+            false,
+        ))?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "edited body", "earlier\nchanged"),
+                entry(2, "two", "", "new comment"),
+                entry(3, "three", "x", "")
+            ]
+        );
+
+        // A full resync removes what GitHub no longer has.
+        mirror.apply(&update(
+            vec![issue(3, "three", "y")],
+            vec![comment(14, 3, "2026-12-04T00:00:00Z", "only")],
+            true,
+        ))?;
+        assert_eq!(index(&mirror)?, [entry(3, "three", "y", "only")]);
+
+        mirror.write_issue(&issue(3, "renamed", "z"))?;
+        assert_eq!(index(&mirror)?, [entry(3, "renamed", "z", "only")]);
+        drop(mirror);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 
     #[test]
     fn a_store_of_version_2_keeps_its_issues_and_is_due_for_a_full_resync()

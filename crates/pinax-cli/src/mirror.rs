@@ -8,19 +8,20 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use pinax::sync::{Api, Environment, System, Token};
 use pinax::{
     Answer, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Mirror, Outcome, ReadyFilter,
-    RefreshOptions, State, StateFilter, Status, TreeNode,
+    RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{config, init, mcp};
 
-const COMMANDS: [&str; 11] = [
+const COMMANDS: [&str; 12] = [
     "list",
     "ready",
     "blocked",
     "show",
     "tree",
     "milestone",
+    "search",
     "refresh",
     "status",
     "mcp",
@@ -75,6 +76,19 @@ enum Verb {
     /// One milestone with its issues, or all milestones without a title
     Milestone {
         title: Option<String>,
+        #[command(flatten)]
+        query: Query,
+    },
+    /// Issues whose title, body or comments match the words, the best first
+    Search {
+        /// FTS5 query syntax: words, "phrases", OR, NOT, prefixes word*
+        #[arg(required = true, value_name = "TERMS")]
+        terms: Vec<String>,
+        #[arg(long, value_enum, default_value_t)]
+        state: ListState,
+        /// At most this many, the best
+        #[arg(long, value_name = "N", default_value_t = 20)]
+        limit: usize,
         #[command(flatten)]
         query: Query,
     },
@@ -464,6 +478,41 @@ fn list(query: &Query, state: ListState, limit: Option<usize>) -> Result<String,
     render(query.target.json, &answer, || listed(&answer.result))
 }
 
+/// The answer of `search` and of the MCP tool; an invalid query is a usage error.
+pub(crate) fn search(
+    mirror: &Mirror,
+    terms: &str,
+    state: ListState,
+    limit: usize,
+) -> Result<Answer<Vec<SearchHit>>, Failure> {
+    let filter = SearchFilter {
+        state: state.into(),
+        limit: Some(limit),
+    };
+    mirror.search(terms, &filter).map_err(|error| match error {
+        pinax::Error::InvalidQuery(_) => Failure::Usage(error.to_string()),
+        error => error.into(),
+    })
+}
+
+/// `search`: one line per issue with its snippet below.
+fn search_command(
+    query: &Query,
+    terms: &[String],
+    state: ListState,
+    limit: usize,
+) -> Result<String, Failure> {
+    let answer = search(&of(query)?, &terms.join(" "), state, limit)?;
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for hit in &answer.result {
+            summary(&mut text, hit.number, hit.state, &hit.title);
+            line(&mut text, &format!("    {}", hit.snippet));
+        }
+        text
+    })
+}
+
 /// `blocked`, each issue with what blocks it.
 fn blocked(query: &Query) -> Result<String, Failure> {
     let answer = of(query)?.blocked()?;
@@ -519,6 +568,12 @@ fn answer(command: Verb) -> Result<String, Failure> {
             Some(title) => milestone(&query, &title),
             None => milestones(&query),
         },
+        Verb::Search {
+            terms,
+            state,
+            limit,
+            query,
+        } => search_command(&query, &terms, state, limit),
         Verb::Refresh {
             full,
             target,

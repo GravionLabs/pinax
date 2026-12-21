@@ -15,6 +15,8 @@ const USAGE: &str = "usage: pinax --version
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax list [--state open|closed|all] [--limit <n>]
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
+       pinax search <terms>... [--state open|closed|all] [--limit <n>]
+             [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax blocked|show <nr>|tree <nr>|milestone [<title>]
              [--repo [host/]owner/repo] [--account <name>] [--max-age <s>] [--json]
        pinax refresh [--full] [--repo [host/]owner/repo] [--account <name>] [--json]

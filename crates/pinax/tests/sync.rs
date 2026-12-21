@@ -742,8 +742,10 @@ fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestRes
     Ok(())
 }
 
-/// Takes a store of version 8 back to version 7, before it kept the details.
+/// Takes a store of version 9 back to version 7, before it kept the details and
+/// the search index.
 const TO_VERSION_7: &str = "
+    DROP TABLE issue_search;
     ALTER TABLE issue DROP COLUMN node_id;
     ALTER TABLE issue DROP COLUMN author_id;
     ALTER TABLE issue DROP COLUMN author_name;

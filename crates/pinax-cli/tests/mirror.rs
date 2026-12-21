@@ -417,3 +417,98 @@ fn list_takes_the_repository_the_account_and_the_max_age() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn search_finds_a_word_only_in_a_comment_and_an_edited_body_after_a_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let commented = fixture.json("search", &["search", "comment"])?;
+    assert_eq!(
+        commented["result"],
+        json!([{
+            "number": 2,
+            "title": "[PBI] two",
+            "state": "open",
+            "labels": ["ready"],
+            "snippet": "**comment** 11\n**comment** 12",
+        }])
+    );
+    assert_eq!(
+        fixture.text(&["search", "comment", "--repo", "o/r"])?,
+        "#2  open  [PBI] two\n    **comment** 11 **comment** 12\n"
+    );
+
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({ "3": "now about a pelican" }).to_string(),
+    )?;
+    assert_eq!(
+        numbers(&fixture.json("search", &["search", "pelican"])?),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        fixture.json("refresh", &["refresh"])?["outcome"],
+        "incremental"
+    );
+    assert_eq!(
+        numbers(&fixture.json("search", &["search", "pelican"])?),
+        [3]
+    );
+    assert_eq!(
+        numbers(&fixture.json("search", &["search", "second"])?),
+        [1, 4, 2],
+        "the old body is no longer found"
+    );
+    Ok(())
+}
+
+#[test]
+fn search_takes_the_state_the_limit_and_fts5_query_syntax() -> TestResult {
+    let fixture = Fixture::new()?;
+    let found = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        Ok(numbers(
+            &fixture.json("search", &[&["search"][..], args].concat())?,
+        ))
+    };
+
+    // The comments make issue 2 longer: bm25 ranks it below the others.
+    assert_eq!(found(&["body"])?, [1, 3, 4, 2], "open by default");
+    assert_eq!(found(&["body", "--state", "open"])?, [1, 3, 4, 2]);
+    assert_eq!(found(&["body", "--state", "closed"])?, [5]);
+    assert_eq!(found(&["body", "--state", "all"])?, [1, 3, 4, 5, 2]);
+    assert_eq!(found(&["body", "--limit", "2"])?, [1, 3]);
+    assert_eq!(
+        found(&["body", "--state", "all", "--limit", "0"])?,
+        Vec::<u64>::new()
+    );
+    assert_eq!(found(&["\"body 3\""])?, [3], "a phrase");
+    assert_eq!(found(&["four", "OR", "five", "--state", "all"])?, [4, 5]);
+    assert_eq!(found(&["fou*"])?, [4], "a prefix");
+    assert_eq!(found(&["body", "NOT", "two"])?, [1, 3, 4]);
+    // The word in the title ranks above the same word in a comment.
+    assert_eq!(found(&["two", "OR", "comment"])?, [2]);
+    Ok(())
+}
+
+#[test]
+fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let out = fixture.pinax(&["search", "\"body", "--repo", "o/r", "--json"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        message.starts_with("pinax: invalid search query: "),
+        "{message}"
+    );
+
+    for args in [
+        &["search", "--repo", "o/r"][..],
+        &["search", "x", "--state", "x", "--repo", "o/r"],
+        &["search", "x", "--limit", "-1", "--repo", "o/r"],
+    ] {
+        assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
+    }
+    Ok(())
+}
