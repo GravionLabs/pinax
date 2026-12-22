@@ -218,6 +218,21 @@ const MIGRATIONS: &[&str] = &[
     -- The next refresh is a full resync, which reads it.
     UPDATE sync_state SET last_full_resync = NULL;
 ",
+    "
+    -- The Projects an issue is in; the status is NULL for an item without one.
+    CREATE TABLE project_items (
+        number  INTEGER NOT NULL REFERENCES issue ON DELETE CASCADE,
+        owner   TEXT NOT NULL,
+        project INTEGER NOT NULL,
+        status  TEXT,
+        PRIMARY KEY (number, owner, project)
+    );
+    -- Whether the token lacks the scope for them: 0 no, 1 yes, 2 yes and
+    -- `pinax status` has said so.
+    ALTER TABLE refresh_state ADD COLUMN project_scope INTEGER NOT NULL DEFAULT 0;
+    -- The next refresh is a full resync, which reads the items.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Adds the stored issues to the search index, as the last migration does; a
@@ -343,6 +358,21 @@ pub struct Issue {
     /// The details of `assignees` by login; an assignee without them is left
     /// out, one not in `assignees` is not stored.
     pub assignee_details: Vec<Actor>,
+    /// The Projects it is in, by owner and number; empty when the token of the
+    /// refresh could not read them. Not part of the JSON of a query.
+    #[serde(skip)]
+    pub project_items: Vec<ProjectItem>,
+}
+
+/// An issue as an item of a GitHub Project.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ProjectItem {
+    /// The login of the user or organization the Project belongs to.
+    pub owner: String,
+    /// The number of the Project, unique per owner.
+    pub number: u64,
+    /// The option of the field `Status`; `None` when none is set.
+    pub status: Option<String>,
 }
 
 /// A label of an issue, as GitHub describes it.
@@ -495,6 +525,47 @@ pub(crate) struct RefreshState {
     pub(crate) last_event_id: Option<u64>,
     /// The newest `updated_at` of the comments read.
     pub(crate) comments_since: Option<String>,
+    pub(crate) project_scope: ProjectScope,
+}
+
+/// Whether the token of the last refresh that read issues could read their
+/// Projects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ProjectScope {
+    /// It could, or nothing was asked yet.
+    #[default]
+    Present,
+    Missing,
+    /// Missing, and the user was told.
+    MissingAndTold,
+}
+
+impl ProjectScope {
+    fn from_sql(value: i64) -> Self {
+        match value {
+            0 => Self::Present,
+            1 => Self::Missing,
+            _ => Self::MissingAndTold,
+        }
+    }
+
+    fn to_sql(self) -> i64 {
+        match self {
+            Self::Present => 0,
+            Self::Missing => 1,
+            Self::MissingAndTold => 2,
+        }
+    }
+
+    /// What a refresh that found the scope `missing`, or not, makes of it: the
+    /// user is told again only after the scope was there in between.
+    pub(crate) fn after(self, missing: bool) -> Self {
+        match (missing, self) {
+            (false, _) => Self::Present,
+            (true, Self::Present) => Self::Missing,
+            (true, known) => known,
+        }
+    }
 }
 
 /// The issues marked as changed since they were last read.
@@ -684,7 +755,7 @@ impl Mirror {
     }
 
     /// Stores `issue`, replacing an earlier copy with its parent, labels, assignees,
-    /// sub-issues and blockers.
+    /// Project items, sub-issues and blockers.
     ///
     /// # Errors
     ///
@@ -929,7 +1000,8 @@ impl Mirror {
         let state = self
             .connection
             .query_row(
-                "SELECT last_refresh, poll_interval, last_event_id, comments_since
+                "SELECT last_refresh, poll_interval, last_event_id, comments_since,
+                     project_scope
                  FROM refresh_state WHERE id = 1",
                 [],
                 |row| {
@@ -938,11 +1010,30 @@ impl Mirror {
                         poll_interval: number(row, 1)?,
                         last_event_id: number(row, 2)?,
                         comments_since: row.get(3)?,
+                        project_scope: ProjectScope::from_sql(row.get(4)?),
                     })
                 },
             )
             .optional()?;
         Ok(state.unwrap_or_default())
+    }
+
+    /// Whether to tell the user that the token lacks the scope for the Project
+    /// Status: true for the first call after a refresh found it missing, and
+    /// again only when it was there in between.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be written.
+    pub fn take_project_scope_notice(&mut self) -> Result<bool> {
+        let told = self.connection.execute(
+            "UPDATE refresh_state SET project_scope = ?1 WHERE project_scope = ?2",
+            [
+                ProjectScope::MissingAndTold.to_sql(),
+                ProjectScope::Missing.to_sql(),
+            ],
+        )?;
+        Ok(told > 0)
     }
 
     /// The `updated_at` of the stored copy of issue `number`.
@@ -1057,13 +1148,15 @@ impl Mirror {
         let number = |value: Option<u64>| value.map(sql_number).transpose();
         transaction.execute(
             "INSERT OR REPLACE INTO refresh_state
-                 (id, last_refresh, poll_interval, last_event_id, comments_since)
-             VALUES (1, ?1, ?2, ?3, ?4)",
+                 (id, last_refresh, poll_interval, last_event_id, comments_since,
+                  project_scope)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
             params![
                 number(update.refresh.last_refresh)?,
                 number(update.refresh.poll_interval)?,
                 number(update.refresh.last_event_id)?,
                 update.refresh.comments_since,
+                update.refresh.project_scope.to_sql(),
             ],
         )?;
         transaction.execute("DELETE FROM stale WHERE id <= ?1", [update.stale.up_to])?;
@@ -1138,11 +1231,13 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
         milestone_details,
         label_details: Vec::new(),
         assignee_details: Vec::new(),
+        project_items: Vec::new(),
     })
 }
 
 const SELECT_LABELS: &str = "SELECT number, name, id, color, description FROM issue_label";
 const SELECT_ASSIGNEES: &str = "SELECT number, login, id, name, is_bot FROM issue_assignee";
+const SELECT_PROJECT_ITEMS: &str = "SELECT number, owner, project, status FROM project_items";
 
 /// Adds a row of [`SELECT_LABELS`] to `issue`.
 fn add_label(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
@@ -1174,6 +1269,16 @@ fn add_assignee(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Adds a row of [`SELECT_PROJECT_ITEMS`] to `issue`.
+fn add_project_item(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
+    issue.project_items.push(ProjectItem {
+        owner: row.get(1)?,
+        number: row.get::<_, i64>(2)?.unsigned_abs(),
+        status: row.get(3)?,
+    });
+    Ok(())
+}
+
 /// Every stored issue of the repository `repo`, with one query per table.
 fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64, Issue>> {
     let mut issues: BTreeMap<u64, Issue> = transaction
@@ -1194,6 +1299,13 @@ fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64
         [],
         &mut issues,
         add_assignee,
+    )?;
+    for_each_of_issue(
+        transaction,
+        &format!("{SELECT_PROJECT_ITEMS} ORDER BY number, owner, project"),
+        [],
+        &mut issues,
+        add_project_item,
     )?;
     for_each_of_issue(
         transaction,
@@ -1270,6 +1382,10 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
         (
             format!("{SELECT_ASSIGNEES} WHERE number = ?1 ORDER BY login"),
             add_assignee,
+        ),
+        (
+            format!("{SELECT_PROJECT_ITEMS} WHERE number = ?1 ORDER BY owner, project"),
+            add_project_item,
         ),
     ] {
         let mut statement = transaction.prepare(&query)?;
@@ -1611,7 +1727,8 @@ fn state_name(state: State) -> &'static str {
 /// Stores `issue` of the repository `repo` in place of an earlier copy.
 fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Result<()> {
     let number = sql_number(issue.number)?;
-    // The cascade removes the labels and assignees of the earlier copy.
+    // The cascade removes the labels, assignees and Project items of the
+    // earlier copy.
     transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
     let author = issue.author.as_ref().and(issue.author_details.as_ref());
     let milestone = issue
@@ -1686,6 +1803,13 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
                 assignee.and_then(|assignee| assignee.name.as_ref()),
                 assignee.map(|assignee| assignee.is_bot),
             ],
+        )?;
+    }
+    for item in &issue.project_items {
+        transaction.execute(
+            "INSERT OR IGNORE INTO project_items (number, owner, project, status)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![number, item.owner, sql_number(item.number)?, item.status],
         )?;
     }
     write_links(
@@ -1906,6 +2030,7 @@ mod tests {
             milestone_details: None,
             label_details: Vec::new(),
             assignee_details: Vec::new(),
+            project_items: Vec::new(),
         }
     }
 

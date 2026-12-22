@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, process, thread};
 
 use pinax::{
-    Actor, Issue, IssueMilestone, IssueRef, Label, Mirror, PullRequestStateFilter,
+    Actor, Issue, IssueMilestone, IssueRef, Label, Mirror, ProjectItem, PullRequestStateFilter,
     PullRequestsFilter, SearchFilter, State, StateFilter, SyncState,
 };
 
@@ -91,6 +91,27 @@ fn issue(number: u64) -> Issue {
             actor("BOT_1", "hubot", None, true),
             actor("U_1", "octocat", Some("The Octocat"), false),
         ],
+        project_items: vec![
+            project_item("GravionLabs", 7, Some("In Progress")),
+            project_item("GravionLabs", 17, None),
+            project_item("octocat", 7, Some("Todo")),
+        ],
+    }
+}
+
+fn project_item(owner: &str, number: u64, status: Option<&str>) -> ProjectItem {
+    ProjectItem {
+        owner: owner.to_owned(),
+        number,
+        status: status.map(str::to_owned),
+    }
+}
+
+/// Issue `number` as a store has it that did not keep the Projects before.
+fn issue_without_projects(number: u64) -> Issue {
+    Issue {
+        project_items: Vec::new(),
+        ..issue(number)
     }
 }
 
@@ -138,6 +159,7 @@ fn writing_an_issue_again_replaces_its_lists_and_links() -> TestResult {
         milestone_details: None,
         label_details: Vec::new(),
         assignee_details: Vec::new(),
+        project_items: Vec::new(),
         ..issue(5)
     };
 
@@ -212,7 +234,7 @@ fn a_name_that_leaves_the_store_directory_is_refused() -> TestResult {
 fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     let root = TempDir::new()?;
     let path = open(root.path())?.path().to_owned();
-    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 12)?;
+    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 13)?;
 
     let result = open(root.path());
 
@@ -221,8 +243,61 @@ fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     };
     assert_eq!(
         error.to_string(),
-        "the store has schema version 12, this pinax supports up to version 11; update pinax"
+        "the store has schema version 13, this pinax supports up to version 12; update pinax"
     );
+    Ok(())
+}
+
+/// Takes a store back to version 11, before it kept the Projects of an issue.
+const TO_VERSION_11: &str = "
+    DROP TABLE project_items;
+    ALTER TABLE refresh_state DROP COLUMN project_scope;
+    PRAGMA user_version = 11;";
+
+#[test]
+fn a_store_of_version_11_keeps_its_issues_and_is_due_for_a_full_resync() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    let path = mirror.path().to_owned();
+    mirror.write_issue(&issue(5))?;
+    mirror.write_sync_state(&SyncState {
+        since: Some("2026-12-20T00:00:00Z".to_owned()),
+        etags: [("issues".to_owned(), "\"a\"".to_owned())].into(),
+        last_full_resync: Some("2026-12-19T00:00:00Z".to_owned()),
+    })?;
+    drop(mirror);
+    let connection = rusqlite::Connection::open(&path)?;
+    connection.execute_batch(TO_VERSION_11)?;
+    connection.execute_batch("INSERT INTO refresh_state (id, last_event_id) VALUES (1, 10);")?;
+    drop(connection);
+
+    let mut mirror = open(root.path())?;
+
+    assert_eq!(mirror.issue(5)?, Some(issue_without_projects(5)));
+    assert!(!mirror.status()?.project_scope_missing);
+    let state = mirror.sync_state()?;
+    assert_eq!(state.since.as_deref(), Some("2026-12-20T00:00:00Z"));
+    assert_eq!(state.last_full_resync, None);
+    // The new table takes the items of the resync.
+    mirror.write_issue(&issue(5))?;
+    assert_eq!(mirror.issue(5)?, Some(issue(5)));
+    Ok(())
+}
+
+#[test]
+fn the_missing_scope_is_kept_and_told_once() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    assert!(!mirror.status()?.project_scope_missing);
+    assert!(!mirror.take_project_scope_notice()?);
+    // As a refresh without the scope leaves it.
+    rusqlite::Connection::open(mirror.path())?
+        .execute_batch("INSERT INTO refresh_state (id, project_scope) VALUES (1, 1);")?;
+
+    assert!(open(root.path())?.status()?.project_scope_missing);
+    assert!(open(root.path())?.take_project_scope_notice()?);
+    assert!(!open(root.path())?.take_project_scope_notice()?);
+    assert!(open(root.path())?.status()?.project_scope_missing);
     Ok(())
 }
 
@@ -237,8 +312,9 @@ fn store_of_version_10(root: &Path) -> Result<PathBuf, Box<dyn Error + Send + Sy
         last_full_resync: Some("2026-12-19T00:00:00Z".to_owned()),
     })?;
     drop(mirror);
-    rusqlite::Connection::open(&path)?
-        .execute_batch("DROP TABLE repository; PRAGMA user_version = 10;")?;
+    let connection = rusqlite::Connection::open(&path)?;
+    connection.execute_batch(TO_VERSION_11)?;
+    connection.execute_batch("DROP TABLE repository; PRAGMA user_version = 10;")?;
     Ok(path)
 }
 
@@ -249,7 +325,7 @@ fn a_store_of_version_10_keeps_its_issues_and_is_due_for_a_full_resync() -> Test
 
     let mirror = open(root.path())?;
 
-    assert_eq!(mirror.issue(5)?, Some(issue(5)));
+    assert_eq!(mirror.issue(5)?, Some(issue_without_projects(5)));
     assert_eq!(mirror.repository()?, None);
     let state = mirror.sync_state()?;
     assert_eq!(state.since.as_deref(), Some("2026-12-20T00:00:00Z"));
@@ -280,6 +356,8 @@ fn a_failed_migration_of_version_10_changes_nothing() -> TestResult {
 
 /// Takes a store back to version 9, before it kept the pull requests.
 const TO_VERSION_9: &str = "
+    DROP TABLE project_items;
+    ALTER TABLE refresh_state DROP COLUMN project_scope;
     DROP TABLE repository;
     DROP TABLE closes;
     DROP TABLE pull_request_label;
@@ -302,7 +380,7 @@ fn a_store_of_version_9_keeps_its_issues_and_is_due_for_a_full_resync() -> TestR
 
     let mirror = open(root.path())?;
 
-    assert_eq!(mirror.issue(5)?, Some(issue(5)));
+    assert_eq!(mirror.issue(5)?, Some(issue_without_projects(5)));
     let all = PullRequestsFilter {
         state: PullRequestStateFilter::All,
         limit: None,
@@ -359,6 +437,7 @@ fn a_store_of_version_7_keeps_its_issues_and_is_due_for_a_full_resync() -> TestR
         milestone_details: None,
         label_details: Vec::new(),
         assignee_details: Vec::new(),
+        project_items: Vec::new(),
         ..issue(5)
     };
     assert_eq!(mirror.issue(5)?, Some(without_details));

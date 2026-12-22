@@ -14,8 +14,8 @@ use std::{env, fs, process, thread};
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
     Actor, Comment, Cost, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo, Mirror,
-    Outcome, PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter,
-    ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
+    Outcome, ProjectItem, PullRequest, PullRequestState, PullRequestStateFilter,
+    PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -55,6 +55,23 @@ struct FakeIssue {
     open: bool,
     /// A bot wrote it, not a user.
     bot_author: bool,
+    /// Owner, number and Status of each Project it is in.
+    projects: Vec<(&'static str, u64, Option<&'static str>)>,
+}
+
+/// How GitHub refuses the Projects of the issues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// A classic token without the scope: no data at all.
+    Query,
+    /// The same error next to the data, without the Projects.
+    FieldScope,
+    /// A token without the permission: the data, without the Projects.
+    Field,
+    /// Only the first item of each issue.
+    Item,
+    /// The same, because its organization asks for single sign-on.
+    ItemSignOn,
 }
 
 fn fake_issue(number: u64) -> FakeIssue {
@@ -68,6 +85,7 @@ fn fake_issue(number: u64) -> FakeIssue {
         blocked_by: Vec::new(),
         open: false,
         bot_author: false,
+        projects: Vec::new(),
     }
 }
 
@@ -146,6 +164,8 @@ struct Data {
     repository: Option<Value>,
     /// The errors next to the data of every page of the full sync of issues.
     page_errors: Vec<Value>,
+    /// Applies to a query that asks for `projectItems`.
+    projects_refused: Option<Refusal>,
 }
 
 struct FakeGitHub {
@@ -409,40 +429,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository" }],
         });
     }
-    let mut errors = Vec::new();
+    let refusal = data
+        .projects_refused
+        .filter(|_| query.contains("projectItems("));
+    if refusal == Some(Refusal::Query) {
+        return json!({ "data": null, "errors": [insufficient_scopes()] });
+    }
+    let mut errors: Vec<_> = refusal.map(refusal_error).into_iter().collect();
     let repository = if query.contains("newest:") {
-        errors.clone_from(&data.page_errors);
-        let after: usize = variables["after"]
-            .as_str()
-            .and_then(|after| after.parse().ok())
-            .unwrap_or(0);
-        let nodes: Vec<_> = data
-            .issues
-            .iter()
-            .skip(after)
-            .take(1)
-            .map(|(number, issue)| node(data, *number, issue))
-            .collect();
-        let newest = data.issues.values().map(|issue| &issue.updated_at).max();
-        let mut repository = json!({
-            "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
-            "issues": {
-                "nodes": nodes,
-                "pageInfo": {
-                    "hasNextPage": after + 1 < data.issues.len(),
-                    "endCursor": (after + 1).to_string(),
-                },
-            },
-        });
-        // Only what the query asks for.
-        if let Some(Value::Object(fields)) = &data.repository {
-            for (field, value) in fields {
-                if query.contains(field.as_str()) {
-                    repository[field] = value.clone();
-                }
-            }
-        }
-        repository
+        errors.extend(data.page_errors.iter().cloned());
+        issue_page(data, query, variables)
     } else if query.contains("pullRequests(") {
         let nodes: Vec<_> = data
             .pull_requests
@@ -450,54 +446,142 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
             .collect();
         json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
-    } else if query.contains("page: labels") {
-        let number = variables["number"].as_u64().unwrap_or(0);
-        let labels = if query.contains("item: pullRequest(") {
-            &data.pull_requests[&number].labels
-        } else {
-            &data.issues[&number].labels
-        };
-        let after: usize = variables["after"]
-            .as_str()
-            .and_then(|after| after.parse().ok())
-            .unwrap_or(0);
-        json!({ "item": { "page": label_page(data, labels, after) } })
-    } else if query.contains("pullRequest(number: ") {
-        let mut repository = serde_json::Map::new();
-        for part in query.split("pullRequest(number: ").skip(1) {
-            let number: u64 = part
-                .split_once(')')
-                .and_then(|(number, _)| number.parse().ok())
-                .unwrap_or(0);
-            let value = data
-                .pull_requests
-                .get(&number)
-                .map(|pull_request| pull_request_node(data, number, pull_request));
-            if value.is_none() {
-                errors.push(json!({ "type": "NOT_FOUND", "message": "no pull request" }));
-            }
-            repository.insert(format!("p{number}"), json!(value));
-        }
-        Value::Object(repository)
+    } else if query.contains("page: ") {
+        further_page(data, query, variables)
     } else {
+        let (field, alias) = if query.contains("pullRequest(number: ") {
+            ("pullRequest(number: ", 'p')
+        } else {
+            ("issue(number: ", 'i')
+        };
         let mut repository = serde_json::Map::new();
-        for part in query.split("issue(number: ").skip(1) {
+        for part in query.split(field).skip(1) {
             let number: u64 = part
                 .split_once(')')
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
-            let value = data
-                .issues
-                .get(&number)
-                .map(|issue| node(data, number, issue));
+            let value = if alias == 'p' {
+                let pull_request = data.pull_requests.get(&number);
+                pull_request.map(|pull_request| pull_request_node(data, number, pull_request))
+            } else {
+                let issue = data.issues.get(&number);
+                issue.map(|issue| node(data, number, issue, query))
+            };
             if value.is_none() {
-                errors.push(json!({ "type": "NOT_FOUND", "message": "no issue" }));
+                errors.push(json!({ "type": "NOT_FOUND", "message": "no such number" }));
             }
-            repository.insert(format!("i{number}"), json!(value));
+            repository.insert(format!("{alias}{number}"), json!(value));
         }
         Value::Object(repository)
     };
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
+}
+
+/// A page of the full sync of issues.
+fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
+    let after = cursor(variables);
+    let nodes: Vec<_> = data
+        .issues
+        .iter()
+        .skip(after)
+        .take(1)
+        .map(|(number, issue)| node(data, *number, issue, query))
+        .collect();
+    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
+    let mut repository = json!({
+        "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
+        "issues": {
+            "nodes": nodes,
+            "pageInfo": {
+                "hasNextPage": after + 1 < data.issues.len(),
+                "endCursor": (after + 1).to_string(),
+            },
+        },
+    });
+    // Only what the query asks for.
+    if let Some(Value::Object(fields)) = &data.repository {
+        for (field, value) in fields {
+            if query.contains(field.as_str()) {
+                repository[field] = value.clone();
+            }
+        }
+    }
+    repository
+}
+
+/// A further page of the labels or the Projects of one number.
+fn further_page(data: &Data, query: &str, variables: &Value) -> Value {
+    let number = variables["number"].as_u64().unwrap_or(0);
+    let after = cursor(variables);
+    let page = if query.contains("page: projectItems") {
+        project_page(&data.issues[&number].projects, after)
+    } else if query.contains("item: pullRequest(") {
+        label_page(data, &data.pull_requests[&number].labels, after)
+    } else {
+        label_page(data, &data.issues[&number].labels, after)
+    };
+    json!({ "item": { "page": page } })
+}
+
+fn cursor(variables: &Value) -> usize {
+    variables["after"]
+        .as_str()
+        .and_then(|after| after.parse().ok())
+        .unwrap_or(0)
+}
+
+fn refusal_error(refusal: Refusal) -> Value {
+    let item = json!([
+        "repository",
+        "issues",
+        "nodes",
+        0,
+        "projectItems",
+        "nodes",
+        0
+    ]);
+    match refusal {
+        Refusal::Query | Refusal::FieldScope => insufficient_scopes(),
+        Refusal::Field => forbidden(&json!(["repository", "i1", "projectItems"])),
+        Refusal::Item => forbidden(&item),
+        Refusal::ItemSignOn => {
+            let mut error = forbidden(&item);
+            error["extensions"]["saml_failure"] = json!(true);
+            error
+        }
+    }
+}
+
+fn insufficient_scopes() -> Value {
+    json!({
+        "type": "INSUFFICIENT_SCOPES",
+        "locations": [{ "line": 4, "column": 5 }],
+        "message": "Your token has not been granted the required scopes to execute this query. \
+                    The 'projectItems' field requires one of the following scopes: \
+                    ['read:project'], but your token has only been granted the: ['repo'] scopes.",
+    })
+}
+
+/// One Project per page, to exercise the pagination.
+fn project_page(projects: &[(&str, u64, Option<&str>)], after: usize) -> Value {
+    let nodes: Vec<_> = projects
+        .iter()
+        .skip(after)
+        .take(1)
+        .map(|(owner, number, status)| {
+            json!({
+                "project": { "number": number, "owner": { "login": owner } },
+                "fieldValueByName": status.map(|name| json!({ "name": name })),
+            })
+        })
+        .collect();
+    json!({
+        "nodes": nodes,
+        "pageInfo": {
+            "hasNextPage": after + 1 < projects.len(),
+            "endCursor": (after + 1).to_string(),
+        },
+    })
 }
 
 fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
@@ -520,7 +604,8 @@ fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
     })
 }
 
-fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
+/// The issue as `query` asks for it.
+fn node(data: &Data, number: u64, issue: &FakeIssue, query: &str) -> Value {
     let link = |(name, number): &(String, u64)| {
         let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
         json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
@@ -535,7 +620,7 @@ fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
         json!({ "__typename": "User", "login": "octocat", "id": "U_1", "name": "The Octocat" })
     };
     let hubot = json!({ "__typename": "User", "id": "U_2", "login": "hubot", "name": null });
-    json!({
+    let mut node = json!({
         "id": format!("I_{number}"),
         "number": number,
         "title": issue.title,
@@ -557,7 +642,20 @@ fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
         "parent": issue.parent.as_ref().map(link),
         "subIssues": links(&issue.sub_issues),
         "blockedBy": links(&issue.blocked_by),
-    })
+    });
+    if query.contains("projectItems(") {
+        node["projectItems"] = project_page(&issue.projects, 0);
+        match data.projects_refused {
+            Some(Refusal::Item | Refusal::ItemSignOn) => {
+                if let Some(item) = node["projectItems"]["nodes"].get_mut(0) {
+                    *item = Value::Null;
+                }
+            }
+            Some(_) => node["projectItems"] = Value::Null,
+            None => {}
+        }
+    }
+    node
 }
 
 fn link(name: &str, number: u64) -> Value {
@@ -981,8 +1079,12 @@ fn a_store_of_schema_version_10_gets_the_repository_with_its_next_refresh() -> T
     let fixture = Fixture::synced()?;
     fixture.server.data().repository = Some(fake_repository(Some("main")));
     let path = fixture.mirror()?.path().to_owned();
-    rusqlite::Connection::open(path)?
-        .execute_batch("DROP TABLE repository; PRAGMA user_version = 10;")?;
+    rusqlite::Connection::open(path)?.execute_batch(
+        "DROP TABLE project_items;
+         ALTER TABLE refresh_state DROP COLUMN project_scope;
+         DROP TABLE repository;
+         PRAGMA user_version = 10;",
+    )?;
 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
@@ -991,9 +1093,11 @@ fn a_store_of_schema_version_10_gets_the_repository_with_its_next_refresh() -> T
     Ok(())
 }
 
-/// Takes a store of version 11 back to version 7, before it kept the details,
-/// the search index, the pull requests and the repository.
+/// Takes a store of version 12 back to version 7, before it kept the details,
+/// the search index, the pull requests, the repository and the Projects.
 const TO_VERSION_7: &str = "
+    DROP TABLE project_items;
+    ALTER TABLE refresh_state DROP COLUMN project_scope;
     DROP TABLE repository;
     DROP TABLE closes;
     DROP TABLE pull_request_label;
@@ -2397,5 +2501,230 @@ fn a_store_of_schema_version_6_gets_the_milestones_with_its_next_refresh() -> Te
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
     assert_eq!(milestones(&fixture)?, [(1, "M001".to_owned(), State::Open)]);
+    Ok(())
+}
+
+fn project_item(owner: &str, number: u64, status: Option<&str>) -> ProjectItem {
+    ProjectItem {
+        owner: owner.to_owned(),
+        number,
+        status: status.map(str::to_owned),
+    }
+}
+
+/// Puts issue `number` into `projects`, which only an event of it shows.
+fn move_to_projects(
+    fixture: &Fixture,
+    number: u64,
+    projects: &[(&'static str, u64, Option<&'static str>)],
+) {
+    let mut data = fixture.server.data();
+    if let Some(issue) = data.issues.get_mut(&number) {
+        issue.projects = projects.to_vec();
+    }
+    let id = data.events.last().map_or(1, |(id, _)| id + 1);
+    data.events.push((id, number));
+}
+
+fn project_items(
+    fixture: &Fixture,
+    number: u64,
+) -> Result<Vec<ProjectItem>, Box<dyn Error + Send + Sync>> {
+    let issue = fixture.mirror()?.issue(number)?;
+    Ok(issue.ok_or("the issue is missing")?.project_items)
+}
+
+fn full_refresh(fixture: &Fixture) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    Ok(fixture.mirror()?.refresh_in(&fixture.environment, &full)?)
+}
+
+#[test]
+fn the_projects_of_an_issue_are_stored_and_followed_by_its_events() -> TestResult {
+    let fixture = Fixture::new()?;
+    move_to_projects(
+        &fixture,
+        2,
+        &[("o", 17, Some("Todo")), ("Stranger", 3, None)],
+    );
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [
+            project_item("Stranger", 3, None),
+            project_item("o", 17, Some("Todo"))
+        ]
+    );
+    assert_eq!(project_items(&fixture, 1)?, []);
+
+    // `project_v2_item_status_changed`
+    move_to_projects(
+        &fixture,
+        2,
+        &[("o", 17, Some("Done")), ("Stranger", 3, None)],
+    );
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [
+            project_item("Stranger", 3, None),
+            project_item("o", 17, Some("Done"))
+        ]
+    );
+
+    // `removed_from_project_v2`
+    move_to_projects(&fixture, 2, &[("Stranger", 3, None)]);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [project_item("Stranger", 3, None)]
+    );
+    Ok(())
+}
+
+#[test]
+fn without_the_scope_the_issues_are_stored_and_the_store_says_so_until_it_is_there() -> TestResult {
+    for refusal in [Refusal::Query, Refusal::FieldScope, Refusal::Field] {
+        let fixture = Fixture::new()?;
+        let missing =
+            || -> pinax::Result<bool> { Ok(fixture.mirror()?.status()?.project_scope_missing) };
+        move_to_projects(&fixture, 2, &[("o", 17, Some("Todo"))]);
+        fixture.server.data().projects_refused = Some(refusal);
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Full, "{refusal:?}");
+        for number in 1..=3 {
+            assert_eq!(project_items(&fixture, number)?, [], "{refusal:?}");
+        }
+        assert!(missing()?, "{refusal:?}");
+
+        // An incremental refresh succeeds too, and stores what changed.
+        if let Some(issue) = fixture.server.data().issues.get_mut(&2) {
+            issue.body = "edited".to_owned();
+        }
+        move_to_projects(&fixture, 2, &[("o", 17, Some("Done"))]);
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+        let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+        assert_eq!(issue.body, "edited", "{refusal:?}");
+        assert_eq!(issue.project_items, [], "{refusal:?}");
+        assert!(missing()?, "{refusal:?}");
+
+        // A refresh that reads no issue learns nothing about the scope.
+        fixture.server.data().projects_refused = None;
+        fixture.refresh()?;
+        assert!(missing()?, "{refusal:?}");
+
+        move_to_projects(&fixture, 2, &[("o", 17, Some("Done"))]);
+        fixture.refresh()?;
+        assert!(!missing()?, "{refusal:?}");
+        assert_eq!(
+            project_items(&fixture, 2)?,
+            [project_item("o", 17, Some("Done"))],
+            "{refusal:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_scope_is_told_again_only_after_it_was_there() -> TestResult {
+    let fixture = Fixture::new()?;
+    let refresh = |refused: Option<Refusal>| -> Result<bool, Box<dyn Error + Send + Sync>> {
+        fixture.server.data().projects_refused = refused;
+        full_refresh(&fixture)?;
+        Ok(fixture.mirror()?.take_project_scope_notice()?)
+    };
+
+    assert!(refresh(Some(Refusal::Query))?);
+    assert!(!refresh(Some(Refusal::Query))?);
+    assert!(!refresh(None)?);
+    assert!(refresh(Some(Refusal::Query))?);
+    Ok(())
+}
+
+#[test]
+fn a_project_the_token_cannot_read_leaves_out_only_that_item() -> TestResult {
+    for (refusal, missing) in [(Refusal::Item, true), (Refusal::ItemSignOn, false)] {
+        let fixture = Fixture::new()?;
+        let projects = [("closed", 1, Some("Todo")), ("o", 17, Some("Todo"))];
+        move_to_projects(&fixture, 1, &projects);
+        fixture.server.data().projects_refused = Some(refusal);
+
+        fixture.refresh()?;
+
+        assert_eq!(
+            project_items(&fixture, 1)?,
+            [project_item("o", 17, Some("Todo"))],
+            "{refusal:?}"
+        );
+        assert!(fixture.mirror()?.issue(3)?.is_some(), "{refusal:?}");
+        let status = fixture.mirror()?.status()?;
+        assert_eq!(status.project_scope_missing, missing, "{refusal:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scope_missing_for_another_field_still_fails_the_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Also the query without the Projects gets it.
+    fixture.server.data().page_errors = vec![insufficient_scopes()];
+
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(fixture.mirror()?.issue(1)?, None);
+    assert!(!fixture.mirror()?.status()?.project_scope_missing);
+    Ok(())
+}
+
+#[test]
+fn with_the_project_status_off_nothing_is_asked_and_a_full_resync_deletes_the_items() -> TestResult
+{
+    let fixture = Fixture::new()?;
+    move_to_projects(&fixture, 2, &[("o", 17, Some("Todo"))]);
+    fixture.refresh()?;
+    fixture.server.data().projects_refused = Some(Refusal::Query);
+    move_to_projects(&fixture, 1, &[]);
+    fixture.refresh()?;
+    assert!(fixture.mirror()?.status()?.project_scope_missing);
+    fixture.server.take_requests();
+    fs::write(&fixture.environment.config, "project-status = false\n")?;
+
+    // An issue that did not change keeps its item until the full resync.
+    move_to_projects(&fixture, 3, &[]);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [project_item("o", 17, Some("Todo"))]
+    );
+    full_refresh(&fixture)?;
+
+    assert_eq!(project_items(&fixture, 2)?, []);
+    assert!(!fixture.mirror()?.status()?.project_scope_missing);
+    let requests = fixture.server.take_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.body.contains("issue(number: 3)"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.body.contains("projectItems"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_project_status_that_is_no_switch_is_an_error() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(&fixture.environment.config, "project-status = \"off\"\n")?;
+
+    let error = fixture.refresh().err().ok_or("the refresh went on")?;
+
+    assert!(error.to_string().contains("project-status"), "{error}");
+    assert!(fixture.server.take_requests().is_empty());
     Ok(())
 }

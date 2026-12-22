@@ -995,6 +995,7 @@ mod issue_view {
                 name: None,
                 is_bot: false,
             }],
+            project_items: Vec::new(),
         }
     }
 

@@ -18,6 +18,6 @@ pub use query::{
 pub use status::{LoggedCost, Status};
 pub use store::{
     Actor, Comment, Error, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror,
-    PullRequest, PullRequestState, RepositoryInfo, Result, Stale, State, SyncState,
+    ProjectItem, PullRequest, PullRequestState, RepositoryInfo, Result, Stale, State, SyncState,
 };
 pub use sync::{Cost, Outcome, Refresh, RefreshOptions};

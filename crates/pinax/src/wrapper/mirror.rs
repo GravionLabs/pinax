@@ -1661,6 +1661,7 @@ mod tests {
                 },
             ],
             assignee_details: vec![user("U_kgDOB2EpqA", "hubot", Some("Hu Bot"))],
+            project_items: Vec::new(),
         }
     }
 
