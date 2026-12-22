@@ -23,11 +23,6 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [0.15.1] — 2026-12-21
 
-### Bug Fixes
-- **report**: Estimated quota cost per resource and the calls saved (#71) (#82)
-- **wrapper**: Gh pr view and gh pr list --json answered from the mirror (#68) (#87)
-
-
 ### Documentation
 - **adr**: Accept ADR 0001
 - Update CHANGELOG.md for v0.15.1 [skip ci]
@@ -44,11 +39,6 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **sync**: Mirror the pull requests of a repository (#66) (#85)
 - **cli**: Pinax prs, the MCP tool prs, and closing pull requests in show and ready (#67) (#86)
 - **wrapper**: Gh pr view and gh pr list --json answered from the mirror (#68) (#87)
-- **wrapper**: Gh pr view and gh pr list --json answered from the mirror (#68) (#87)
-
-
-### Reverts
-- **search**: Pinax search and the MCP tool search over FTS5 (#72) (#84)
 
 
 ## [0.15.0] — 2026-12-20
