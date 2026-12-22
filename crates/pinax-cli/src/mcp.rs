@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{io, process, thread};
 
-use pinax::{IssuesFilter, Mirror, ReadyFilter, RefreshOptions};
+use pinax::{Interface, IssuesFilter, Mirror, ReadyFilter, RefreshOptions};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -269,17 +269,19 @@ impl Server {
                     state: state.into(),
                     limit,
                 };
-                value(&self.current()?.issues(&filter)?)
+                self.asked(name, |mirror| value(&mirror.issues(&filter)?))
             }),
             "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
-                value(&prs(&self.current()?, state, limit)?)
+                self.asked(name, |mirror| value(&prs(mirror, state, limit)?))
             }),
             "search" => arguments_of(arguments).and_then(
                 |SearchArguments {
                      query,
                      state,
                      limit,
-                 }| { value(&search(&self.current()?, &query, state, limit)?) },
+                 }| {
+                    self.asked(name, |mirror| value(&search(mirror, &query, state, limit)?))
+                },
             ),
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
@@ -292,21 +294,23 @@ impl Server {
                             &self.owner(&owner)?,
                             self.account.as_deref(),
                             None,
+                            Interface::Mcp,
                             labeled_ready,
                             milestone.as_deref(),
                         )?);
                     }
-                    let mirror = self.current()?;
-                    if let Some(title) = &milestone {
-                        found(mirror.milestone(title)?, || {
-                            format!("no milestone {title:?}")
-                        })?;
-                    }
-                    let filter = ReadyFilter {
-                        ready_label: labeled_ready,
-                        milestone,
-                    };
-                    value(&mirror.ready(&filter)?)
+                    self.asked(name, |mirror| {
+                        if let Some(title) = &milestone {
+                            found(mirror.milestone(title)?, || {
+                                format!("no milestone {title:?}")
+                            })?;
+                        }
+                        let filter = ReadyFilter {
+                            ready_label: labeled_ready,
+                            milestone,
+                        };
+                        value(&mirror.ready(&filter)?)
+                    })
                 },
             ),
             "blocked" => arguments_of(arguments).and_then(|OwnerArguments { owner }| match owner {
@@ -314,34 +318,40 @@ impl Server {
                     &self.owner(&owner)?,
                     self.account.as_deref(),
                     None,
+                    Interface::Mcp,
                 )?),
-                None => value(&self.current()?.blocked()?),
+                None => self.asked(name, |mirror| value(&mirror.blocked()?)),
             }),
             "show" => arguments_of(arguments).and_then(|Number { nr }| {
-                value(&found(self.current()?.show(nr)?, || {
-                    format!("no issue #{nr}")
-                })?)
+                self.asked(name, |mirror| {
+                    value(&found(mirror.show(nr)?, || format!("no issue #{nr}"))?)
+                })
             }),
             "tree" => arguments_of(arguments).and_then(|Number { nr }| {
-                value(&found(self.current()?.tree(nr)?, || {
-                    format!("no issue #{nr}")
-                })?)
+                self.asked(name, |mirror| {
+                    value(&found(mirror.tree(nr)?, || format!("no issue #{nr}"))?)
+                })
             }),
             "milestone" => arguments_of(arguments).and_then(|Title { title, owner }| {
                 if let Some(owner) = owner {
                     let (owner, account) = (self.owner(&owner)?, self.account.as_deref());
                     return match title {
-                        Some(title) => value(&milestone_across(&owner, account, None, &title)?),
-                        None => value(&milestones_across(&owner, account, None)?),
+                        Some(title) => value(&milestone_across(
+                            &owner,
+                            account,
+                            None,
+                            Interface::Mcp,
+                            &title,
+                        )?),
+                        None => value(&milestones_across(&owner, account, None, Interface::Mcp)?),
                     };
                 }
-                let mirror = self.current()?;
-                match title {
+                self.asked(name, |mirror| match title {
                     Some(title) => value(&found(mirror.milestone(&title)?, || {
                         format!("no milestone {title:?}")
                     })?),
                     None => value(&mirror.milestones()?),
-                }
+                })
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(full)),
             "status" => arguments_of(arguments).and_then(|NoArguments {}| {
@@ -366,6 +376,19 @@ impl Server {
     fn current(&self) -> Result<Mirror, Failure> {
         // The age of the copy that needs a refresh is that of the command line.
         current(self.open()?, self.account.clone(), None)
+    }
+
+    /// What `ask` reads from the current store; an answer is logged as the
+    /// call of the tool `name`.
+    fn asked(
+        &self,
+        name: &str,
+        ask: impl FnOnce(&Mirror) -> Result<Value, Failure>,
+    ) -> Result<Value, Failure> {
+        let mirror = self.current()?;
+        let answer = ask(&mirror)?;
+        mirror.log_query(Interface::Mcp, name);
+        Ok(answer)
     }
 
     fn refresh(&self, full: bool) -> Result<Value, Failure> {

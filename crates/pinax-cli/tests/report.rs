@@ -55,6 +55,7 @@ impl State {
         let root = std::env::temp_dir().join(format!("pinax-report-{}-{name}", std::process::id()));
         fs::create_dir_all(root.join("gh-calls"))?;
         fs::create_dir_all(root.join("pinax").join("refresh"))?;
+        fs::create_dir_all(root.join("pinax").join("query"))?;
         Ok(Self(root))
     }
 
@@ -66,6 +67,13 @@ impl State {
         self.0
             .join("pinax")
             .join("refresh")
+            .join(format!("{day}.tsv"))
+    }
+
+    fn queries(&self, day: &str) -> PathBuf {
+        self.0
+            .join("pinax")
+            .join("query")
             .join(format!("{day}.tsv"))
     }
 
@@ -310,6 +318,7 @@ fn estimates_the_quota_per_resource_and_the_calls_saved() -> TestResult {
             "2026-12-19 (UTC): 12 calls: REST 6, GraphQL 4, other 2; cache: hit 3, miss 2, pass 4, mirror 2
 estimated quota: REST core 2, GraphQL points 2 (at least), search 2
 saved: 5 calls (cache hit 3, mirror 2, revalidated 0)
+mirror: 2 answers (gh 2, cli 0, mcp 0) for REST calls 0, GraphQL points 0
 
 07:00 UTC: 10 calls"
         ),
@@ -320,6 +329,7 @@ saved: 5 calls (cache hit 3, mirror 2, revalidated 0)
             "08:00 UTC: 2 calls: REST 0, GraphQL 1, other 1; cache: hit 0, miss 0, pass 0, mirror 1
   estimated quota: REST core 0, GraphQL points 0 (at least), search 0
   saved: 1 calls (cache hit 0, mirror 1, revalidated 0)
+  mirror: 1 answer (gh 1, cli 0, mcp 0) for REST calls 0, GraphQL points 0
 "
         ),
         "{text}"
@@ -414,17 +424,20 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
     let expected = EXPECTED
         .replacen(
             "revalidated 0)\n\n07:00",
-            "revalidated 0)\nmirror refreshes: 3, REST calls 7, GraphQL points 6\n\n07:00",
+            "revalidated 0)\nmirror refreshes: 3, REST calls 7, GraphQL points 6\n\
+             mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7, GraphQL points 6\n\n07:00",
             1,
         )
         .replacen(
             "revalidated 0)\n  by directory",
-            "revalidated 0)\n  mirror refreshes: 2, REST calls 4, GraphQL points 1\n  by directory",
+            "revalidated 0)\n  mirror refreshes: 2, REST calls 4, GraphQL points 1\n  \
+             mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 4, GraphQL points 1\n  by directory",
             1,
         )
         + "
 11:00 UTC: 0 calls: REST 0, GraphQL 0, other 0
   mirror refreshes: 1, REST calls 3, GraphQL points 5
+  mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 3, GraphQL points 5
 ";
     assert_eq!(state.text(DAY)?, expected);
     Ok(())
@@ -489,6 +502,54 @@ fn the_schema_check_refuses_what_the_schema_does_not_describe() -> TestResult {
         report[field] = value;
         assert!(validate(&report, &schema, &schema, "$").is_err(), "{field}");
     }
+    Ok(())
+}
+
+const QUERY_LOG: &str = "2026-12-19T07:00:00Z\tgithub.com/o/r\tcli\tready
+2026-12-19T07:00:01Z\tgithub.com/o/r\tmcp\tshow
+2026-12-19T07:00:02Z\tgithub.com/o/s\tcli\tlist
+a broken line
+2026-12-19T07:00:03Z\tgithub.com/o/r\tweb\tlist
+2026-12-18T07:00:00Z\tgithub.com/o/r\tcli\tlist
+2026-12-19T12:00:00Z\tgithub.com/o/r\tmcp\tsearch
+";
+
+#[test]
+fn sets_the_answers_of_the_mirror_against_the_cost_of_its_refreshes() -> TestResult {
+    let state = State::new("balance")?;
+    let view = |time: &str, cache: &str| line(time, "/w/a", "claude", "-", "issue view", cache);
+    let calls = [
+        view("2026-12-19T07:00:00Z", "mirror"),
+        view("2026-12-19T07:00:01Z", "mirror"),
+        view("2026-12-19T07:00:02Z", "pass"),
+    ];
+    fs::write(state.calls(DAY), calls.join("\n"))?;
+    fs::write(state.refreshes(DAY), REFRESH_LOG)?;
+    fs::write(state.queries(DAY), QUERY_LOG)?;
+
+    let text = state.text(DAY)?;
+    for expected in [
+        "\nmirror: 6 answers (gh 2, cli 2, mcp 2) for REST calls 7, GraphQL points 6\n",
+        "\n  mirror: 5 answers (gh 2, cli 2, mcp 1) for REST calls 4, GraphQL points 1\n",
+        "\n  mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 3, GraphQL points 5\n",
+        // An hour with a query only.
+        "\n12:00 UTC: 0 calls: REST 0, GraphQL 0, other 0\n  \
+         mirror: 1 answer (gh 0, cli 0, mcp 1) for REST calls 0, GraphQL points 0\n",
+    ] {
+        assert!(text.contains(expected), "{expected:?} not in {text}");
+    }
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["answers"],
+        json!({"gh": 2, "cli": 2, "mcp": 2, "total": 6})
+    );
+    assert_eq!(
+        report["hours"][0]["answers"],
+        json!({"gh": 2, "cli": 2, "mcp": 1, "total": 5})
+    );
     Ok(())
 }
 
@@ -572,6 +633,7 @@ fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
     assert!(
         text.contains(
             "mirror refreshes: 3, REST calls 7, GraphQL points 6
+mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7, GraphQL points 6
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
 without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one)
 
@@ -651,12 +713,14 @@ fn removes_log_files_older_than_14_days_and_keeps_the_others() -> TestResult {
         let day = day_before_today(ago)?;
         fs::write(state.calls(&day), "")?;
         fs::write(state.refreshes(&day), "")?;
+        fs::write(state.queries(&day), "")?;
     }
     state.text(&day_before_today(3)?)?;
     for (ago, kept) in [(20, false), (15, false), (14, true), (3, true)] {
         let day = day_before_today(ago)?;
         assert_eq!(state.calls(&day).exists(), kept, "calls {ago}");
         assert_eq!(state.refreshes(&day).exists(), kept, "refreshes {ago}");
+        assert_eq!(state.queries(&day).exists(), kept, "queries {ago}");
     }
     Ok(())
 }

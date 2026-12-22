@@ -593,3 +593,34 @@ fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> 
     assert_eq!(single["structuredContent"].get("failed"), None);
     Ok(())
 }
+
+#[test]
+fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    for (name, arguments) in [
+        ("show", json!({ "nr": 2 })),
+        ("search", json!({ "query": "comment" })),
+        ("ready", json!({ "owner": "o" })),
+        // Neither of these appends a line.
+        ("show", json!({ "nr": 99 })),
+        ("status", json!({})),
+        ("refresh", json!({})),
+    ] {
+        server.call(name, &arguments)?;
+    }
+    server.close()?;
+
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(fixture.root.join("pinax").join("query"))? {
+        for line in std::fs::read_to_string(entry?.path())?.lines() {
+            let (_time, rest) = line.split_once('\t').ok_or("no columns")?;
+            lines.push(rest.to_owned());
+        }
+    }
+    assert_eq!(
+        lines,
+        ["show", "search", "ready"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
+    );
+    Ok(())
+}

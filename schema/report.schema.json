@@ -4,16 +4,17 @@
   "title": "pinax report --json",
   "description": "Who uses the GitHub quota on one UTC day.",
   "type": "object",
-  "required": ["day", "calls", "mirror", "not_mirrored", "hours"],
+  "required": ["day", "calls", "mirror", "answers", "not_mirrored", "hours"],
   "additionalProperties": false,
   "properties": {
     "day": { "type": "string", "description": "UTC day, YYYY-MM-DD." },
     "calls": { "$ref": "#/$defs/calls" },
     "mirror": { "$ref": "#/$defs/refreshes" },
+    "answers": { "$ref": "#/$defs/answers" },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "hours": {
       "type": "array",
-      "description": "The hours with a call or a mirror refresh, in order.",
+      "description": "The hours with a call, a mirror refresh or an answer of the mirror, in order.",
       "items": { "$ref": "#/$defs/hour" }
     }
   },
@@ -92,6 +93,18 @@
         "graphql_points": { "$ref": "#/$defs/count" }
       }
     },
+    "answers": {
+      "type": "object",
+      "description": "What the mirror answered, by who asked.",
+      "required": ["gh", "cli", "mcp", "total"],
+      "additionalProperties": false,
+      "properties": {
+        "gh": { "$ref": "#/$defs/count", "description": "gh calls answered from the mirror." },
+        "cli": { "$ref": "#/$defs/count", "description": "Queries of the command line." },
+        "mcp": { "$ref": "#/$defs/count", "description": "Tool calls of the MCP server." },
+        "total": { "$ref": "#/$defs/count" }
+      }
+    },
     "not_mirrored": {
       "type": "object",
       "description": "The reads of the day that the call log gives a reason for: why the mirror did not answer them.",
@@ -132,12 +145,13 @@
     },
     "hour": {
       "type": "object",
-      "required": ["hour", "calls", "mirror", "by_directory_and_agent", "by_call", "polls"],
+      "required": ["hour", "calls", "mirror", "answers", "by_directory_and_agent", "by_call", "polls"],
       "additionalProperties": false,
       "properties": {
         "hour": { "$ref": "#/$defs/count" },
         "calls": { "$ref": "#/$defs/calls" },
         "mirror": { "$ref": "#/$defs/refreshes" },
+        "answers": { "$ref": "#/$defs/answers" },
         "by_directory_and_agent": {
           "type": "array",
           "items": {

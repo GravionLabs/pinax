@@ -72,6 +72,15 @@ impl Default for RefreshOptions {
     }
 }
 
+/// Who a query was asked through, for [`Mirror::log_query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interface {
+    /// The command line.
+    Cli,
+    /// A tool of the MCP server.
+    Mcp,
+}
+
 /// The quota a refresh used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cost {
@@ -533,18 +542,34 @@ impl Mirror {
         Ok(since)
     }
 
+    /// Appends the query `name`, answered through `interface`, to
+    /// `query/<UTC day>.tsv` in the state directory. No argument of the query is
+    /// logged, and a log that cannot be written is skipped.
+    pub fn log_query(&self, interface: Interface, name: &str) {
+        let interface = match interface {
+            Interface::Cli => "cli",
+            Interface::Mcp => "mcp",
+        };
+        // The query has its answer: a log that fails must not take it away.
+        let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
+    }
+
     fn log_cost(&self, cost: Cost, now: SystemTime) -> io::Result<()> {
         if cost == Cost::default() {
             return Ok(());
         }
+        let columns = format!("{}\t{}", cost.rest_calls, cost.graphql_points);
+        self.append_log("refresh", now, &columns)
+    }
+
+    /// Appends the time, the repository and `columns` to `<log>/<UTC day>.tsv`
+    /// in the state directory, in one write, so that parallel lines do not mix.
+    fn append_log(&self, log: &str, now: SystemTime, columns: &str) -> io::Result<()> {
         let (host, owner, repo) = self.names();
-        let directory = self.root().join("refresh");
+        let directory = self.root().join(log);
         fs::create_dir_all(&directory)?;
         let time = rfc3339(now);
-        let line = format!(
-            "{time}\t{host}/{owner}/{repo}\t{}\t{}\n",
-            cost.rest_calls, cost.graphql_points
-        );
+        let line = format!("{time}\t{host}/{owner}/{repo}\t{columns}\n");
         OpenOptions::new()
             .append(true)
             .create(true)
