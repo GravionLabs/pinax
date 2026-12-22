@@ -267,6 +267,7 @@ impl Server {
             "list" => arguments_of(arguments).and_then(|ListArguments { state, limit }| {
                 let filter = IssuesFilter {
                     state: state.into(),
+                    status: None,
                     limit,
                 };
                 self.asked(name, |mirror| value(&mirror.issues(&filter)?))

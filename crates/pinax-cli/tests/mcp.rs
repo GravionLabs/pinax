@@ -160,6 +160,9 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
         "body 2\nsecond\u{1b}[31m line"
     );
     assert_eq!(answers[2]["result"]["comments"][0]["body"], "comment 11");
+    let todo = json!([{ "owner": "o", "number": 17, "status": "Todo" }]);
+    assert_eq!(answers[2]["result"]["project_items"], todo);
+    assert_eq!(answers[7]["result"][0]["project_items"], todo);
     assert_eq!(answers[3]["result"]["sub_issues"][1]["issue"], "o/r#3");
     assert_eq!(answers[4]["result"]["title"], "M001 first");
     assert_eq!(answers[5]["outcome"], "full");

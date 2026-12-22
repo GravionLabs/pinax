@@ -21,7 +21,9 @@ use serde::Serialize;
 
 pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
-use crate::store::{Comment, Issue, IssueRef, MilestoneInfo, Mirror, Result, Snapshot, State};
+use crate::store::{
+    Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectItem, Result, Snapshot, State,
+};
 use crate::sync::rfc3339;
 
 /// Labels that hold an issue back, as in the deliver loop.
@@ -104,9 +106,12 @@ impl StateFilter {
 }
 
 /// What narrows [`Mirror::issues`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct IssuesFilter {
     pub state: StateFilter,
+    /// Only issues with a Project item whose Status has this name, in any
+    /// case and in any Project.
+    pub status: Option<String>,
     /// At most this many, the newest; all without one.
     pub limit: Option<usize>,
 }
@@ -156,6 +161,8 @@ pub struct ListedIssue {
     pub sub_issues_completed: usize,
     /// Every blocker, closed ones included.
     pub blocked_by: Vec<Blocker>,
+    /// The Projects it is in with their Status, as in [`Issue`].
+    pub project_items: Vec<ProjectItem>,
 }
 
 /// A blocker of an issue and its state.
@@ -230,11 +237,17 @@ impl Mirror {
     /// Fails when a store cannot be read.
     pub fn issues(&self, filter: &IssuesFilter) -> Result<Answer<Vec<ListedIssue>>> {
         let mut stores = Stores::new(self)?;
+        let status = filter.status.as_deref().map(str::to_lowercase);
         let mut selected: Vec<&Issue> = stores
             .own
             .issues
             .values()
             .filter(|issue| filter.state.matches(issue.state))
+            .filter(|issue| {
+                status
+                    .as_deref()
+                    .is_none_or(|status| has_status(issue, status))
+            })
             .collect();
         selected.sort_by(|a, b| (&b.updated_at, b.number).cmp(&(&a.updated_at, a.number)));
         selected.truncate(filter.limit.unwrap_or(usize::MAX));
@@ -587,6 +600,7 @@ impl<'a> Stores<'a> {
             closed_at: issue.closed_at,
             parent: issue.parent,
             sub_issues: issue.sub_issues,
+            project_items: issue.project_items,
         })
     }
 
@@ -688,6 +702,15 @@ fn other_issue<'a>(
         .as_ref()?
         .issues
         .get(&reference.number)
+}
+
+/// Whether an item of `issue` has the Status `lowercase`.
+fn has_status(issue: &Issue, lowercase: &str) -> bool {
+    issue
+        .project_items
+        .iter()
+        .filter_map(|item| item.status.as_deref())
+        .any(|status| status.to_lowercase() == lowercase)
 }
 
 /// Whether the title or a label names the kind, as in the deliver loop.

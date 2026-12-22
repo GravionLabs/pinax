@@ -10,7 +10,8 @@
     "last_refresh",
     "age_seconds",
     "last_full_resync",
-    "last_cost"
+    "last_cost",
+    "project_scope_missing"
   ],
   "additionalProperties": false,
   "properties": {
@@ -64,6 +65,10 @@
           "minimum": 0
         }
       }
+    },
+    "project_scope_missing": {
+      "type": "boolean",
+      "description": "The token of the last refresh that read issues lacks the scope read:project, so their Project Status is not known."
     }
   }
 }

@@ -359,8 +359,7 @@ pub struct Issue {
     /// out, one not in `assignees` is not stored.
     pub assignee_details: Vec<Actor>,
     /// The Projects it is in, by owner and number; empty when the token of the
-    /// refresh could not read them. Not part of the JSON of a query.
-    #[serde(skip)]
+    /// refresh could not read them.
     pub project_items: Vec<ProjectItem>,
 }
 

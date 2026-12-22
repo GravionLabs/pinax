@@ -2186,6 +2186,7 @@ fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() ->
     let listed: Vec<u64> = mirror
         .issues(&IssuesFilter {
             state: StateFilter::All,
+            status: None,
             limit: None,
         })?
         .result

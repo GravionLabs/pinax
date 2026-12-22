@@ -65,7 +65,11 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     if let Some(issues) = issues.as_array_mut() {
         issues.retain(|issue| !added.contains_key(&issue["number"].to_string()));
     }
+    let projects = projects(root);
     for issue in issues.as_array_mut().into_iter().flatten() {
+        if let Some(nodes) = projects.get(&issue["number"].to_string()) {
+            issue["projectItems"]["nodes"] = nodes.clone();
+        }
         if let Some(body) = issue["number"]
             .as_u64()
             .and_then(|number| edits.get(&number))
@@ -98,6 +102,16 @@ fn original_issues() -> Value {
         four,
         five,
     ])
+}
+
+/// The Project items of the file `projects.json` of the fixture root, when
+/// there is one: `{"<number>": [<item node>]}`. An issue it does not name is in
+/// Project 17 of `o` with the Status `Todo`.
+fn projects(root: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(root.join("projects.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// The pull requests of the file `pulls.json` of the fixture root, when there is

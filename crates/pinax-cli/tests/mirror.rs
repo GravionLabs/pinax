@@ -200,8 +200,9 @@ fn status_names_a_missing_project_scope_once() -> TestResult {
 
     fs::write(&scope, "")?;
     refresh()?;
-    // The JSON does not have it, so it does not count as said.
-    fixture.json("status", &["status"])?;
+    // The JSON has the flag but does not count as said.
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["project_scope_missing"], true);
     let first = status()?;
     assert_eq!(
         first
@@ -218,6 +219,8 @@ fn status_names_a_missing_project_scope_once() -> TestResult {
     fs::remove_file(&scope)?;
     refresh()?;
     assert!(!status()?.contains("read:project"), "the scope is back");
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["project_scope_missing"], false);
     Ok(())
 }
 
@@ -468,7 +471,7 @@ fn list_prints_the_links_as_json_and_a_short_table_without() -> TestResult {
 
     assert_eq!(
         fixture.text(&["list", "--state", "all", "--limit", "2", "--repo", "o/r"])?,
-        "#4  open  [PBI] four\n#3  open  [PBI] three\n"
+        "#4  open  [PBI] four  (o/17: Todo)\n#3  open  [PBI] three  (o/17: Todo)\n"
     );
     Ok(())
 }
@@ -957,5 +960,116 @@ fn a_query_log_that_cannot_be_written_does_not_fail_the_query() -> TestResult {
 
     let shown = fixture.json("show", &["show", "2"])?;
     assert_eq!(shown["result"]["title"], "[PBI] two");
+    Ok(())
+}
+
+/// An item node of Project `project` of `o`.
+fn item(project: u64, status: Option<&str>) -> Value {
+    json!({
+        "project": { "number": project, "owner": { "login": "o" } },
+        "fieldValueByName": status.map(|name| json!({ "name": name })),
+    })
+}
+
+/// Issue 1 is in no Project, 2 in two, 3 in one without a Status; the others
+/// keep the Status `Todo` of the fixture.
+fn with_projects() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let projects = json!({
+        "1": [],
+        "2": [item(17, Some("In Progress")), item(18, Some("Done"))],
+        "3": [item(17, None)],
+    });
+    fs::write(fixture.root.join("projects.json"), projects.to_string())?;
+    Ok(fixture)
+}
+
+#[test]
+fn show_and_list_print_the_project_status() -> TestResult {
+    let fixture = with_projects()?;
+    let project =
+        |number: u64, status: Value| json!({ "owner": "o", "number": number, "status": status });
+    let two = json!([
+        project(17, json!("In Progress")),
+        project(18, json!("Done"))
+    ]);
+
+    let shown = fixture.json("show", &["show", "2"])?;
+    assert_eq!(shown["result"]["project_items"], two);
+    let none = fixture.json("show", &["show", "1"])?;
+    assert_eq!(none["result"]["project_items"], json!([]));
+    let listed = fixture.json("list", &["list"])?;
+    assert_eq!(numbers(&listed), [4, 3, 2, 1]);
+    assert_eq!(
+        listed["result"][1]["project_items"],
+        json!([project(17, Value::Null)])
+    );
+    assert_eq!(listed["result"][2]["project_items"], two);
+    assert_eq!(listed["result"][3]["project_items"], json!([]));
+
+    let shown = fixture.text(&["show", "2", "--repo", "o/r"])?;
+    assert!(
+        shown.contains("\nproject status: o/17: In Progress, o/18: Done\n\nbody 2\n"),
+        "{shown}"
+    );
+    let none = fixture.text(&["show", "1", "--repo", "o/r"])?;
+    assert!(!none.contains("project status"), "{none}");
+    assert_eq!(
+        fixture.text(&["list", "--repo", "o/r"])?,
+        "#4  open  [PBI] four  (o/17: Todo)\n\
+         #3  open  [PBI] three  (o/17: -)\n\
+         #2  open  [PBI] two  (o/17: In Progress, o/18: Done)\n\
+         #1  open  [Feature] one\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn list_keeps_the_issues_with_the_status() -> TestResult {
+    let fixture = with_projects()?;
+    let listed = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        let answer = fixture.json("list", &[&["list"][..], args].concat())?;
+        Ok(numbers(&answer))
+    };
+
+    assert_eq!(listed(&["--status", "Todo"])?, [4]);
+    assert_eq!(listed(&["--status", "in progress"])?, [2]);
+    assert_eq!(listed(&["--status", "DONE"])?, [2], "the second Project");
+    assert_eq!(listed(&["--status", "todo", "--state", "all"])?, [4, 5]);
+    assert_eq!(
+        listed(&["--status", "todo", "--state", "all", "--limit", "1"])?,
+        [4]
+    );
+    assert_eq!(listed(&["--status", "Blocked"])?, Vec::<u64>::new());
+    assert_eq!(
+        fixture.text(&["list", "--status", "Blocked", "--repo", "o/r"])?,
+        ""
+    );
+    Ok(())
+}
+
+#[test]
+fn ready_and_blocked_ignore_the_project_status() -> TestResult {
+    let with = Fixture::new()?;
+    let without = Fixture::new()?;
+    let none = json!({ "1": [], "2": [], "3": [], "4": [], "5": [] });
+    fs::write(without.root.join("projects.json"), none.to_string())?;
+    assert_eq!(
+        without.json("show", &["show", "2"])?["result"]["project_items"],
+        json!([])
+    );
+
+    for command in ["ready", "blocked"] {
+        assert_eq!(
+            with.json(command, &[command])?["result"],
+            without.json(command, &[command])?["result"],
+            "{command}"
+        );
+        assert_eq!(
+            with.text(&[command, "--repo", "o/r"])?,
+            without.text(&[command, "--repo", "o/r"])?,
+            "{command}"
+        );
+    }
     Ok(())
 }
