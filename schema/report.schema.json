@@ -26,7 +26,7 @@
       "properties": {
         "quota": {
           "type": "object",
-          "description": "The quota the calls cost, estimated from the call log: a hit or mirror call costs 0, any other call of a class 1. The mirror's refreshes are not in it.",
+          "description": "The quota the calls cost, estimated from the call log: a hit, mirror or revalidated call costs 0, any other call of a class 1. The mirror's refreshes are not in it.",
           "required": ["rest_requests", "graphql_points", "search_requests"],
           "additionalProperties": false,
           "properties": {
@@ -47,12 +47,13 @@
         "saved": {
           "type": "object",
           "description": "Calls that cost no quota.",
-          "required": ["calls", "cache_hit", "mirror"],
+          "required": ["calls", "cache_hit", "mirror", "revalidated"],
           "additionalProperties": false,
           "properties": {
-            "calls": { "$ref": "#/$defs/count", "description": "cache_hit + mirror." },
+            "calls": { "$ref": "#/$defs/count", "description": "cache_hit + mirror + revalidated." },
             "cache_hit": { "$ref": "#/$defs/count" },
-            "mirror": { "$ref": "#/$defs/count" }
+            "mirror": { "$ref": "#/$defs/count" },
+            "revalidated": { "$ref": "#/$defs/count" }
           }
         },
         "total": { "$ref": "#/$defs/count" },
@@ -61,7 +62,7 @@
         "other": { "$ref": "#/$defs/count" },
         "cache": {
           "type": "object",
-          "required": ["hit", "miss", "pass", "mirror"],
+          "required": ["hit", "miss", "pass", "mirror", "revalidated"],
           "additionalProperties": false,
           "properties": {
             "hit": { "$ref": "#/$defs/count" },
@@ -70,6 +71,10 @@
             "mirror": {
               "$ref": "#/$defs/count",
               "description": "Answered from the mirror, without asking GitHub."
+            },
+            "revalidated": {
+              "$ref": "#/$defs/count",
+              "description": "Conditional reads of the caller that GitHub answered with 304."
             }
           }
         }

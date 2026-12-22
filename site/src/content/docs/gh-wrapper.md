@@ -3,7 +3,7 @@ title: gh wrapper
 description: An optional gh wrapper that answers issue and pull request reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
 
 ## Set up
 
@@ -71,9 +71,13 @@ A call is cached when it is `gh api <route>` with `GET`, with at most the flags 
 
 The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token. An entry goes on a later store when it was unused for 7 days or the cache is larger than 64 MiB.
 
+## Conditional reads of the caller
+
+A caller with its own `ETag` cache sends `gh api <route> -i -H 'If-None-Match: …'` (or `If-Modified-Since`). The wrapper does not cache such a GET: it runs the real `gh` as a child, passes its output on as it comes and reads the status line. The log line, written after the call, has the cache result `revalidated` for a `304` and `pass` otherwise; the exit code is that of `gh`. On a terminal the call runs unchanged and is logged as `pass`.
+
 ## Log
 
-The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass` or `mirror`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
+The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass`, `mirror` or `revalidated`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
 
 ## Writes mark the mirror stale
 

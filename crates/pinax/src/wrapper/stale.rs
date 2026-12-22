@@ -541,7 +541,14 @@ impl Write {
             Self::Graphql {
                 stdin: Some(input), ..
             } => feed(&mut command, input).map(|status| (status, Vec::new())),
-            _ if capture => tee(&mut command),
+            _ if capture => {
+                let mut kept = Vec::new();
+                let status = tee(&mut command, |chunk| {
+                    kept.extend_from_slice(chunk);
+                    kept.drain(..kept.len().saturating_sub(KEPT_OUTPUT));
+                });
+                status.map(|status| (status, kept))
+            }
             _ => command.status().map(|status| (status, Vec::new())),
         };
         match result {
@@ -938,17 +945,19 @@ fn report(message: &str) {
     }
 }
 
-/// Runs the command, passing its output on and keeping the end of it.
-fn tee(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+/// Runs the command, passing its output on as it comes and showing each piece
+/// of it to `seen`.
+pub(super) fn tee(
+    command: &mut Command,
+    mut seen: impl FnMut(&[u8]),
+) -> std::io::Result<ExitStatus> {
     let mut child = command.stdout(Stdio::piped()).spawn()?;
-    let mut kept = Vec::new();
     if let Some(mut output) = child.stdout.take() {
         let mut stdout = std::io::stdout();
         let mut buffer = [0; 8192];
         while let Ok(length @ 1..) = output.read(&mut buffer) {
             let chunk = &buffer[..length];
-            kept.extend_from_slice(chunk);
-            kept.drain(..kept.len().saturating_sub(KEPT_OUTPUT));
+            seen(chunk);
             // A closed pipe: dropping ours closes that of `gh` too.
             if stdout
                 .write_all(chunk)
@@ -959,7 +968,7 @@ fn tee(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
             }
         }
     }
-    Ok((child.wait()?, kept))
+    child.wait()
 }
 
 /// Runs the command with `input` on its stdin.
@@ -973,7 +982,7 @@ fn feed(command: &mut Command, input: &[u8]) -> std::io::Result<ExitStatus> {
 }
 
 /// As a shell reports it, also for a `gh` ended by a signal.
-fn exit_code(status: ExitStatus) -> i32 {
+pub(super) fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         return 128 + signal;

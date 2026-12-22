@@ -78,8 +78,8 @@ pub struct Calls {
     pub saved: Saved,
 }
 
-/// The quota the calls cost, estimated from the call log: a `hit` or `mirror`
-/// call costs nothing, any other call of a class costs 1. The real GraphQL cost
+/// The quota the calls cost, estimated from the call log: a `hit`, `mirror` or
+/// `revalidated` call costs nothing, any other call of a class costs 1. The real GraphQL cost
 /// of a call is not in the log, so its points are a floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Quota {
@@ -97,6 +97,7 @@ pub struct Saved {
     pub calls: u64,
     pub cache_hit: u64,
     pub mirror: u64,
+    pub revalidated: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -106,6 +107,8 @@ pub struct CacheResults {
     pub pass: u64,
     /// Answered from the mirror, without asking GitHub.
     pub mirror: u64,
+    /// Conditional reads of the caller that GitHub answered with `304`.
+    pub revalidated: u64,
 }
 
 /// What the refreshes of the mirror used.
@@ -422,9 +425,10 @@ impl Calls {
                 "miss" => calls.cache.miss += 1,
                 "pass" => calls.cache.pass += 1,
                 "mirror" => calls.cache.mirror += 1,
+                "revalidated" => calls.cache.revalidated += 1,
                 _ => {}
             }
-            if matches!(entry.cache, "hit" | "mirror") {
+            if matches!(entry.cache, "hit" | "mirror" | "revalidated") {
                 continue;
             }
             if is_search(entry.call) {
@@ -438,9 +442,10 @@ impl Calls {
             }
         }
         calls.saved = Saved {
-            calls: calls.cache.hit + calls.cache.mirror,
+            calls: calls.cache.hit + calls.cache.mirror + calls.cache.revalidated,
             cache_hit: calls.cache.hit,
             mirror: calls.cache.mirror,
+            revalidated: calls.cache.revalidated,
         };
         calls
     }
@@ -468,6 +473,7 @@ impl Calls {
             calls,
             cache_hit,
             mirror,
+            revalidated,
         } = self.saved;
         writeln!(
             f,
@@ -475,7 +481,7 @@ impl Calls {
         )?;
         writeln!(
             f,
-            "{indent}saved: {calls} calls (cache hit {cache_hit}, mirror {mirror})"
+            "{indent}saved: {calls} calls (cache hit {cache_hit}, mirror {mirror}, revalidated {revalidated})"
         )
     }
 }
@@ -585,6 +591,7 @@ impl fmt::Display for Calls {
                     miss,
                     pass,
                     mirror,
+                    revalidated,
                 },
             ..
         } = *self;
@@ -593,10 +600,13 @@ impl fmt::Display for Calls {
             f,
             "{total} call{plural}: REST {rest}, GraphQL {graphql}, other {other}"
         )?;
-        if hit + miss + pass + mirror > 0 {
+        if hit + miss + pass + mirror + revalidated > 0 {
             write!(f, "; cache: hit {hit}, miss {miss}, pass {pass}")?;
             if mirror > 0 {
                 write!(f, ", mirror {mirror}")?;
+            }
+            if revalidated > 0 {
+                write!(f, ", revalidated {revalidated}")?;
             }
         }
         Ok(())
