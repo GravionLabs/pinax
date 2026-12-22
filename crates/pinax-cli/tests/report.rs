@@ -516,6 +516,28 @@ fn day_before_today(ago: u64) -> Result<String, Box<dyn Error>> {
 }
 
 #[test]
+fn lines_of_9_10_and_11_columns_are_all_counted() -> TestResult {
+    let state = State::new("columns")?;
+    let read = |second: &str, cache: &str| {
+        let time = format!("2026-12-19T07:00:{second}Z");
+        line(&time, "/w/a", "claude", "-", "pr view", cache)
+    };
+    let lines = [
+        read("00", ""),
+        read("01", "mirror"),
+        format!("{}\tfield:files", read("02", "pass")),
+    ];
+    fs::write(state.calls("2026-12-19"), lines.join("\n") + "\n")?;
+
+    let report = state.json("2026-12-19")?;
+
+    assert_eq!(report["calls"]["total"], 3);
+    assert_eq!(report["calls"]["cache"]["mirror"], 1);
+    assert_eq!(report["calls"]["cache"]["pass"], 1);
+    Ok(())
+}
+
+#[test]
 fn removes_log_files_older_than_14_days_and_keeps_the_others() -> TestResult {
     let state = State::new("prune")?;
     for ago in [20, 15, 14, 3] {

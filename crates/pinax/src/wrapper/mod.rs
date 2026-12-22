@@ -92,18 +92,21 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         path: real,
         skip: env::join_paths(&skip).unwrap_or_default(),
     };
-    if let Some(stdout) = mirror::answer(&gh, args, environment) {
-        if let Some(line) = &line {
-            log::append(line, "mirror");
+    let reason = match mirror::answer(&gh, args, environment) {
+        Ok(stdout) => {
+            if let Some(line) = &line {
+                log::append(line, "mirror", None);
+            }
+            let mut out = std::io::stdout();
+            let _ = out.write_all(&stdout);
+            let _ = out.flush();
+            return 0;
         }
-        let mut out = std::io::stdout();
-        let _ = out.write_all(&stdout);
-        let _ = out.flush();
-        return 0;
-    }
+        Err(reason) => mirror::is_read(args).then(|| reason.to_string()),
+    };
     if let Some(answer) = cache::answer(&gh, args) {
         if let Some(line) = &line {
-            log::append(line, if answer.hit { "hit" } else { "miss" });
+            log::append(line, if answer.hit { "hit" } else { "miss" }, None);
         }
         // Like `gh`, a closed pipe is not worth a message.
         let _ = std::io::stderr().write_all(&answer.stderr);
@@ -122,12 +125,12 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
             } else {
                 "pass"
             };
-            log::append(line, outcome);
+            log::append(line, outcome, None);
         }
         return code;
     }
     if let Some(line) = &line {
-        log::append(line, "pass");
+        log::append(line, "pass", reason.as_deref());
     }
     match route {
         Route::Write(write) => write.run(&gh, args),

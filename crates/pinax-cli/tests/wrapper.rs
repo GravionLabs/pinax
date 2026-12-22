@@ -181,10 +181,11 @@ impl Sandbox {
             .collect()
     }
 
+    /// The `cache` column of the last line.
     fn outcome(&self) -> String {
         self.log()
             .pop()
-            .and_then(|mut line| line.pop())
+            .and_then(|line| line.get(9).cloned())
             .unwrap_or_default()
     }
 
@@ -1095,18 +1096,148 @@ mod issue_view {
                 .count()
         }
 
-        fn outcome(&self) -> String {
+        fn log(&self) -> String {
             let day = fs::read_dir(self.fixture.root.join("gh-calls"))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .find(|day| day.path().extension().is_some_and(|kind| kind == "tsv"));
-            let text = day
-                .map(|day| fs::read_to_string(day.path()).unwrap_or_default())
-                .unwrap_or_default();
-            let last = text.lines().last().unwrap_or_default();
-            last.rsplit('\t').next().unwrap_or_default().to_owned()
+            day.map(|day| fs::read_to_string(day.path()).unwrap_or_default())
+                .unwrap_or_default()
         }
+
+        /// The columns of the last line from `cache` on.
+        fn tail(&self) -> Vec<String> {
+            let log = self.log();
+            let last = log.lines().last().unwrap_or_default();
+            last.split('\t').skip(9).map(str::to_owned).collect()
+        }
+
+        fn outcome(&self) -> String {
+            self.tail().into_iter().next().unwrap_or_default()
+        }
+
+        /// The arguments of the last call the fake `gh` got.
+        fn last_call(&self) -> Vec<String> {
+            let calls = fs::read_to_string(self.fixture.root.join("calls")).unwrap_or_default();
+            serde_json::from_str(calls.lines().last().unwrap_or_default()).unwrap_or_default()
+        }
+
+        /// The call reaches `gh` unchanged and its line ends with `reason`.
+        fn passes_for(&self, args: &[&str], variables: &[(&str, &str)], reason: &str) -> Outcome {
+            let before = self.calls();
+            let output = self.gh(args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(self.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(self.last_call(), args, "{variables:?}");
+            assert_eq!(self.tail(), ["pass", reason], "{args:?} {variables:?}");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_the_mirror_does_not_answer_logs_why() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let view = ["issue", "view", "7", "--json", "title", "-R", "o/r"];
+        mirrored.passes_for(&view, &[("GITHUB_QUOTA_CACHE", "off")], "off")?;
+        mirrored.passes_for(&view, &[("GH_FORCE_TTY", "1")], "tty")?;
+        for (args, reason) in [
+            (&["issue", "view", "7", "-R", "o/r"][..], "no-json"),
+            (&["pr", "list", "-R", "o/r"], "no-json"),
+            (
+                &["issue", "list", "--json", "title", "-R", "o/other"],
+                "no-store:o/other",
+            ),
+            (
+                &["pr", "view", "10", "--json", "number,files", "-R", "o/r"],
+                "field:files",
+            ),
+            (&["issue", "view", "7", "--web", "-R", "o/r"], "flag:--web"),
+            (
+                &["issue", "view", "99", "--json", "title", "-R", "o/r"],
+                "missing",
+            ),
+            (
+                &["pr", "view", "99", "--json", "title", "-R", "o/r"],
+                "missing",
+            ),
+            (
+                &["pr", "view", "feat/99-x", "--json", "title", "-R", "o/r"],
+                "missing",
+            ),
+            (
+                &["issue", "list", "--json", "author", "-R", "o/r"],
+                "detail",
+            ),
+            (
+                &[
+                    "pr",
+                    "view",
+                    "10",
+                    "--json",
+                    "closingIssuesReferences",
+                    "-R",
+                    "o/r",
+                ],
+                "detail",
+            ),
+        ] {
+            mirrored.passes_for(args, &[], reason)?;
+        }
+
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        fs::write(mirrored.fixture.root.join("broken"), "r\n")?;
+        mirrored.passes_for(&view, &[], "refresh")
+    }
+
+    #[test]
+    fn the_reason_holds_no_value_of_the_call() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let token = [("GH_TOKEN", "ghp_hidden")];
+        for (flags, reason) in [
+            (&["--json", "hidden\tone"][..], "field"),
+            (&["--json", "hidden two"], "field"),
+            (&["--json", "title,hidden_three"], "field"),
+            (
+                &["--json", "title", "--search", "hidden four"],
+                "flag:--search",
+            ),
+            (
+                &["--json", "title", "--search=hidden-five"],
+                "flag:--search",
+            ),
+            (&["--json", "title", "-Shidden-six"], "flag:-S"),
+            (&["--json", "title", "--hidden_seven"], "flag"),
+            (
+                &["--json", "title", "--state", "hidden-eight"],
+                "flag:--state",
+            ),
+        ] {
+            let args = [&["issue", "list", "-R", "o/r"], flags].concat();
+            mirrored.passes_for(&args, &token, reason)?;
+        }
+        let log = mirrored.log();
+        assert!(!log.contains("hidden"), "{log}");
+        assert_eq!(log.lines().count(), 8, "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_read_that_is_not_answered_has_an_11th_column() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        mirrored.gh(&["issue", "view", "7", "--json", "title", "-R", "o/r"], &[])?;
+        assert_eq!(mirrored.tail(), ["mirror"]);
+        for args in [
+            &["issue", "status"][..],
+            &["pr", "checks", "10", "-R", "o/r"],
+            &["repo", "view", "o/other", "--json", "name"],
+            &["issue", "edit", "7", "-R", "o/r"],
+        ] {
+            mirrored.gh(args, &[])?;
+            assert_eq!(mirrored.tail(), ["pass"], "{args:?}");
+        }
+        Ok(())
     }
 
     #[test]
