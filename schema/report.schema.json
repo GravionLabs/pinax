@@ -4,12 +4,13 @@
   "title": "pinax report --json",
   "description": "Who uses the GitHub quota on one UTC day.",
   "type": "object",
-  "required": ["day", "calls", "mirror", "hours"],
+  "required": ["day", "calls", "mirror", "not_mirrored", "hours"],
   "additionalProperties": false,
   "properties": {
     "day": { "type": "string", "description": "UTC day, YYYY-MM-DD." },
     "calls": { "$ref": "#/$defs/calls" },
     "mirror": { "$ref": "#/$defs/refreshes" },
+    "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "hours": {
       "type": "array",
       "description": "The hours with a call or a mirror refresh, in order.",
@@ -89,6 +90,44 @@
         "refreshes": { "$ref": "#/$defs/count" },
         "rest_calls": { "$ref": "#/$defs/count" },
         "graphql_points": { "$ref": "#/$defs/count" }
+      }
+    },
+    "not_mirrored": {
+      "type": "object",
+      "description": "The reads of the day that the call log gives a reason for: why the mirror did not answer them.",
+      "required": ["calls", "reasons", "without_mirror"],
+      "additionalProperties": false,
+      "properties": {
+        "calls": { "$ref": "#/$defs/count" },
+        "reasons": {
+          "type": "array",
+          "description": "The most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["reason", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string",
+                "description": "As in the call log, no-store without its repository."
+              },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        },
+        "without_mirror": {
+          "type": "array",
+          "description": "The repositories without a copy, the most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "repo": { "type": "string", "description": "<owner>/<repo>." },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
       }
     },
     "hour": {
