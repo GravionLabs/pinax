@@ -56,6 +56,27 @@
           }
         }
       }
+    },
+    "failed": {
+      "type": "array",
+      "description": "With --owner, the repositories that could not be refreshed or read, each answered by nothing; the others answer.",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "owner/repo"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -101,6 +122,10 @@
             "string",
             "null"
           ]
+        },
+        "repo": {
+          "type": "string",
+          "description": "owner/repo; only with --owner."
         }
       }
     }

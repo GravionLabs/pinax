@@ -523,3 +523,73 @@ fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
     assert_eq!(status["structuredContent"]["as_of"], Value::Null);
     Ok(())
 }
+
+#[test]
+fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    // The stores of two repositories of the owner, made by their first call.
+    server.call("ready", &json!({}))?;
+    let mut other = Server::start(&fixture, &["--repo", "o/r2"], None)?;
+    other.call("ready", &json!({}))?;
+    drop(other);
+    let pairs = |result: &Value| -> Vec<(String, u64)> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|issue| {
+                let issue = issue.get("issue").unwrap_or(issue);
+                Some((
+                    issue["repo"].as_str()?.to_owned(),
+                    issue["number"].as_u64()?,
+                ))
+            })
+            .collect()
+    };
+
+    let listed = server.request("tools/list", &json!({}))?;
+    for name in ["ready", "blocked", "milestone"] {
+        let tool = listed["result"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["name"] == name))
+            .ok_or("no tool")?;
+        assert_eq!(tool["inputSchema"]["properties"]["owner"]["type"], "string");
+        assert_eq!(tool["inputSchema"]["required"], json!([]), "{name}");
+        let output = &tool["outputSchema"]["properties"]["failed"];
+        assert_eq!(output["type"], "array", "{name}");
+    }
+
+    let ready = server.call("ready", &json!({ "owner": "o" }))?;
+    let expected: Vec<(String, u64)> = [("o/r", 2), ("o/r", 4), ("o/r2", 2), ("o/r2", 4)]
+        .map(|(repo, number)| (repo.to_owned(), number))
+        .into();
+    assert_eq!(pairs(&ready), expected);
+    assert_eq!(ready["structuredContent"]["failed"], json!([]));
+    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    check(&ready["structuredContent"], &schema)?;
+
+    let labeled = server.call("ready", &json!({ "owner": "o", "labeled_ready": true }))?;
+    assert_eq!(pairs(&labeled).len(), 2);
+    let blocked = server.call("blocked", &json!({ "owner": "o" }))?;
+    assert_eq!(
+        pairs(&blocked),
+        [("o/r".to_owned(), 3), ("o/r2".to_owned(), 3)]
+    );
+    let milestone = server.call("milestone", &json!({ "owner": "o", "title": "M1" }))?;
+    assert_eq!(
+        milestone["structuredContent"]["result"]["issues"][3]["repo"],
+        "o/r2"
+    );
+    let all = server.call("milestone", &json!({ "owner": "o" }))?;
+    assert_eq!(all["structuredContent"]["result"][2]["repo"], "o/r2");
+
+    let none = server.call("ready", &json!({ "owner": "nobody" }))?;
+    assert_eq!(none["isError"], true);
+    let invalid = server.call("ready", &json!({ "owner": "a/b" }))?;
+    assert_eq!(invalid["isError"], true);
+    // Without an owner the answer is that of one repository.
+    let single = server.call("ready", &json!({}))?;
+    assert_eq!(single["structuredContent"].get("failed"), None);
+    Ok(())
+}
