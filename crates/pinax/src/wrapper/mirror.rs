@@ -74,15 +74,15 @@ const REPOSITORY_FIELDS: [&str; 6] = [
 /// A `gh issue view|list`, `gh pr view|list` or `gh repo view` call the mirror can
 /// answer.
 #[derive(Debug, PartialEq, Eq)]
-struct Call<'a> {
-    target: Target<'a>,
-    repo: Option<&'a str>,
-    fields: Vec<&'a str>,
-    jq: Option<&'a str>,
+pub(super) struct Call<'a> {
+    pub(super) target: Target<'a>,
+    pub(super) repo: Option<&'a str>,
+    pub(super) fields: Vec<&'a str>,
+    pub(super) jq: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Target<'a> {
+pub(super) enum Target<'a> {
     View(u64),
     List(List<'a>),
     PullView(Selector<'a>),
@@ -104,7 +104,7 @@ pub(super) enum Selector<'a> {
 /// labels, the head and base branch and the author (and drafts only), the
 /// newest first, at most `limit`.
 #[derive(Debug, PartialEq, Eq)]
-struct PullList<'a> {
+pub(super) struct PullList<'a> {
     state: PullFilter,
     labels: Vec<&'a str>,
     head: Option<&'a str>,
@@ -126,7 +126,7 @@ enum PullFilter {
 /// What `gh issue list` selects: the issues of a state with all the labels, the
 /// milestone, assignee and author, the newest first, at most `limit`.
 #[derive(Debug, PartialEq, Eq)]
-struct List<'a> {
+pub(super) struct List<'a> {
     state: StateFilter,
     labels: Vec<&'a str>,
     milestone: Option<&'a str>,
@@ -244,7 +244,7 @@ fn served(fields: &[&str], known: &[&str]) -> Result<(), Reason> {
 /// [`FIELDS`].
 fn parse<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     match args {
-        ["pr", ..] => parse_pull(args),
+        ["pr", ..] => parse_pull(args, &PULL_FIELDS),
         ["repo", ..] => parse_repository(args).ok_or(Reason::Other),
         _ => parse_issue(args),
     }
@@ -345,8 +345,8 @@ fn parse_issue<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
 /// The call, when it is `gh pr view [<n>|<branch>] --json <fields>` or `gh pr
 /// list --json <fields>` with only the filters of the list, `--jq` and `-R`
 /// beside, each once (`--label` as often as wanted), and every field one of
-/// [`PULL_FIELDS`].
-fn parse_pull<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
+/// `known`.
+pub(super) fn parse_pull<'a>(args: &[&'a str], known: &[&str]) -> Result<Call<'a>, Reason> {
     let ["pr", command @ ("view" | "list"), rest @ ..] = args else {
         return Err(Reason::Other);
     };
@@ -422,7 +422,7 @@ fn parse_pull<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
         .ok_or_else(unsupported)?;
     }
     let fields: Vec<&str> = fields.ok_or(Reason::NoJson)?.split(',').collect();
-    served(&fields, &PULL_FIELDS)?;
+    served(&fields, known)?;
     let target = if view {
         // `gh pr view -R o/r` without a selector is an error of `gh`.
         let current = repo.is_none().then_some(Selector::Current);
@@ -1029,13 +1029,13 @@ fn state(state: State) -> &'static str {
     }
 }
 
-fn null() -> String {
+pub(super) fn null() -> String {
     "null".to_owned()
 }
 
 /// A JSON string as Go writes it without HTML escaping: like `serde_json`, and
 /// the line and paragraph separators escaped.
-fn string(text: &str) -> String {
+pub(super) fn string(text: &str) -> String {
     let json = serde_json::Value::from(text).to_string();
     json.replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
