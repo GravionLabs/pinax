@@ -7,7 +7,7 @@ GitHub is the only source of truth; pinax never writes through its copy. There i
 
 ## When a query refreshes
 
-A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is.
+A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is: it reads the marked issues and pull requests, or everything when the whole repository is marked. A marked number the copy does not know is asked for as an issue and as a pull request.
 
 `pinax refresh` always asks GitHub. When the refresh of a query fails, the query answers nothing.
 
@@ -23,7 +23,7 @@ Pull requests are kept apart from the issues: no issue query (`ready`, `list`, `
 
 ## Full resync
 
-All issues, comments and pull requests are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again once a day, with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 

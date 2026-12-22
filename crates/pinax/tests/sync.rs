@@ -113,6 +113,7 @@ struct Request {
     authorization: String,
     if_none_match: Option<String>,
     status: u16,
+    body: String,
 }
 
 #[derive(Default)]
@@ -257,6 +258,7 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         authorization,
         if_none_match,
         status,
+        body: String::from_utf8_lossy(&body).into_owned(),
     });
     drop(data);
     let length = answer.len();
@@ -1551,6 +1553,58 @@ fn a_marked_issue_is_read_again_although_the_copy_is_young() -> TestResult {
     assert!(mirror.stale()?.is_empty());
     let again = mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
     assert_eq!(again.outcome, Outcome::Skipped);
+    Ok(())
+}
+
+/// Which of the queries for single issues and pull requests ask for `number`.
+fn asked(requests: &[Request], number: u64) -> (bool, bool) {
+    let any = |field: &str| {
+        let field = format!(": {field}(number: {number})");
+        requests.iter().any(|request| request.body.contains(&field))
+    };
+    (any("issue"), any("pullRequest"))
+}
+
+#[test]
+fn a_marked_number_is_read_as_what_the_store_knows_it_to_be() -> TestResult {
+    let fixture = Fixture::new()?;
+    let old = "2026-12-01T00:00:00Z";
+    let insert = |number| {
+        let pull_request = fake_pull_request(old);
+        let mut data = fixture.server.data();
+        data.pull_requests.insert(number, pull_request);
+    };
+    insert(4);
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    // Older than the watermark and without an event: only the marks name them.
+    if let Some(pull_request) = fixture.server.data().pull_requests.get_mut(&4) {
+        pull_request.state = "MERGED";
+    }
+    insert(5);
+    let mut new_issue = fake_issue(6);
+    new_issue.updated_at = old.to_owned();
+    fixture.server.data().issues.insert(6, new_issue);
+    // GitHub does not have 99.
+    fixture.mirror()?.mark_stale(&[2, 4, 5, 6, 99])?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(asked(&requests, 2), (true, false), "a stored issue");
+    assert_eq!(asked(&requests, 4), (false, true), "a stored pull request");
+    for unknown in [5, 6, 99] {
+        assert_eq!(asked(&requests, unknown), (true, true), "{unknown}");
+    }
+    assert_eq!(
+        pull_requests(&fixture)?,
+        [(4, PullRequestState::Merged), (5, PullRequestState::Open)]
+    );
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(6)?.is_some());
+    assert!(mirror.issue(99)?.is_none());
+    assert!(mirror.stale()?.is_empty());
     Ok(())
 }
 

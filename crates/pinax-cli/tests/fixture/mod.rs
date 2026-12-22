@@ -53,9 +53,14 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// Issue 1 is a Feature with the sub-issues 2 and 3; 3 is blocked by 2. Issue 4
 /// is a PBI of milestone `M002 second` without the label `ready`. Issue 5 is
 /// closed, without a milestone, and was updated before the others. An edited
-/// issue has its new body and was updated at [`EDITED`].
-fn issues(edits: &BTreeMap<u64, String>) -> Value {
+/// issue has its new body and was updated at [`EDITED`]. A number of
+/// [`added_pull_requests`] is no issue.
+fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
+    let added = added_pull_requests(root);
+    if let Some(issues) = issues.as_array_mut() {
+        issues.retain(|issue| !added.contains_key(&issue["number"].to_string()));
+    }
     for issue in issues.as_array_mut().into_iter().flatten() {
         if let Some(body) = issue["number"]
             .as_u64()
@@ -91,11 +96,21 @@ fn original_issues() -> Value {
     ])
 }
 
+/// The pull requests of the file `pulls.json` of the fixture root, when there is
+/// one: `{"<number>": {"head": "<branch>", "state": "OPEN", "closes": [<n>]}}`.
+/// The list of changed issues does not name them.
+fn added_pull_requests(root: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(root.join("pulls.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 /// Pull request 10 is open and closes issue 2, 11 is an open draft that closes
 /// issue 2 and 4 of another repository, 12 is merged and closes issue 3, 13 was
 /// closed without a merge and closes issue 4. The higher the number, the older
 /// the update. With the file `no-closes` in the fixture root none of them closes
-/// an issue.
+/// an issue. Those of [`added_pull_requests`] follow.
 fn pull_requests(root: &Path) -> Value {
     let node = |number: u64, state: &str, draft: bool, closes: Value, updated: &str| {
         json!({
@@ -172,6 +187,21 @@ fn pull_requests(root: &Path) -> Value {
     if root.join("no-closes").exists() {
         for pull in pulls.as_array_mut().into_iter().flatten() {
             pull["closingIssuesReferences"]["nodes"] = json!([]);
+        }
+    }
+    for (number, added) in added_pull_requests(root) {
+        let issues = added["closes"].as_array().into_iter().flatten();
+        let links = issues.filter_map(Value::as_u64).map(|n| link("r", n));
+        let mut pull = node(
+            number.parse().unwrap_or(0),
+            added["state"].as_str().unwrap_or("OPEN"),
+            false,
+            links.collect(),
+            TIME,
+        );
+        pull["headRefName"] = added["head"].clone();
+        if let Some(pulls) = pulls.as_array_mut() {
+            pulls.push(pull);
         }
     }
     pulls
@@ -281,12 +311,16 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         let newest = if edits.is_empty() { TIME } else { EDITED };
         let mut repository = json!({
             "newest": { "nodes": [{ "updatedAt": newest }] },
-            "issues": { "nodes": issues(&edits), "pageInfo": { "hasNextPage": false } },
+            "issues": { "nodes": issues(root, &edits), "pageInfo": { "hasNextPage": false } },
             "pullRequests": { "nodes": pull_requests(root), "pageInfo": { "hasNextPage": false } },
         });
-        // The answer to the aliases `i<n>` of a query for single issues.
-        for issue in issues(&edits).as_array().into_iter().flatten() {
+        // The answers to the aliases `i<n>` and `p<n>` of a query for single
+        // issues or pull requests.
+        for issue in issues(root, &edits).as_array().into_iter().flatten() {
             repository[format!("i{}", issue["number"])] = issue.clone();
+        }
+        for pull in pull_requests(root).as_array().into_iter().flatten() {
+            repository[format!("p{}", pull["number"])] = pull.clone();
         }
         json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
     } else if request.starts_with("GET /repos/o/r/issues/2") {

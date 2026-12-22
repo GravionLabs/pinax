@@ -335,8 +335,17 @@ impl Mirror {
 
         let mut changed = events.changed;
         let since = self.read_changed(client, &state, &mut changed, &mut etags)?;
-        // A marked issue is read even when neither request names it.
-        changed.issues.extend(&marks.numbers);
+        // A marked number is read even when neither request names it. One the
+        // store does not know may be a new issue or a new pull request.
+        for &number in &marks.numbers {
+            let pull_request = self.pull_request_updated_at(number)?.is_some();
+            if !pull_request {
+                changed.issues.insert(number);
+            }
+            if pull_request || self.updated_at(number)?.is_none() {
+                changed.pull_requests.insert(number);
+            }
+        }
         let numbers: Vec<u64> = changed.issues.into_iter().collect();
         let issues = client.issues(&numbers)?;
         let numbers: Vec<u64> = changed.pull_requests.into_iter().collect();

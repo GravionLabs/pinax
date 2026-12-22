@@ -77,17 +77,21 @@ The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Window
 
 ## Writes mark the mirror stale
 
-When a call that writes issues succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
+When a call that writes issues or pull requests succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
 
 - the writing `gh issue` subcommands: `create`, `edit`, `close`, `reopen`, `comment`, `delete`, `lock`, `unlock`, `pin`, `unpin`, `transfer` (also the destination repository), `develop` (not with `--list`) and `artifact create`, `edit` and `delete`
-- the writing `gh pr` subcommands: `merge`, `create`, `edit`, `close`, `reopen`, `ready` and `comment` (the whole repository)
+- `gh pr merge`: the pull request and the issues it closes, also those of another repository with a copy
+- `gh pr create`: the pull request whose URL it prints
+- `gh pr edit`, `close`, `reopen`, `ready` and `comment`: the pull request
 - `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
-- `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`
+- `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`: as `gh pr merge`
 - a GraphQL mutation through `gh api graphql`, from a field, a file or stdin
+
+A `gh pr` call names its pull request by number, URL or branch, or means the branch that is checked out. A branch is looked up among the open pull requests of the copy before `gh` runs, and the issues a merge closes are those the copy knows at that time. An issue the copy does not list there is read when a later refresh finds it in the issue events.
 
 A GraphQL mutation names its targets by ID, so it marks the whole repository: the one of the variables `owner` and `name` (or `repo`), else `GH_REPO` or the git remote, when it is on the host of the call. A GraphQL query marks nothing. A query or body that can only be read once, such as a process substitution, counts as a mutation.
 
-A call whose issues the wrapper cannot name, such as a merge, marks the whole repository. A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
+A call whose targets the wrapper cannot name marks the whole repository, and the next refresh is a [full resync](/refresh#full-resync). For `gh pr` that is a merge of a pull request the copy does not have, a branch without exactly one open pull request in the copy or while a new pull request is still unread, `<owner>:<branch>`, a flag the wrapper does not know, and `gh pr create` that prints no URL (on a terminal or with `--web`). A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
 
 ## Exit code
 
