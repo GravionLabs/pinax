@@ -50,8 +50,8 @@ saved: 3 calls (cache hit 2, mirror 1, revalidated 0)
 
 The numbers come from the call log, not from GitHub, so they are estimates:
 
-- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. Search calls are not in it.
-- **GraphQL points**: 1 per GraphQL call, a floor. GitHub charges by the size of the query, and the log does not know it, so the real cost is higher or equal. A call served from the cache (`hit`) or the mirror costs 0.
+- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. A `pr view` with `miss` was [read live](/gh-wrapper#pull-request-read-live) and costs 1 here. Search calls are not in it.
+- **GraphQL points**: 1 per GraphQL call that is not a `miss`, a floor. GitHub charges by the size of the query, and the log does not know it, so the real cost is higher or equal. A call served from the cache (`hit`) or the mirror costs 0.
 - **search**: calls of `api search/…` and `gh search`, which GitHub counts against a separate limit; a `hit` or `revalidated` costs 0.
 - **saved**: the calls that cost no quota: the cache `hit`s, the calls answered from the `mirror` and the `revalidated` ones, which [asked GitHub and got a `304`](/gh-wrapper#conditional-reads-of-the-caller).
 
