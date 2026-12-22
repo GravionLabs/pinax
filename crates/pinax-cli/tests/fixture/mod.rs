@@ -225,15 +225,22 @@ fn pull_requests(root: &Path) -> Value {
     pulls
 }
 
-fn comment(id: u64, second: u64) -> Value {
+/// A comment of issue 2. The file `comments.json` of the fixture root,
+/// `{"<id>": "<body>"}`, has the new body of each edited one.
+fn comment(root: &Path, id: u64, second: u64) -> Value {
+    let edited = fs::read_to_string(root.join("comments.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<BTreeMap<u64, String>>(&text).ok())
+        .and_then(|mut bodies| bodies.remove(&id));
+    let created = format!("2026-12-01T00:00:{second:02}Z");
     json!({
         "id": id,
         "html_url": format!("https://github.com/o/r/issues/2#issuecomment-{id}"),
         "user": { "login": "octocat" },
         "author_association": "MEMBER",
-        "created_at": format!("2026-12-01T00:00:{second:02}Z"),
-        "updated_at": format!("2026-12-01T00:00:{second:02}Z"),
-        "body": format!("comment {id}"),
+        "created_at": created,
+        "updated_at": if edited.is_some() { EDITED } else { &created },
+        "body": edited.clone().unwrap_or_else(|| format!("comment {id}")),
     })
 }
 
@@ -387,7 +394,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         json!(edited)
     } else if request.contains("/issues/comments") {
         // Newest first, as GitHub answers.
-        json!([comment(12, 2), comment(11, 1)])
+        json!([comment(root, 12, 2), comment(root, 11, 1)])
     } else if request.contains("/milestones?") {
         json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)])
     } else {

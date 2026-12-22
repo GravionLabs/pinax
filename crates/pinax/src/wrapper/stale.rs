@@ -55,6 +55,8 @@ pub(super) enum Write {
     Api {
         hostname: Option<String>,
         route: String,
+        /// The ID of the issue comment the call edits.
+        edited_comment: Option<u64>,
     },
     /// `gh api graphql` with a mutation, or with a body that had to be read
     /// from stdin to see that it is none.
@@ -287,9 +289,15 @@ fn api_write(args: &[&str], rest: &[&str]) -> Option<Write> {
         "pulls" => is("PUT") && matches!(below.as_slice(), [_, "merge"]),
         _ => false,
     };
+    // A refresh reads an edited comment, but does not notice a deleted one.
+    let edited_comment = match below.as_slice() {
+        ["comments", id] if section == "issues" && is("PATCH") => id.parse().ok(),
+        _ => None,
+    };
     writes.then(|| Write::Api {
         hostname,
         route: route.to_owned(),
+        edited_comment,
     })
 }
 
@@ -532,7 +540,7 @@ impl Write {
     /// Runs the call, then marks what it wrote; returns the exit code of `gh`.
     pub(super) fn run(&self, gh: &Gh, args: &[OsString]) -> i32 {
         // Before the call: `gh pr merge --delete-branch` leaves the branch.
-        let pull = self.pull_targets();
+        let stored = self.pull_targets().or_else(|| self.comment_targets());
         let mut command = gh.command();
         command.args(args);
         // `gh` asks questions on a terminal, so its output is only read without.
@@ -554,7 +562,7 @@ impl Write {
         match result {
             Ok((status, output)) => {
                 if status.success() {
-                    self.mark(pull, &String::from_utf8_lossy(&output));
+                    self.mark(stored, &String::from_utf8_lossy(&output));
                 }
                 exit_code(status)
             }
@@ -565,8 +573,9 @@ impl Write {
         }
     }
 
-    fn mark(&self, pull: Option<Targets>, output: &str) {
-        let targets = pull.unwrap_or_else(|| self.targets(output));
+    /// `stored` is what the mirror knows of the targets.
+    fn mark(&self, stored: Option<Targets>, output: &str) {
+        let targets = stored.unwrap_or_else(|| self.targets(output));
         for ((host, owner, repo), numbers) in targets {
             if let Err(error) = mark(&host, &owner, &repo, numbers.as_ref()) {
                 report(&format!("{host}/{owner}/{repo}: {error}"));
@@ -595,7 +604,9 @@ impl Write {
                 };
                 (repository, selector, *merges)
             }
-            Self::Api { hostname, route } => {
+            Self::Api {
+                hostname, route, ..
+            } => {
                 let (owner, repo, section, below) = repository_route(route)?;
                 if section != "pulls" {
                     return None;
@@ -618,7 +629,18 @@ impl Write {
             return None;
         }
         let mirror = Mirror::open_in(&root, host, owner, repo).ok()?;
-        let mut pulls = mirror::stored_pull_requests(&mirror)?;
+        let pulls = mirror::stored_pull_requests(&mirror);
+        if let Selector::Number(number) = &selector
+            && pulls
+                .as_ref()
+                .is_none_or(|pulls| !pulls.contains_key(number))
+        {
+            // The refresh that stores a new pull request may still run. The one
+            // that answers this mark reads the issues it closes as well.
+            add(&mut targets, repository, Some(*number));
+            return Some(targets);
+        }
+        let mut pulls = pulls?;
         let branch = match &selector {
             Selector::Number(_) => None,
             Selector::Branch(branch) => Some((*branch).to_owned()),
@@ -649,6 +671,31 @@ impl Write {
             add(&mut targets, closed, Some(issue.number));
         }
         add(&mut targets, repository, Some(pull.number));
+        Some(targets)
+    }
+
+    /// The issue of the comment the call edits; `None` for another call and when
+    /// the mirror does not have the comment.
+    fn comment_targets(&self) -> Option<Targets> {
+        let Self::Api {
+            hostname,
+            route,
+            edited_comment: Some(id),
+        } = self
+        else {
+            return None;
+        };
+        let (owner, repo, ..) = repository_route(route)?;
+        let repository = api_repository(hostname.as_deref(), owner, repo);
+        let (host, owner, repo) = &repository;
+        let root = store::state_directory().ok()?;
+        if !Mirror::exists_in(&root, host, owner, repo) {
+            return None;
+        }
+        let mirror = Mirror::open_in(&root, host, owner, repo).ok()?;
+        let issue = mirror.issue_of_comment(*id).ok()??;
+        let mut targets = Targets::new();
+        add(&mut targets, repository, Some(issue));
         Some(targets)
     }
 
@@ -702,10 +749,12 @@ impl Write {
                 Some((repository, _)) => add(&mut targets, repository, None),
                 None => add_all(&mut targets, repo.as_deref()),
             },
-            Self::Api { hostname, route } => {
+            Self::Api {
+                hostname, route, ..
+            } => {
                 if let Some((owner, repo, section, rest)) = repository_route(route) {
-                    // A merge comes here when the mirror does not know the
-                    // pull request.
+                    // A merge comes here when the mirror cannot be read, a
+                    // comment when the mirror does not have it.
                     let number = rest
                         .first()
                         .filter(|_| section == "issues")

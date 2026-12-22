@@ -1880,6 +1880,67 @@ fn a_marked_number_is_read_as_what_the_store_knows_it_to_be() -> TestResult {
 }
 
 #[test]
+fn a_marked_pull_request_that_was_merged_brings_the_issues_it_closes() -> TestResult {
+    let old = "2026-12-01T00:00:00Z";
+    for (state, title) in [("MERGED", "[PBI] closed by 4"), ("OPEN", "[PBI] issue 2")] {
+        let fixture = Fixture::new()?;
+        fixture.refresh()?;
+        fixture.refresh()?;
+        fixture.server.take_requests();
+        {
+            // Neither the watermark nor an event names one of them.
+            let mut data = fixture.server.data();
+            let mut pull_request = fake_pull_request(old);
+            pull_request.state = state;
+            pull_request.closes = vec![
+                ("r".to_owned(), 2),
+                ("other".to_owned(), 3),
+                ("stranger/r".to_owned(), 1),
+            ];
+            data.pull_requests.insert(4, pull_request);
+            data.issues.get_mut(&2).ok_or("no 2")?.title = "[PBI] closed by 4".to_owned();
+        }
+        fixture.mirror()?.mark_stale(&[4])?;
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental, "{state}");
+
+        let requests = fixture.server.take_requests();
+        let merged = state == "MERGED";
+        assert_eq!(asked(&requests, 2), (merged, false), "{state}");
+        for elsewhere in [1, 3] {
+            assert_eq!(asked(&requests, elsewhere), (false, false), "{state}");
+        }
+        let mirror = fixture.mirror()?;
+        assert_eq!(mirror.issue(2)?.ok_or("no 2")?.title, title, "{state}");
+        assert!(mirror.stale()?.is_empty(), "{state}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_closed_issue_that_was_read_already_is_not_asked_twice() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    let mut pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+    pull_request.state = "MERGED";
+    pull_request.closes = vec![("r".to_owned(), 2)];
+    fixture.server.data().pull_requests.insert(4, pull_request);
+    fixture.mirror()?.mark_stale(&[2, 4])?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let requests = fixture.server.take_requests();
+    let asking = requests
+        .iter()
+        .filter(|request| request.body.contains(": issue(number: 2)"))
+        .count();
+    assert_eq!(asking, 1);
+    Ok(())
+}
+
+#[test]
 fn a_marked_repository_is_read_in_full() -> TestResult {
     let fixture = Fixture::new()?;
     let mut mirror = fixture.mirror()?;

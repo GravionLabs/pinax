@@ -1071,6 +1071,19 @@ impl Mirror {
             .optional()?)
     }
 
+    /// The number of the issue whose stored comments include the one with `id`.
+    pub(crate) fn issue_of_comment(&self, id: u64) -> Result<Option<u64>> {
+        let issue: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT issue FROM comment WHERE id = ?1",
+                [sql_number(id)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(issue.map(i64::unsigned_abs))
+    }
+
     /// The `updated_at` of the stored copy of pull request `number`.
     pub(crate) fn pull_request_updated_at(&self, number: u64) -> Result<Option<String>> {
         Ok(self
