@@ -795,8 +795,8 @@ impl Mirror {
         })
     }
 
-    /// Marks the issues `numbers` as changed on GitHub: the next refresh reads
-    /// them again, however young the copy is.
+    /// Marks the issues and pull requests `numbers` as changed on GitHub: the
+    /// next refresh reads them again, however young the copy is.
     ///
     /// # Errors
     ///

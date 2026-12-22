@@ -76,9 +76,9 @@ enum Target<'a> {
     PullList(PullList<'a>),
 }
 
-/// The pull request `gh pr view` names.
+/// The pull request a `gh pr` call names.
 #[derive(Debug, PartialEq, Eq)]
-enum Selector<'a> {
+pub(super) enum Selector<'a> {
     Number(u64),
     Branch(&'a str),
     /// None: the branch that is checked out.
@@ -346,7 +346,7 @@ fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
 
 /// A number or `#<n>`, else a branch name; a URL and `<owner>:<branch>` are
 /// left to `gh`.
-fn selector_of(word: &str) -> Option<Selector<'_>> {
+pub(super) fn selector_of(word: &str) -> Option<Selector<'_>> {
     let number = word.strip_prefix('#').unwrap_or(word);
     if let Ok(number) = number.parse::<u64>() {
         return Some(Selector::Number(number));
@@ -620,7 +620,7 @@ fn select<'a>(snapshot: &'a Snapshot, list: &List<'_>) -> Option<Vec<&'a Issue>>
 
 /// Every pull request of the store. `None` for a store that has not had a full
 /// resync since pull requests were mirrored: it may lack them all.
-fn stored_pull_requests(mirror: &Mirror) -> Option<BTreeMap<u64, PullRequest>> {
+pub(super) fn stored_pull_requests(mirror: &Mirror) -> Option<BTreeMap<u64, PullRequest>> {
     mirror.sync_state().ok()?.last_full_resync?;
     Some(mirror.pull_request_snapshot().ok()?.0)
 }
@@ -628,7 +628,7 @@ fn stored_pull_requests(mirror: &Mirror) -> Option<BTreeMap<u64, PullRequest>> {
 /// The branch that is checked out, as `gh pr view` without an argument takes
 /// it. `None` when HEAD is detached or the branch follows a branch of another
 /// name, which `gh` would look up instead.
-fn current_branch() -> Option<String> {
+pub(super) fn current_branch() -> Option<String> {
     let git = |args: &[&str]| {
         let output = Command::new("git").args(args).output().ok()?;
         let text = String::from_utf8(output.stdout).ok()?;
@@ -649,7 +649,7 @@ fn current_branch() -> Option<String> {
 /// The pull request `gh pr view` finds. A branch is answered only when exactly
 /// one pull request has it as head: with more, `gh` prefers an open one, and a
 /// fork or a name in another case is not told apart here.
-fn find_pull<'a>(
+pub(super) fn find_pull<'a>(
     pulls: &'a BTreeMap<u64, PullRequest>,
     selector: &Selector<'_>,
 ) -> Option<&'a PullRequest> {

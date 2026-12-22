@@ -32,6 +32,18 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             return Ok(ExitCode::from(7));
         }
         ["issue", "create", ..] => writeln!(stdout, "https://github.com/o/r/issues/42")?,
+        // What `gh pr create` prints when it is not told to open a browser.
+        ["pr", "create", ..] if std::env::var_os("FAKE_GH_PULL").is_some() => {
+            writeln!(stdout, "{}", std::env::var("FAKE_GH_PULL")?)?;
+        }
+        // `--delete-branch` leaves the branch it deletes.
+        ["pr", "merge", ..] if args.iter().any(|arg| arg == "--delete-branch") => {
+            let status = std::process::Command::new("git")
+                .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+                .status()?;
+            writeln!(stdout, "write ok")?;
+            return Ok(ExitCode::from(u8::from(!status.success())));
+        }
         ["fail"] => {
             eprintln!("boom");
             return Ok(ExitCode::from(7));
