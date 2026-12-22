@@ -65,7 +65,7 @@ The copy is as young as `max-age`. A change that no `gh pr` write of the wrapper
 
 ## Pull request read live
 
-`gh pr view <n> --json <fields>` that the mirror does not answer is read with `gh api repos/<owner>/<repo>/pulls/<n>` through the [`ETag` cache](#cache). GitHub confirms every answer, so a commit that was just pushed is seen at once. An unchanged pull request (`304`) costs no quota, a changed or new one costs one REST request instead of a GraphQL point.
+`gh pr view <n> --json <fields>` that the mirror does not answer is read with `gh api repos/<owner>/<repo>/pulls/<n>` through the [`ETag` cache](#cache). GitHub confirms every answer, so it is never older than what GitHub itself shows; after a push that can take a few seconds. An unchanged pull request (`304`) costs no quota, a changed or new one costs one REST request instead of a GraphQL point.
 
 - The fields are `number`, `title`, `state`, `isDraft`, `headRefName`, `headRefOid`, `baseRefName`, `url`, `body`, `createdAt`, `updatedAt`, `closedAt`, `mergedAt` and `id`; the output is that of `gh` byte for byte.
 - The pull request is a number or `#<n>`. A branch, a URL and a call without one run `gh`.
