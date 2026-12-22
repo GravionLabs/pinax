@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::process::{Command, ExitCode};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pinax::sync::{Api, Environment, System, Token};
+use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
     Answer, Blocked, Blocker, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Milestone,
     MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState, PullRequestStateFilter,
@@ -1135,10 +1135,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             let done = Refreshed::from(done);
             render(target.json, &done, || done.summary() + "\n")
         }
-        Verb::Status(target) => {
-            let status = open(target.repo.as_ref())?.status()?;
-            render(target.json, &status, || status_table(&status))
-        }
+        Verb::Status(target) => status_command(&target),
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
@@ -1382,6 +1379,29 @@ fn detail(detail: &IssueDetail) -> String {
     }
     text
 }
+
+fn status_command(target: &Target) -> Result<String, Failure> {
+    let mut mirror = open(target.repo.as_ref())?;
+    let status = mirror.status()?;
+    // Only the text says it, so only the text counts as having said it.
+    let scope_notice = !target.json
+        && status.project_scope_missing
+        && configured_project_status(&Process)
+            .map_err(|error| Failure::Error(error.to_string()))?
+        && mirror.take_project_scope_notice()?;
+    render(target.json, &status, || {
+        let mut text = status_table(&status);
+        if scope_notice {
+            line(&mut text, SCOPE_NOTICE);
+        }
+        text
+    })
+}
+
+/// What `pinax status` says once when the refreshes lack the scope.
+const SCOPE_NOTICE: &str = "project status: not read, the token lacks the scope read:project; \
+    add it with `gh auth refresh -s read:project`, or turn the project status off with \
+    `pinax config set project-status false`";
 
 fn status_table(status: &Status) -> String {
     let never = || "never".to_owned();

@@ -84,6 +84,7 @@ fn issue(number: u64, title: &str) -> Issue {
         milestone_details: None,
         label_details: Vec::new(),
         assignee_details: Vec::new(),
+        project_items: Vec::new(),
     }
 }
 

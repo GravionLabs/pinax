@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::store::{Mirror, Result};
+use crate::store::{Mirror, ProjectScope, Result};
 use crate::sync::rfc3339;
 
 /// The state of one store.
@@ -23,6 +23,11 @@ pub struct Status {
     pub last_full_resync: Option<String>,
     /// `None` when no refresh is in the cost log, which keeps 14 days.
     pub last_cost: Option<LoggedCost>,
+    /// The token of the last refresh that read issues lacks the scope
+    /// `read:project`, so their Project Status is not known. Not part of the
+    /// JSON of `pinax status`.
+    #[serde(skip)]
+    pub project_scope_missing: bool,
 }
 
 /// A line of the cost log: the quota of one refresh.
@@ -42,7 +47,8 @@ impl Mirror {
     pub fn status(&self) -> Result<Status> {
         let (host, owner, repo) = self.names();
         let repository = format!("{host}/{owner}/{repo}");
-        let last_refresh = self.refresh_state()?.last_refresh;
+        let refresh = self.refresh_state()?;
+        let last_refresh = refresh.last_refresh;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
@@ -53,6 +59,7 @@ impl Mirror {
             age_seconds: last_refresh.map(|seconds| now.saturating_sub(seconds)),
             last_full_resync: self.sync_state()?.last_full_resync,
             last_cost: last_cost(&self.root().join("refresh"), &repository)?,
+            project_scope_missing: refresh.project_scope != ProjectScope::Present,
             repository,
         })
     }

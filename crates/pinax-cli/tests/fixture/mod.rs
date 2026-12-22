@@ -47,6 +47,10 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
         "assignees": list(vec![json!({ "login": "hubot" })]),
         "subIssues": links(sub_issues),
         "blockedBy": links(blocked_by),
+        "projectItems": list(vec![json!({
+            "project": { "number": 17, "owner": { "login": "o" } },
+            "fieldValueByName": { "name": "Todo" },
+        })]),
     })
 }
 
@@ -262,6 +266,12 @@ fn broken(root: &Path, request: &str, body: &[u8]) -> bool {
         })
 }
 
+/// Whether the request asks for Projects and the token lacks `read:project`: the
+/// file `no-project-scope` in the fixture root says so.
+fn lacks_project_scope(root: &Path, body: &[u8]) -> bool {
+    root.join("no-project-scope").exists() && String::from_utf8_lossy(body).contains("projectItems")
+}
+
 /// Anything but a `GET` and a GraphQL query is a write.
 fn is_write(request: &str, body: &[u8]) -> bool {
     if request.starts_with("GET ") {
@@ -307,6 +317,8 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
 
     let answer = if !access {
         json!({ "message": "Bad credentials" })
+    } else if lacks_project_scope(root, &body) {
+        json!({ "data": null, "errors": [{ "type": "INSUFFICIENT_SCOPES", "message": "scope" }] })
     } else if request.starts_with("POST /graphql") {
         let newest = if edits.is_empty() { TIME } else { EDITED };
         // The names in another case than the callers write them.

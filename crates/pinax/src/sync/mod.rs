@@ -2,7 +2,8 @@
 //!
 //! A refresh asks for the issues and the comments changed since their watermarks
 //! and for the issue events, each with its `ETag`: a `304` costs no quota. The
-//! events name the changes that do not bump `updatedAt` (sub-issues, blockers).
+//! events name the changes that do not bump `updatedAt` (sub-issues, blockers,
+//! the Status in a Project).
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
 //!
@@ -11,6 +12,10 @@
 //!
 //! The pull requests these requests list are read too, with GraphQL queries of
 //! their own; their comments are not.
+//!
+//! The Projects of an issue are read with it (ADR 0002). A token without the
+//! scope for them gets the issues all the same, and the store keeps that it was
+//! missing.
 //!
 //! An event of a blocker is one of its own repository, so every refresh asks for
 //! the state of each blocker an open issue has in another repository.
@@ -31,9 +36,10 @@ pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
+use crate::config::{self, Key, Setting};
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, RefreshState, Stale, State,
-    SyncState, Update,
+    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, RefreshState,
+    Stale, State, SyncState, Update,
 };
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
@@ -180,23 +186,39 @@ pub const DEFAULT_MAX_AGE: u64 = 30;
 ///
 /// Fails when the file cannot be read or holds no number of seconds.
 pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> {
+    Ok(match configured(environment, &Key::MaxAge)? {
+        Some(Setting::Seconds(seconds)) => Some(seconds),
+        _ => None,
+    })
+}
+
+/// `project-status` of the configuration file of `environment`: whether a
+/// refresh reads the Project Status of issues. True without a file or without
+/// the setting.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or holds neither `true` nor `false`.
+pub fn configured_project_status(environment: &dyn Environment) -> Result<bool> {
+    Ok(match configured(environment, &Key::ProjectStatus)? {
+        Some(Setting::Switch(on)) => on,
+        _ => true,
+    })
+}
+
+fn configured(environment: &dyn Environment, key: &Key) -> Result<Option<Setting>> {
     let Some(path) = environment.config_file() else {
         return Ok(None);
     };
-    let invalid = |error: crate::config::Error| Error::Config {
-        path: path.clone(),
-        reason: match error {
-            crate::config::Error::File { reason, .. } => reason,
-            other => other.to_string(),
-        },
-    };
-    let setting = crate::config::Config::load(&path)
-        .and_then(|config| config.get(&crate::config::Key::MaxAge))
-        .map_err(invalid)?;
-    Ok(match setting {
-        Some(crate::config::Setting::Seconds(seconds)) => Some(seconds),
-        _ => None,
-    })
+    config::Config::load(&path)
+        .and_then(|config| config.get(key))
+        .map_err(|error| Error::Config {
+            path,
+            reason: match error {
+                config::Error::File { reason, .. } => reason,
+                other => other.to_string(),
+            },
+        })
 }
 
 impl Mirror {
@@ -266,8 +288,9 @@ impl Mirror {
 
         let (host, owner, repo) = self.names();
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
+        let project_status = configured_project_status(environment)?;
         let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
-        let mut client = Client::new(environment.api(&host), token, &owner, &repo);
+        let mut client = Client::new(environment.api(&host), token, &owner, &repo, project_status);
         let fetched =
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
@@ -286,6 +309,11 @@ impl Mirror {
 
         update.refresh.last_refresh = Some(unix_seconds(now));
         update.refresh.poll_interval = client.poll_interval;
+        if !project_status {
+            update.refresh.project_scope = ProjectScope::Present;
+        } else if let Some(missing) = client.project_scope_missing {
+            update.refresh.project_scope = update.refresh.project_scope.after(missing);
+        }
         self.apply(&update)?;
         Ok(Refresh {
             outcome,

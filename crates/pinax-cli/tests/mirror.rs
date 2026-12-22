@@ -190,6 +190,87 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
 }
 
 #[test]
+fn status_names_a_missing_project_scope_once() -> TestResult {
+    let fixture = Fixture::new()?;
+    let status = || fixture.text(&["status", "--repo", "o/r"]);
+    let refresh = || fixture.text(&["refresh", "--full", "--repo", "o/r"]);
+    let scope = fixture.root.join("no-project-scope");
+    refresh()?;
+    assert!(!status()?.contains("read:project"), "the scope is there");
+
+    fs::write(&scope, "")?;
+    refresh()?;
+    // The JSON does not have it, so it does not count as said.
+    fixture.json("status", &["status"])?;
+    let first = status()?;
+    assert_eq!(
+        first
+            .lines()
+            .filter(|line| line.contains("lacks the scope read:project"))
+            .count(),
+        1,
+        "{first}"
+    );
+    assert!(!status()?.contains("read:project"), "said before");
+    refresh()?;
+    assert!(!status()?.contains("read:project"), "still missing");
+
+    fs::remove_file(&scope)?;
+    refresh()?;
+    assert!(!status()?.contains("read:project"), "the scope is back");
+    Ok(())
+}
+
+#[test]
+fn status_does_not_name_the_project_scope_with_the_project_status_off() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("no-project-scope"), "")?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+
+    // The switch counts at once, not only after the next refresh.
+    fixture.text(&["config", "set", "project-status", "false"])?;
+    let status = || fixture.text(&["status", "--repo", "o/r"]);
+    assert!(!status()?.contains("read:project"));
+    fixture.text(&["refresh", "--full", "--repo", "o/r"])?;
+    assert!(!status()?.contains("read:project"));
+    Ok(())
+}
+
+#[test]
+fn config_takes_true_or_false_for_the_project_status() -> TestResult {
+    let fixture = Fixture::new()?;
+    let set = |value: &str| -> Result<Value, Box<dyn Error>> {
+        let text = fixture.text(&["config", "set", "project-status", value, "--json"])?;
+        let schema = include_str!("../../../schema/config.schema.json");
+        let answer: Value = serde_json::from_str(&text)?;
+        check(&answer, &serde_json::from_str(schema)?)?;
+        Ok(answer["settings"][0].clone())
+    };
+
+    for value in [true, false] {
+        assert_eq!(
+            set(&value.to_string())?,
+            json!({ "key": "project-status", "value": value })
+        );
+    }
+    fixture.text(&["config", "set", "max-age", "60"])?;
+    for value in ["off", "0", ""] {
+        let out = fixture.pinax(&["config", "set", "project-status", value])?;
+        assert_eq!(out.status.code(), Some(1), "{value:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("invalid value for project-status: expected true or false"),
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        fixture.text(&["config", "list"])?,
+        "max-age = 60\nproject-status = false\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_query_refreshes_only_a_copy_older_than_max_age() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.json("ready", &["ready"])?;
