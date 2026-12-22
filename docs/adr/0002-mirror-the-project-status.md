@@ -43,18 +43,23 @@ Alternatives:
 - The fields are `projectItems(first: 10)` per issue, with `fieldValueByName(name: "Status")` on each item. The page size of 10 is a first guess; #75 checks how many Projects an issue can be in and whether a page beyond it must be read.
 - The token needs the scope `read:project`. The default `gh auth login` token does not have it.
 - Without `read:project` the Status stays empty, the issue sync succeeds, and `pinax status` says once that the scope is missing.
+- Switch: config key `project-status = false` turns the Status off (no `projectItems` is read).
+- Until a user adds `read:project`, the Status of unchanged issues stays empty: no event fires for them, so it fills in at the next daily full resync (or at a forced resync).
 
-Measured on 2026-12-22 in `GravionLabs/delivery-sandbox` (read-only queries, no change made):
+Measured on 2026-12-22 in `GravionLabs/delivery-sandbox` (read-only queries, no change made). `rateLimit.cost` of one query:
 
 | Query | Issues | Cost (points) |
 | --- | --- | --- |
-| Issues of the repository, as `all_issues` reads them (current fields) | 47 | 1 |
-| The same, with `projectItems(first: 10)` per issue | 47 | 1 |
-| Eight issues by alias, with `projectItems` and `fieldValueByName(name: "Status")` | 8 | 1 |
+| Issues of the repository, as `all_issues` reads them (current fields, `issues(first: 100)`, labels and subIssues and blockedBy `first: 100`, assignees `first: 20`) | 47 | 4 |
+| The same, with `projectItems(first: 10)` and `fieldValueByName(name: "Status")` per issue | 47 | 5 |
+| Eight issues by alias, with `projectItems(first: 10)` and `fieldValueByName(name: "Status")` | 8 | 1 |
+
+The first two rows show that Status adds one point on the single page of 100 issues; a repository with more than 100 issues reads more pages, and their cost is not measured.
 
 Limits of the measurement:
 
-- The sandbox had no Project items at the time (the temporary Project of ADR 0001 was deleted). The points count the requests, not the Project rows read; the cost with populated Projects is to be measured in #75 before the first full resync.
+- The sandbox had no Project items at the time (the temporary Project of ADR 0001 was deleted), so `projectItems` came back empty. The points count the requests, not the Project rows read; the cost with populated Projects is to be measured in #75 before the first full resync.
+- The eight-issue row asked for issues 1 to 8; issues 5, 6 and 7 do not exist in the sandbox and came back `NOT_FOUND`, which the query still counts as one point.
 - The token used has the scope `project`, so the case without `read:project` was not measured. Its behavior is to be checked in #75 with a token that lacks the scope.
 
 Alternatives:
@@ -84,11 +89,11 @@ Alternative: **`ready` also requires a Status.** Revisit it once the mirror has 
 
 ## Consequences
 
-- A refresh costs more points: the measured cost is one point for 47 issues, and the cost grows with the number of connection requests, about one per issue. Re-measure with populated Projects in #75.
+- A refresh costs more points: the measured cost is 4 points for 47 issues without the Project fields and 5 with them. Re-measure with populated Projects, and with more than 100 issues, in #75.
 - The copy holds Project Status, which can be up to 30 s old like everything else in the copy.
 - Without `read:project` the Status is empty and `pinax status` says so. Nothing else changes.
 - `ready` and `blocked` can disagree with `list --status` in v1; the docs must say so.
-- The store holds the names of Projects of private repositories, like the comment text (ADR 0001).
+- The store holds the Project owner, number and Status option name of private repositories' issues, like the comment text (ADR 0001).
 
 ## Alternatives
 
