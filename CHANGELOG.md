@@ -5,6 +5,22 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.17.0] — 2026-12-22
+
+### Documentation
+- **adr**: ADR 0002 on mirroring the Project Status (#74) (#97)
+
+
+### Features
+- **cli**: Ready, blocked and milestone across the repositories of an owner (#73) (#95)
+
+
+## [0.16.0] — 2026-12-21
+
+### Documentation
+- Update CHANGELOG.md for v0.16.0 [skip ci]
+
+
 ## [0.15.1] — 2026-12-21
 
 ### Bug Fixes
