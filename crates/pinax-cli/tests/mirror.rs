@@ -851,3 +851,111 @@ fn without_owner_the_output_has_no_repo_and_no_failed() -> TestResult {
     }
     Ok(())
 }
+
+/// The lines of the query log without their time, which has to be one.
+fn query_log(fixture: &Fixture) -> Result<Vec<String>, Box<dyn Error>> {
+    let directory = fixture.root.join("pinax").join("query");
+    if !directory.exists() {
+        return Ok(Vec::new());
+    }
+    let mut lines = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        for line in fs::read_to_string(entry.path())?.lines() {
+            let (time, rest) = line.split_once('\t').ok_or("no columns")?;
+            assert_eq!(time.len(), "2026-12-19T07:00:00Z".len(), "{line}");
+            assert_eq!(name, format!("{}.tsv", &time[..10]));
+            lines.push(rest.to_owned());
+        }
+    }
+    Ok(lines)
+}
+
+#[test]
+fn each_query_appends_one_line_and_no_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    for args in [
+        &["list"][..],
+        &["ready"],
+        &["blocked"],
+        &["show", "2"],
+        &["tree", "1"],
+        &["milestone"],
+        &["milestone", "M1"],
+        &["search", "comment"],
+        &["prs"],
+    ] {
+        fixture.text(&[args, &["--repo", "o/r"]].concat())?;
+    }
+
+    let expected = [
+        "list",
+        "ready",
+        "blocked",
+        "show",
+        "tree",
+        "milestone",
+        "milestone",
+        "search",
+        "prs",
+    ]
+    .map(|name| format!("github.com/o/r\tcli\t{name}"));
+    assert_eq!(query_log(&fixture)?, expected);
+    Ok(())
+}
+
+#[test]
+fn status_refresh_and_a_failed_query_append_no_line() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    fixture.text(&["status", "--repo", "o/r"])?;
+    for args in [
+        &["show", "99"][..],
+        &["tree", "99"],
+        &["milestone", "M9"],
+        &["ready", "--milestone", "M9"],
+        &["search", "\""],
+    ] {
+        let out = fixture.pinax(&[args, &["--repo", "o/r"]].concat())?;
+        assert_ne!(out.status.code(), Some(0), "{args:?}");
+    }
+    assert_eq!(query_log(&fixture)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_query_over_an_owner_appends_a_line_per_repository_that_answered() -> TestResult {
+    let fixture = two_repositories()?;
+    for args in [
+        &["ready"][..],
+        &["blocked"],
+        &["milestone", "M1"],
+        &["milestone"],
+    ] {
+        fixture.text(&[args, &["--owner", "o"]].concat())?;
+    }
+    fs::write(fixture.root.join("broken"), "r2\n")?;
+    let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0"])?;
+    assert_eq!(out.status.code(), Some(0));
+
+    let mut expected: Vec<String> = ["ready", "blocked", "milestone", "milestone"]
+        .iter()
+        .flat_map(|name| ["r", "r2"].map(|repo| format!("github.com/o/{repo}\tcli\t{name}")))
+        .collect();
+    expected.push("github.com/o/r\tcli\tready".to_owned());
+    assert_eq!(query_log(&fixture)?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_query_log_that_cannot_be_written_does_not_fail_the_query() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::create_dir_all(fixture.root.join("pinax"))?;
+    // A file where the directory of the log belongs.
+    fs::write(fixture.root.join("pinax").join("query"), "")?;
+
+    let shown = fixture.json("show", &["show", "2"])?;
+    assert_eq!(shown["result"]["title"], "[PBI] two");
+    Ok(())
+}

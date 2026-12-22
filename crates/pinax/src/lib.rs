@@ -20,4 +20,4 @@ pub use store::{
     Actor, Comment, Error, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror,
     ProjectItem, PullRequest, PullRequestState, RepositoryInfo, Result, Stale, State, SyncState,
 };
-pub use sync::{Cost, Outcome, Refresh, RefreshOptions};
+pub use sync::{Cost, Interface, Outcome, Refresh, RefreshOptions};

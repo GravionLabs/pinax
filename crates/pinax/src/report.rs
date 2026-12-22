@@ -1,5 +1,6 @@
 //! Who uses the quota: one UTC day of the call log of the wrapper and of the
-//! refresh log of the mirror, as `github-quota report` shows the former.
+//! refresh log of the mirror, as `github-quota report` shows the former, and
+//! with the query log what the mirror answered for that cost.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -62,8 +63,9 @@ pub struct Report {
     pub day: String,
     pub calls: Calls,
     pub mirror: Refreshes,
+    pub answers: Answers,
     pub not_mirrored: NotMirrored,
-    /// The hours with a call or a refresh, in order.
+    /// The hours with a call, a refresh or an answer, in order.
     pub hours: Vec<Hour>,
 }
 
@@ -120,6 +122,18 @@ pub struct Refreshes {
     pub graphql_points: u64,
 }
 
+/// What the mirror answered, by who asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Answers {
+    /// `gh` calls the wrapper answered from the mirror.
+    pub gh: u64,
+    /// Queries of the command line.
+    pub cli: u64,
+    /// Tool calls of the MCP server.
+    pub mcp: u64,
+    pub total: u64,
+}
+
 /// The reads of the day that the call log gives a reason for: why the mirror
 /// did not answer them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -150,6 +164,7 @@ pub struct Hour {
     pub hour: u8,
     pub calls: Calls,
     pub mirror: Refreshes,
+    pub answers: Answers,
     pub by_directory_and_agent: Vec<Caller>,
     pub by_call: Vec<CallCount>,
     pub polls: Vec<Poll>,
@@ -341,7 +356,7 @@ fn is_day(day: &str) -> bool {
 }
 
 /// The report of `day` (`None`: today, UTC). Then removes the daily files of
-/// both logs that are older than 14 days.
+/// the three logs that are older than 14 days.
 ///
 /// # Errors
 ///
@@ -353,13 +368,16 @@ pub fn report(day: Option<&str>) -> Result<Report, Error> {
         return Err(Error::NotADate(day));
     }
     let calls = wrapper::log_directory();
-    let refreshes = state_directory().ok().map(|state| state.join("refresh"));
+    let state = state_directory().ok();
+    let refreshes = state.as_ref().map(|state| state.join("refresh"));
+    let queries = state.map(|state| state.join("query"));
     let call_log = read_day(calls.as_deref(), &day).map_err(Error::Io)?;
     let refresh_log = read_day(refreshes.as_deref(), &day).map_err(Error::Io)?;
-    for directory in [calls, refreshes].into_iter().flatten() {
+    let query_log = read_day(queries.as_deref(), &day).map_err(Error::Io)?;
+    for directory in [calls, refreshes, queries].into_iter().flatten() {
         wrapper::prune_logs(&directory, now);
     }
-    Ok(Report::new(day, &call_log, &refresh_log))
+    Ok(Report::new(day, &call_log, &refresh_log, &query_log))
 }
 
 /// The file of a day, empty when there is none.
@@ -375,7 +393,7 @@ fn read_day(directory: Option<&Path>, day: &str) -> io::Result<String> {
 }
 
 impl Report {
-    fn new(day: String, call_log: &str, refresh_log: &str) -> Self {
+    fn new(day: String, call_log: &str, refresh_log: &str, query_log: &str) -> Self {
         let entries: Vec<Entry> = call_log
             .split('\n')
             .filter_map(Entry::parse)
@@ -406,7 +424,39 @@ impl Report {
                     .add(rest, points);
             }
         }
-        let all: BTreeSet<u8> = hours.keys().chain(mirror_hours.keys()).copied().collect();
+        let mut answers = Answers::default();
+        let mut answer_hours: BTreeMap<u8, Answers> = BTreeMap::new();
+        for line in query_log.lines() {
+            let values: Vec<&str> = line.split('\t').collect();
+            let [time, _repository, interface, _name] = *values.as_slice() else {
+                continue;
+            };
+            let count: fn(&mut Answers) = match interface {
+                "cli" => |answers| answers.cli += 1,
+                "mcp" => |answers| answers.mcp += 1,
+                _ => continue,
+            };
+            if is_time(time) && time.starts_with(&day) {
+                let hour = answer_hours.entry(two_digits(time, 11)).or_default();
+                for answers in [&mut answers, hour] {
+                    count(answers);
+                    answers.total += 1;
+                }
+            }
+        }
+        for entry in entries.iter().filter(|entry| entry.cache == "mirror") {
+            let hour = answer_hours.entry(two_digits(entry.time, 11)).or_default();
+            for answers in [&mut answers, hour] {
+                answers.gh += 1;
+                answers.total += 1;
+            }
+        }
+        let all: BTreeSet<u8> = hours
+            .keys()
+            .chain(mirror_hours.keys())
+            .chain(answer_hours.keys())
+            .copied()
+            .collect();
         let hours = all
             .into_iter()
             .map(|hour| {
@@ -415,6 +465,7 @@ impl Report {
                     hour,
                     calls: Calls::of(entries),
                     mirror: mirror_hours.get(&hour).copied().unwrap_or_default(),
+                    answers: answer_hours.get(&hour).copied().unwrap_or_default(),
                     by_directory_and_agent: callers(entries),
                     by_call: call_counts(entries),
                     polls: polls(entries),
@@ -424,6 +475,7 @@ impl Report {
         Self {
             calls: Calls::of(&entries.iter().collect::<Vec<_>>()),
             mirror,
+            answers,
             not_mirrored: NotMirrored::of(&entries),
             hours,
             day,
@@ -591,6 +643,31 @@ impl Refreshes {
     }
 }
 
+/// The answers of the mirror against the cost of its refreshes; nothing when
+/// there is neither.
+fn write_balance(
+    f: &mut fmt::Formatter<'_>,
+    indent: &str,
+    answers: Answers,
+    cost: Refreshes,
+) -> fmt::Result {
+    let Answers {
+        gh,
+        cli,
+        mcp,
+        total,
+    } = answers;
+    if total == 0 && cost.refreshes == 0 {
+        return Ok(());
+    }
+    let plural = if total == 1 { "" } else { "s" };
+    writeln!(
+        f,
+        "{indent}mirror: {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp}) for REST calls {}, GraphQL points {}",
+        cost.rest_calls, cost.graphql_points
+    )
+}
+
 /// How often each key is there, the most frequent first.
 fn tally<K: Ord>(keys: impl Iterator<Item = K>, text: impl Fn(&K) -> String) -> Vec<(K, u64)> {
     let mut counts = BTreeMap::new();
@@ -731,6 +808,7 @@ impl fmt::Display for Report {
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
         }
+        write_balance(f, "", self.answers, self.mirror)?;
         write!(f, "{}", self.not_mirrored)?;
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
@@ -740,6 +818,7 @@ impl fmt::Display for Report {
             if hour.mirror.refreshes > 0 {
                 writeln!(f, "  {}", hour.mirror)?;
             }
+            write_balance(f, "  ", hour.answers, hour.mirror)?;
             if hour.calls.total == 0 {
                 continue;
             }
