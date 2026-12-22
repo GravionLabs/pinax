@@ -39,7 +39,7 @@ pinax config unset max-age
 pinax config path
 ```
 
-The keys are `max-age` (seconds), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
+The keys are `max-age` (seconds), `project-status` (`true`, the default, or `false`: whether a refresh reads the [Project Status](/refresh#project-status), which needs a token with the scope `read:project`), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
 
 The age a query accepts is `--max-age`, else `max-age` of the file, else 30 seconds. This also applies to the queries of the [MCP server](/mcp).
 

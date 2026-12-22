@@ -44,7 +44,8 @@
         "sub_issues",
         "sub_issues_total",
         "sub_issues_completed",
-        "blocked_by"
+        "blocked_by",
+        "project_items"
       ],
       "additionalProperties": false,
       "properties": {
@@ -141,6 +142,41 @@
           "items": {
             "$ref": "#/$defs/blocker"
           }
+        },
+        "project_items": {
+          "type": "array",
+          "description": "The Projects the issue is in, with their Status, by owner and number; empty in none and while the token cannot read them.",
+          "items": {
+            "$ref": "#/$defs/project_item"
+          }
+        }
+      }
+    },
+    "project_item": {
+      "type": "object",
+      "description": "The issue as an item of a GitHub Project.",
+      "required": [
+        "owner",
+        "number",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "The user or organization of the Project."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The number of the Project."
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The option of the field Status; `null` when none is set."
         }
       }
     },

@@ -24,9 +24,7 @@ pub struct Status {
     /// `None` when no refresh is in the cost log, which keeps 14 days.
     pub last_cost: Option<LoggedCost>,
     /// The token of the last refresh that read issues lacks the scope
-    /// `read:project`, so their Project Status is not known. Not part of the
-    /// JSON of `pinax status`.
-    #[serde(skip)]
+    /// `read:project`, so their Project Status is not known.
     pub project_scope_missing: bool,
 }
 

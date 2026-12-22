@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, process, thread};
 
 use pinax::{
-    Actor, Issue, IssueMilestone, IssueRef, Label, Mirror, ProjectItem, PullRequestStateFilter,
-    PullRequestsFilter, SearchFilter, State, StateFilter, SyncState,
+    Actor, Issue, IssueMilestone, IssueRef, IssuesFilter, Label, Mirror, ProjectItem,
+    PullRequestStateFilter, PullRequestsFilter, SearchFilter, State, StateFilter, SyncState,
 };
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -640,5 +640,33 @@ fn open_uses_the_state_directory_of_the_user() -> TestResult {
         .path()
         .join("pinax/github.com/gravionlabs/pinax/store.db");
     assert!(store.is_file(), "{}", store.display());
+    Ok(())
+}
+
+#[test]
+fn issues_with_a_status_filter_are_those_with_a_matching_item() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = open(root.path())?;
+    for (number, status) in [(1, Some("Todo")), (2, Some("Überfällig")), (3, None)] {
+        mirror.write_issue(&Issue {
+            project_items: vec![project_item("GravionLabs", 17, status)],
+            ..issue(number)
+        })?;
+    }
+    mirror.write_issue(&issue_without_projects(4))?;
+
+    let numbers = |status: &str| -> pinax::Result<Vec<u64>> {
+        let filter = IssuesFilter {
+            state: StateFilter::All,
+            status: Some(status.to_owned()),
+            limit: None,
+        };
+        let answer = mirror.issues(&filter)?;
+        Ok(answer.result.iter().map(|issue| issue.number).collect())
+    };
+    assert_eq!(numbers("tODO")?, [1]);
+    assert_eq!(numbers("überfällig")?, [2]);
+    assert_eq!(numbers("Done")?, Vec::<u64>::new());
+    assert_eq!(numbers("")?, Vec::<u64>::new());
     Ok(())
 }

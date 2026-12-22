@@ -48,6 +48,9 @@ enum Verb {
         /// At most this many, the most recently updated [default: all]
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        /// Only issues with this Project Status, in any case and any Project
+        #[arg(long, value_name = "NAME")]
+        status: Option<String>,
         #[command(flatten)]
         query: Query,
     },
@@ -584,13 +587,9 @@ fn milestones(query: &Query) -> Result<String, Failure> {
     })
 }
 
-/// `list` with its state and limit.
-fn list(query: &Query, state: ListState, limit: Option<usize>) -> Result<String, Failure> {
-    let filter = IssuesFilter {
-        state: state.into(),
-        limit,
-    };
-    let answer = asked(query, "list", |mirror| Ok(mirror.issues(&filter)?))?;
+/// `list` with its filter.
+fn list(query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
+    let answer = asked(query, "list", |mirror| Ok(mirror.issues(filter)?))?;
     render(query.target.json, &answer, || listed(&answer.result))
 }
 
@@ -1141,8 +1140,16 @@ fn answer(command: Verb) -> Result<String, Failure> {
         Verb::List {
             state,
             limit,
+            status,
             query,
-        } => list(&query, state, limit),
+        } => list(
+            &query,
+            &IssuesFilter {
+                state: state.into(),
+                status,
+                limit,
+            },
+        ),
         Verb::Ready {
             labeled_ready,
             milestone,
@@ -1333,9 +1340,26 @@ fn closing(pull_requests: &[pinax::ClosingPullRequest]) -> String {
 fn listed(issues: &[ListedIssue]) -> String {
     let mut text = String::new();
     for issue in issues {
-        summary(&mut text, issue.number, issue.state, &issue.title);
+        let mut title = issue.title.clone();
+        if !issue.project_items.is_empty() {
+            // Writing to a String cannot fail.
+            let _ = write!(title, "  ({})", statuses(&issue.project_items));
+        }
+        summary(&mut text, issue.number, issue.state, &title);
     }
     text
+}
+
+/// `owner/17: Todo, owner/18: -`, `-` for an item without a Status.
+fn statuses(items: &[pinax::ProjectItem]) -> String {
+    let names: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let status = item.status.as_deref().unwrap_or("-");
+            format!("{}/{}: {status}", item.owner, item.number)
+        })
+        .collect();
+    names.join(", ")
 }
 
 /// The line of one issue in a list.
@@ -1414,10 +1438,14 @@ fn detail(detail: &IssueDetail) -> String {
                     .collect::<Vec<_>>()
             )
         ),
-        String::new(),
     ] {
         line(&mut text, &row);
     }
+    if !issue.project_items.is_empty() {
+        let row = format!("project status: {}", statuses(&issue.project_items));
+        line(&mut text, &row);
+    }
+    line(&mut text, "");
     for row in issue.body.lines() {
         line(&mut text, row);
     }
