@@ -20,11 +20,11 @@ const DAY: &str = "2026-12-19";
 const EXPECTED: &str =
     "2026-12-19 (UTC): 8 calls: REST 3, GraphQL 4, other 1; cache: hit 1, miss 1, pass 1
 estimated quota: REST core 2, GraphQL points 4 (at least), search 0
-saved: 1 calls (cache hit 1, mirror 0)
+saved: 1 calls (cache hit 1, mirror 0, revalidated 0)
 
 07:00 UTC: 7 calls: REST 3, GraphQL 4, other 0; cache: hit 1, miss 1, pass 1
   estimated quota: REST core 2, GraphQL points 4 (at least), search 0
-  saved: 1 calls (cache hit 1, mirror 0)
+  saved: 1 calls (cache hit 1, mirror 0, revalidated 0)
   by directory and agent:
      5  /w/a  claude
      2  /w/b  - (zsh > node)
@@ -39,7 +39,7 @@ saved: 1 calls (cache hit 1, mirror 0)
 
 09:00 UTC: 1 call: REST 0, GraphQL 0, other 1
   estimated quota: REST core 0, GraphQL points 0 (at least), search 0
-  saved: 0 calls (cache hit 0, mirror 0)
+  saved: 0 calls (cache hit 0, mirror 0, revalidated 0)
   by directory and agent:
      1  /w/b  - (zsh > node)
   by call:
@@ -202,11 +202,11 @@ fn agentless_rows_name_their_processes_in_text_and_json() -> TestResult {
         state.text(DAY)?,
         "2026-12-19 (UTC): 4 calls: REST 4, GraphQL 0, other 0
 estimated quota: REST core 4, GraphQL points 0 (at least), search 0
-saved: 0 calls (cache hit 0, mirror 0)
+saved: 0 calls (cache hit 0, mirror 0, revalidated 0)
 
 07:00 UTC: 4 calls: REST 4, GraphQL 0, other 0
   estimated quota: REST core 4, GraphQL points 0 (at least), search 0
-  saved: 0 calls (cache hit 0, mirror 0)
+  saved: 0 calls (cache hit 0, mirror 0, revalidated 0)
   by directory and agent:
      1  /w/a  - (launchd > node)
      1  /w/a  - (zsh)
@@ -268,7 +268,7 @@ fn calls_answered_from_the_mirror_are_counted_as_mirror() -> TestResult {
     validate(&report, &schema, &schema, "$")?;
     assert_eq!(
         report["calls"]["cache"],
-        json!({"hit": 0, "miss": 0, "pass": 1, "mirror": 2})
+        json!({"hit": 0, "miss": 0, "pass": 1, "mirror": 2, "revalidated": 0})
     );
     Ok(())
 }
@@ -309,7 +309,7 @@ fn estimates_the_quota_per_resource_and_the_calls_saved() -> TestResult {
         text.starts_with(
             "2026-12-19 (UTC): 12 calls: REST 6, GraphQL 4, other 2; cache: hit 3, miss 2, pass 4, mirror 2
 estimated quota: REST core 2, GraphQL points 2 (at least), search 2
-saved: 5 calls (cache hit 3, mirror 2)
+saved: 5 calls (cache hit 3, mirror 2, revalidated 0)
 
 07:00 UTC: 10 calls"
         ),
@@ -319,7 +319,7 @@ saved: 5 calls (cache hit 3, mirror 2)
         text.contains(
             "08:00 UTC: 2 calls: REST 0, GraphQL 1, other 1; cache: hit 0, miss 0, pass 0, mirror 1
   estimated quota: REST core 0, GraphQL points 0 (at least), search 0
-  saved: 1 calls (cache hit 0, mirror 1)
+  saved: 1 calls (cache hit 0, mirror 1, revalidated 0)
 "
         ),
         "{text}"
@@ -334,7 +334,7 @@ saved: 5 calls (cache hit 3, mirror 2)
     );
     assert_eq!(
         report["calls"]["saved"],
-        json!({"calls": 5, "cache_hit": 3, "mirror": 2})
+        json!({"calls": 5, "cache_hit": 3, "mirror": 2, "revalidated": 0})
     );
     assert_eq!(
         report["hours"][0]["calls"]["quota"],
@@ -342,7 +342,56 @@ saved: 5 calls (cache hit 3, mirror 2)
     );
     assert_eq!(
         report["hours"][1]["calls"]["saved"],
-        json!({"calls": 1, "cache_hit": 0, "mirror": 1})
+        json!({"calls": 1, "cache_hit": 0, "mirror": 1, "revalidated": 0})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_revalidated_call_costs_nothing_and_is_saved() -> TestResult {
+    let state = State::new("revalidated")?;
+    let log = [
+        ("07:00:00", "api repos/o/r/pulls", "revalidated"),
+        ("07:01:00", "api repos/o/r/pulls", "revalidated"),
+        ("07:02:00", "api repos/o/r/pulls", "pass"),
+    ]
+    .map(|(time, call, cache)| {
+        line(
+            &format!("{DAY}T{time}Z"),
+            "/w/a",
+            "claude",
+            "GET",
+            call,
+            cache,
+        )
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.starts_with(
+            "2026-12-19 (UTC): 3 calls: REST 3, GraphQL 0, other 0; cache: hit 0, miss 0, pass 1, revalidated 2
+estimated quota: REST core 1, GraphQL points 0 (at least), search 0
+saved: 2 calls (cache hit 0, mirror 0, revalidated 2)
+"
+        ),
+        "{text}"
+    );
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["calls"]["cache"],
+        json!({"hit": 0, "miss": 0, "pass": 1, "mirror": 0, "revalidated": 2})
+    );
+    assert_eq!(
+        report["calls"]["quota"],
+        json!({"rest_requests": 1, "graphql_points": 0, "search_requests": 0})
+    );
+    assert_eq!(
+        report["calls"]["saved"],
+        json!({"calls": 2, "cache_hit": 0, "mirror": 0, "revalidated": 2})
     );
     Ok(())
 }
@@ -364,13 +413,13 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
     fs::write(state.refreshes(DAY), REFRESH_LOG)?;
     let expected = EXPECTED
         .replacen(
-            "mirror 0)\n\n07:00",
-            "mirror 0)\nmirror refreshes: 3, REST calls 7, GraphQL points 6\n\n07:00",
+            "revalidated 0)\n\n07:00",
+            "revalidated 0)\nmirror refreshes: 3, REST calls 7, GraphQL points 6\n\n07:00",
             1,
         )
         .replacen(
-            "mirror 0)\n  by directory",
-            "mirror 0)\n  mirror refreshes: 2, REST calls 4, GraphQL points 1\n  by directory",
+            "revalidated 0)\n  by directory",
+            "revalidated 0)\n  mirror refreshes: 2, REST calls 4, GraphQL points 1\n  by directory",
             1,
         )
         + "
@@ -406,9 +455,9 @@ fn json_holds_the_numbers_and_matches_the_schema() -> TestResult {
     assert_eq!(
         report["calls"],
         json!({"total": 8, "rest": 3, "graphql": 4, "other": 1,
-               "cache": {"hit": 1, "miss": 1, "pass": 1, "mirror": 0},
+               "cache": {"hit": 1, "miss": 1, "pass": 1, "mirror": 0, "revalidated": 0},
                "quota": {"rest_requests": 2, "graphql_points": 4, "search_requests": 0},
-               "saved": {"calls": 1, "cache_hit": 1, "mirror": 0}})
+               "saved": {"calls": 1, "cache_hit": 1, "mirror": 0, "revalidated": 0}})
     );
     assert_eq!(
         report["mirror"],

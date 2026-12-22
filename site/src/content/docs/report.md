@@ -11,7 +11,7 @@ The report reads two logs: the call log of the [gh wrapper](/gh-wrapper#log) and
 
 Per UTC hour it shows:
 
-- the `gh` calls split into REST, GraphQL and other, and by cache result (`hit`, `miss`, `pass`, `mirror`)
+- the `gh` calls split into REST, GraphQL and other, and by cache result (`hit`, `miss`, `pass`, `mirror`, `revalidated`)
 - the calls per working directory and agent; a call without an agent names the process that ran it, as `(grandparent > parent)` (`(parent)` when the grandparent is not known), and `--json` carries `parent` and `grandparent` on such rows
 - the calls per command or route
 - the polls: the same call from the same directory more than once, with the shortest gap between two
@@ -22,15 +22,15 @@ Under the calls of the day and of each hour the report adds two lines, also in `
 
 ```text
 estimated quota: REST core 2, GraphQL points 4 (at least), search 1
-saved: 3 calls (cache hit 2, mirror 1)
+saved: 3 calls (cache hit 2, mirror 1, revalidated 0)
 ```
 
 The numbers come from the call log, not from GitHub, so they are estimates:
 
-- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` costs 0. Search calls are not in it.
+- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. Search calls are not in it.
 - **GraphQL points**: 1 per GraphQL call, a floor. GitHub charges by the size of the query, and the log does not know it, so the real cost is higher or equal. A call served from the cache (`hit`) or the mirror costs 0.
-- **search**: calls of `api search/…` and `gh search`, which GitHub counts against a separate limit; a `hit` costs 0.
-- **saved**: the calls answered without asking GitHub, the cache `hit`s and the calls answered from the `mirror`.
+- **search**: calls of `api search/…` and `gh search`, which GitHub counts against a separate limit; a `hit` or `revalidated` costs 0.
+- **saved**: the calls that cost no quota: the cache `hit`s, the calls answered from the `mirror` and the `revalidated` ones, which [asked GitHub and got a `304`](/gh-wrapper#conditional-reads-of-the-caller).
 
 The refreshes of the mirror are the exception: their REST calls and GraphQL points are the real cost, as the refresh logs them.
 

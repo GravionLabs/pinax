@@ -236,6 +236,34 @@ fn a_304_prints_the_stored_answer_and_logs_hit() -> Outcome {
 }
 
 #[test]
+fn a_conditional_read_passes_through_and_logs_its_status() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    // What the fake `gh` prints when nobody is between.
+    let direct = |args: &[&str]| {
+        sandbox
+            .command(sandbox.root.join("fake").join(GH))
+            .args(args)
+            .output()
+    };
+    for (condition, outcome, code) in [
+        ("If-None-Match: W/\"e1\"", "revalidated", 1),
+        ("If-None-Match: W/\"old\"", "pass", 0),
+    ] {
+        let args = ["api", "repos/o/r/milestones", "-i", "-H", condition];
+        let expected = direct(&args)?;
+        let output = sandbox.gh(&args, &[])?;
+        assert_eq!(output.stdout, expected.stdout, "{outcome}");
+        assert_eq!(output.stderr, expected.stderr, "{outcome}");
+        assert_eq!(output.status.code(), Some(code), "{outcome}");
+        assert_eq!(expected.status.code(), Some(code), "{outcome}");
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    assert_eq!(sandbox.log().len(), 2);
+    assert!(sandbox.cache_files().is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_200_with_a_new_etag_replaces_the_stored_answer() -> Outcome {
     let sandbox = Sandbox::new()?;
     let token = [("GH_TOKEN", "ghp_change")];

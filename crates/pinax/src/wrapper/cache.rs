@@ -308,6 +308,15 @@ struct Response<'a> {
     body: &'a [u8],
 }
 
+/// The status of `HTTP/x.y <code> …`.
+pub(super) fn status_of_line(line: &[u8]) -> Option<u16> {
+    let mut words = std::str::from_utf8(line).ok()?.trim_end().split(' ');
+    if !words.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    words.next()?.parse().ok()
+}
+
 /// The output of `gh api -i`: a status line, headers, an empty line, the body.
 fn parse_include(output: &[u8]) -> Option<Response<'_>> {
     let end = output.windows(4).position(|window| window == b"\r\n\r\n")?;
@@ -315,11 +324,7 @@ fn parse_include(output: &[u8]) -> Option<Response<'_>> {
     let mut lines = head
         .split(|byte| *byte == b'\n')
         .map(|line| std::str::from_utf8(line).map_or("", str::trim_end));
-    let mut status = lines.next()?.split(' ');
-    if !status.next()?.starts_with("HTTP/") {
-        return None;
-    }
-    let status = status.next()?.parse().ok()?;
+    let status = status_of_line(lines.next()?.as_bytes())?;
     let etag = lines
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
