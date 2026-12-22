@@ -516,6 +516,135 @@ fn day_before_today(ago: u64) -> Result<String, Box<dyn Error>> {
 }
 
 #[test]
+fn lines_of_9_10_and_11_columns_are_all_counted() -> TestResult {
+    let state = State::new("columns")?;
+    let read = |second: &str, cache: &str| {
+        let time = format!("2026-12-19T07:00:{second}Z");
+        line(&time, "/w/a", "claude", "-", "pr view", cache)
+    };
+    let lines = [
+        read("00", ""),
+        read("01", "mirror"),
+        format!("{}\tfield:files", read("02", "pass")),
+    ];
+    fs::write(state.calls("2026-12-19"), lines.join("\n") + "\n")?;
+
+    let report = state.json("2026-12-19")?;
+
+    assert_eq!(report["calls"]["total"], 3);
+    assert_eq!(report["calls"]["cache"]["mirror"], 1);
+    assert_eq!(report["calls"]["cache"]["pass"], 1);
+    Ok(())
+}
+
+/// Reads the mirror did not answer, one for each reason, and a call without one.
+fn passed_log() -> String {
+    [
+        (7, "no-json"),
+        (7, "no-store:o/b"),
+        (7, "no-store:o/c"),
+        (7, "tty"),
+        (7, "field:comments"),
+        (8, "no-store:o/a"),
+        (8, "no-store:o/c"),
+        (8, "no-json"),
+        (8, ""),
+    ]
+    .map(|(hour, reason)| {
+        let time = format!("{DAY}T{hour:02}:00:00Z");
+        let line = line(&time, "/w/a", "claude", "-", "issue view", "pass");
+        if reason.is_empty() {
+            line
+        } else {
+            format!("{line}\t{reason}")
+        }
+    })
+    .join("\n")
+}
+
+#[test]
+fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
+    let state = State::new("reasons")?;
+    fs::write(state.calls(DAY), passed_log())?;
+    fs::write(state.refreshes(DAY), REFRESH_LOG)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "mirror refreshes: 3, REST calls 7, GraphQL points 6
+not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
+without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one)
+
+07:00 UTC"
+        ),
+        "{text}"
+    );
+    // Only under the totals of the day.
+    assert_eq!(text.matches("not from the mirror").count(), 1, "{text}");
+    assert_eq!(text.matches("without a mirror").count(), 1, "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_mirrored"],
+        json!({
+            "calls": 8,
+            "reasons": [
+                {"reason": "no-store", "calls": 4},
+                {"reason": "no-json", "calls": 2},
+                {"reason": "field:comments", "calls": 1},
+                {"reason": "tty", "calls": 1}
+            ],
+            "without_mirror": [
+                {"repo": "o/c", "calls": 2},
+                {"repo": "o/a", "calls": 1},
+                {"repo": "o/b", "calls": 1}
+            ]
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn reasons_without_a_missing_mirror_print_one_line() -> TestResult {
+    let state = State::new("one-reason")?;
+    let read = line(
+        "2026-12-19T07:00:00Z",
+        "/w/a",
+        "claude",
+        "-",
+        "pr view",
+        "pass",
+    );
+    fs::write(state.calls(DAY), format!("{read}\ttty\n"))?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains("\nnot from the mirror: 1 call: tty 1\n\n07:00 UTC"),
+        "{text}"
+    );
+    assert!(!text.contains("without a mirror"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_log_without_reasons_has_empty_lists() -> TestResult {
+    let state = State::new("no-reasons")?;
+    fs::write(state.calls(DAY), call_log())?;
+
+    assert_eq!(state.text(DAY)?, EXPECTED);
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_mirrored"],
+        json!({"calls": 0, "reasons": [], "without_mirror": []})
+    );
+    Ok(())
+}
+
+#[test]
 fn removes_log_files_older_than_14_days_and_keeps_the_others() -> TestResult {
     let state = State::new("prune")?;
     for ago in [20, 15, 14, 3] {

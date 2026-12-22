@@ -16,6 +16,17 @@ Per UTC hour it shows:
 - the calls per command or route
 - the polls: the same call from the same directory more than once, with the shortest gap between two
 
+## Reads not answered from the mirror
+
+Under the totals of the day, not of each hour, the report says why `gh issue view|list` and `gh pr view|list` calls were not answered from the mirror, and names the repositories that have no copy:
+
+```text
+not from the mirror: 104 calls: no-store 41, no-json 30, field:comments 21, tty 12
+without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --repo <owner/repo> creates one)
+```
+
+The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the second. A day without reasons has neither line. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`) and `without_mirror` (`repo`, `calls`), with empty lists on such a day.
+
 ## Estimated quota
 
 Under the calls of the day and of each hour the report adds two lines, also in `--json` as `calls.quota` and `calls.saved`:

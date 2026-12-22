@@ -90,6 +90,25 @@ A caller with its own `ETag` cache sends `gh api <route> -i -H 'If-None-Match: �
 
 The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass`, `mirror` or `revalidated`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
 
+A `gh issue view`, `issue list`, `pr view` or `pr list` call that the mirror does not answer has an 11th column with one reason:
+
+| Reason | The call reached `gh` because |
+|---|---|
+| `off` | `GITHUB_QUOTA_CACHE=off` |
+| `tty` | the output goes to a terminal |
+| `no-json` | it has no `--json` |
+| `no-store:<owner>/<repo>` | the repository has no copy |
+| `field:<name>` | the copy does not serve this field, the first such one |
+| `flag:<name>` | this flag, or its value, is not supported, the first such one |
+| `missing` | the issue or pull request is not in the copy |
+| `detail` | the copy lacks a detail `gh` prints |
+| `refresh` | the refresh of the copy failed |
+| `other` | anything else |
+
+A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. No value of a flag is logged. Every other call has 10 columns.
+
+A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns.
+
 ## Writes mark the mirror stale
 
 When a call that writes issues or pull requests succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:

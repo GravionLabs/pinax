@@ -62,6 +62,7 @@ pub struct Report {
     pub day: String,
     pub calls: Calls,
     pub mirror: Refreshes,
+    pub not_mirrored: NotMirrored,
     /// The hours with a call or a refresh, in order.
     pub hours: Vec<Hour>,
 }
@@ -117,6 +118,31 @@ pub struct Refreshes {
     pub refreshes: u64,
     pub rest_calls: u64,
     pub graphql_points: u64,
+}
+
+/// The reads of the day that the call log gives a reason for: why the mirror
+/// did not answer them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotMirrored {
+    pub calls: u64,
+    /// The most frequent first, then by name.
+    pub reasons: Vec<ReasonCount>,
+    /// The repositories without a copy, the most frequent first, then by name.
+    pub without_mirror: Vec<RepoCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReasonCount {
+    /// As in the log, `no-store` without its repository.
+    pub reason: String,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoCount {
+    /// `<owner>/<repo>`.
+    pub repo: String,
+    pub calls: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -229,19 +255,21 @@ struct Entry<'a> {
     agent: &'a str,
     call: &'a str,
     cache: &'a str,
+    /// Why the mirror did not answer the read, when the line says so.
+    reason: Option<&'a str>,
 }
 
 impl<'a> Entry<'a> {
-    /// The columns of the log; older lines lack the last one, `cache`.
+    /// The columns of the log; older lines lack `cache`, and only a read the
+    /// mirror did not answer has the reason behind it.
     fn parse(line: &'a str) -> Option<Self> {
         let values: Vec<&str> = line.split('\t').collect();
-        let (time, parent, grandparent, cwd, agent, call, cache) = match *values.as_slice() {
-            [time, parent, grandparent, cwd, _, agent, _, _, call] => {
-                (time, parent, grandparent, cwd, agent, call, EMPTY)
-            }
-            [time, parent, grandparent, cwd, _, agent, _, _, call, cache] => {
-                (time, parent, grandparent, cwd, agent, call, cache)
-            }
+        let (&[time, parent, grandparent, cwd, _, agent, _, _, call], rest) =
+            values.split_first_chunk()?;
+        let (cache, reason) = match *rest {
+            [] => (EMPTY, None),
+            [cache] => (cache, None),
+            [cache, reason] => (cache, Some(reason)),
             _ => return None,
         };
         is_time(time).then_some(Self {
@@ -252,6 +280,7 @@ impl<'a> Entry<'a> {
             agent,
             call,
             cache,
+            reason,
         })
     }
 
@@ -395,6 +424,7 @@ impl Report {
         Self {
             calls: Calls::of(&entries.iter().collect::<Vec<_>>()),
             mirror,
+            not_mirrored: NotMirrored::of(&entries),
             hours,
             day,
         }
@@ -448,6 +478,73 @@ impl Calls {
             revalidated: calls.cache.revalidated,
         };
         calls
+    }
+}
+
+impl NotMirrored {
+    fn of(entries: &[Entry]) -> Self {
+        let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry.reason).collect();
+        let kinds = reasons.iter().map(|reason| {
+            if reason.starts_with("no-store:") {
+                "no-store"
+            } else {
+                reason
+            }
+        });
+        let repositories = reasons
+            .iter()
+            .filter_map(|reason| reason.strip_prefix("no-store:"));
+        Self {
+            calls: reasons.len() as u64,
+            reasons: tally(kinds, |reason| (*reason).to_owned())
+                .into_iter()
+                .map(|(reason, calls)| ReasonCount {
+                    reason: reason.to_owned(),
+                    calls,
+                })
+                .collect(),
+            without_mirror: tally(repositories, |repo| (*repo).to_owned())
+                .into_iter()
+                .map(|(repo, calls)| RepoCount {
+                    repo: repo.to_owned(),
+                    calls,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The lines under the totals of the day, none without a reason.
+impl fmt::Display for NotMirrored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.calls == 0 {
+            return Ok(());
+        }
+        let plural = if self.calls == 1 { "" } else { "s" };
+        let reasons: Vec<String> = self
+            .reasons
+            .iter()
+            .map(|count| format!("{} {}", count.reason, count.calls))
+            .collect();
+        writeln!(
+            f,
+            "not from the mirror: {} call{plural}: {}",
+            self.calls,
+            reasons.join(", ")
+        )?;
+        if self.without_mirror.is_empty() {
+            return Ok(());
+        }
+        let repositories: Vec<String> = self
+            .without_mirror
+            .iter()
+            .map(|count| format!("{} {}", count.repo, count.calls))
+            .collect();
+        writeln!(
+            f,
+            "without a mirror: {} (pinax refresh --repo <owner/repo> creates one)",
+            repositories.join(", ")
+        )
     }
 }
 
@@ -634,6 +731,7 @@ impl fmt::Display for Report {
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
         }
+        write!(f, "{}", self.not_mirrored)?;
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
             if hour.calls.total > 0 {
