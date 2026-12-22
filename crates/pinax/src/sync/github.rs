@@ -16,7 +16,7 @@ use super::account::{Api, Token};
 use super::{Cost, Error, Result};
 use crate::store::{
     Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
-    PullRequest, PullRequestState, State,
+    PullRequest, PullRequestState, RepositoryInfo, State,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +29,8 @@ const ASSIGNEE: &str = "__typename id login name";
 /// Every kind of author is a node; only a user has a name.
 const AUTHOR: &str = "__typename login ... on Node { id } ... on User { name }";
 const LINK: &str = "number repository { name owner { login } }";
+/// What `gh repo view` prints of the repository itself; it adds no points.
+const REPOSITORY: &str = "id name nameWithOwner url owner { id login } defaultBranchRef { name }";
 /// The connections of an issue and the fields of their nodes.
 const CONNECTIONS: [(&str, &str); 4] = [
     ("labels", LABEL),
@@ -64,6 +66,14 @@ pub(super) enum Page {
         etag: Option<String>,
         next: Option<String>,
     },
+}
+
+/// The answer to [`Client::all_issues`].
+pub(super) struct AllIssues {
+    pub(super) issues: Vec<Issue>,
+    /// The newest `updatedAt` of an issue; `None` without one.
+    pub(super) newest: Option<String>,
+    pub(super) repository: Option<RepositoryInfo>,
 }
 
 pub(super) struct Client<'a> {
@@ -253,12 +263,14 @@ impl<'a> Client<'a> {
         Ok((data, errors))
     }
 
-    /// All issues with their links, and the newest `updatedAt` at the start.
-    pub(super) fn all_issues(&mut self) -> Result<(Vec<Issue>, Option<String>)> {
+    /// All issues with their links, and the newest `updatedAt` and the
+    /// repository at the start.
+    pub(super) fn all_issues(&mut self) -> Result<AllIssues> {
         let query = format!(
             "query($owner: String!, $repo: String!, $after: String) {{
               rateLimit {{ cost }}
               repository(owner: $owner, name: $repo) {{
+                {REPOSITORY}
                 newest: issues(first: 1, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
                   nodes {{ updatedAt }}
                 }}
@@ -271,11 +283,14 @@ impl<'a> Client<'a> {
             issue_fields()
         );
         let mut issues = Vec::new();
-        let mut newest = None;
+        let (mut newest, mut info) = (None, None);
         let mut after: Option<String> = None;
         loop {
             let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
-            let (data, errors) = self.graphql(&query, &variables)?;
+            let (data, mut errors) = self.graphql(&query, &variables)?;
+            // A token without `Contents: read` cannot read the default branch
+            // of a private repository; the issues are complete all the same.
+            errors.retain(|error| !is_repository_field(error));
             if !errors.is_empty() {
                 return Err(graphql_error(&errors));
             }
@@ -284,13 +299,18 @@ impl<'a> Client<'a> {
                 newest = repository["newest"]["nodes"][0]["updatedAt"]
                     .as_str()
                     .map(str::to_owned);
+                info = repository_info(repository);
             }
             for node in nodes(&repository["issues"])? {
                 issues.push(self.issue(node)?);
             }
             after = next_cursor(&repository["issues"]);
             if after.is_none() {
-                return Ok((issues, newest));
+                return Ok(AllIssues {
+                    issues,
+                    newest,
+                    repository: info,
+                });
             }
         }
     }
@@ -691,6 +711,28 @@ fn issue_milestone(node: &Value) -> Option<IssueMilestone> {
         title: text(node, "title")?,
         description: text(node, "description"),
         due_on: text(node, "dueOn"),
+    })
+}
+
+/// Whether a GraphQL error is about a field of [`REPOSITORY`] only.
+fn is_repository_field(error: &Value) -> bool {
+    error["path"][0] == "repository"
+        && error["path"][1]
+            .as_str()
+            .is_some_and(|field| REPOSITORY.split_whitespace().any(|word| word == field))
+}
+
+/// The fields of [`REPOSITORY`]; `None` when one other than the default branch
+/// is missing.
+fn repository_info(node: &Value) -> Option<RepositoryInfo> {
+    Some(RepositoryInfo {
+        id: text(node, "id")?,
+        name: text(node, "name")?,
+        name_with_owner: text(node, "nameWithOwner")?,
+        url: text(node, "url")?,
+        owner_id: text(&node["owner"], "id")?,
+        owner_login: text(&node["owner"], "login")?,
+        default_branch: text(&node["defaultBranchRef"], "name"),
     })
 }
 

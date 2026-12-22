@@ -1,13 +1,14 @@
 //! Answers `gh issue view <n> --json <fields>`, `gh issue list --json
-//! <fields>`, `gh pr view [<n>|<branch>] --json <fields>` and `gh pr list --json
-//! <fields>` from the mirror, so the most frequent reads cost no quota. The
-//! store is refreshed by `max-age` first, as the queries of the CLI do.
+//! <fields>`, `gh pr view [<n>|<branch>] --json <fields>`, `gh pr list --json
+//! <fields>` and `gh repo view [<owner/repo>] --json <fields>` from the mirror, so
+//! the most frequent reads cost no quota. The store is refreshed by `max-age`
+//! first, as the queries of the CLI do.
 //!
 //! Only output that is exactly that of `gh` is printed: the fields of
-//! [`FIELDS`] and [`PULL_FIELDS`], with the keys and values as `gh` prints
-//! them. Any other field or flag, an issue or pull request missing from the
-//! store, a detail the store lacks or a failed refresh gives no answer here,
-//! and the caller runs the real `gh`.
+//! [`FIELDS`], [`PULL_FIELDS`] and [`REPOSITORY_FIELDS`], with the keys and
+//! values as `gh` prints them. Any other field or flag, an issue or pull
+//! request missing from the store, a detail the store lacks or a failed refresh
+//! gives no answer here, and the caller runs the real `gh`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -17,7 +18,7 @@ use std::time::SystemTime;
 
 use super::{Gh, cache, stale};
 use crate::store::{self, Actor, Issue, Label, Mirror, PullRequest, PullRequestState, State};
-use crate::store::{MilestoneInfo, Snapshot};
+use crate::store::{MilestoneInfo, RepositoryInfo, Snapshot};
 use crate::sync::{Api, Environment, Token, gh_token_of};
 
 /// The fields of `gh issue view --json` the store holds.
@@ -59,7 +60,18 @@ const PULL_FIELDS: [&str; 16] = [
     "closingIssuesReferences",
 ];
 
-/// A `gh issue view|list` or `gh pr view|list` call the mirror can answer.
+/// The fields of `gh repo view --json` the store holds.
+const REPOSITORY_FIELDS: [&str; 6] = [
+    "id",
+    "name",
+    "nameWithOwner",
+    "url",
+    "owner",
+    "defaultBranchRef",
+];
+
+/// A `gh issue view|list`, `gh pr view|list` or `gh repo view` call the mirror can
+/// answer.
 #[derive(Debug, PartialEq, Eq)]
 struct Call<'a> {
     target: Target<'a>,
@@ -74,6 +86,8 @@ enum Target<'a> {
     List(List<'a>),
     PullView(Selector<'a>),
     PullList(PullList<'a>),
+    /// The repository named; `None`: the one of the git remote.
+    Repository(Option<&'a str>),
 }
 
 /// The pull request a `gh pr` call names.
@@ -137,6 +151,7 @@ const DEFAULT_LIMIT: usize = 30;
 fn parse<'a>(args: &[&'a str]) -> Option<Call<'a>> {
     match args {
         ["pr", ..] => parse_pull(args),
+        ["repo", ..] => parse_repository(args),
         _ => parse_issue(args),
     }
 }
@@ -344,6 +359,51 @@ fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
     })
 }
 
+/// The call, when it is `gh repo view [[<host>/]<owner>/<repo>] --json <fields>`
+/// with at most `--jq` beside, each once, and every field one of
+/// [`REPOSITORY_FIELDS`]. The command has no `-R`; a URL and a name without its
+/// owner are left to `gh`.
+fn parse_repository<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+    let ["repo", "view", rest @ ..] = args else {
+        return None;
+    };
+    let (mut named, mut fields, mut jq) = (None, None, None);
+    let mut rest = rest.iter().copied();
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with('-') {
+            if !arg.contains('/') || arg.contains(':') {
+                return None;
+            }
+            once(&mut named, arg)?;
+            continue;
+        }
+        let (name, attached) = split_flag(arg)?;
+        let slot = match name {
+            "--json" => &mut fields,
+            "-q" | "--jq" => &mut jq,
+            _ => return None,
+        };
+        let value = match attached {
+            Some(value) => value,
+            None => rest.next()?,
+        };
+        once(slot, value)?;
+    }
+    let fields: Vec<&str> = fields?.split(',').collect();
+    if !fields.iter().all(|field| REPOSITORY_FIELDS.contains(field)) {
+        return None;
+    }
+    Some(Call {
+        target: Target::Repository(named),
+        repo: None,
+        fields,
+        jq: match jq {
+            Some("") => return None,
+            jq => jq,
+        },
+    })
+}
+
 /// A number or `#<n>`, else a branch name; a URL and `<owner>:<branch>` are
 /// left to `gh`.
 pub(super) fn selector_of(word: &str) -> Option<Selector<'_>> {
@@ -404,7 +464,10 @@ pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) 
         Target::PullView(Selector::Current) => Some(current_branch()?),
         _ => None,
     };
-    let (host, owner, repo) = stale::repository(call.repo)?;
+    let (host, owner, repo) = match call.target {
+        Target::Repository(named) => stale::viewed_repository(named)?,
+        _ => stale::repository(call.repo)?,
+    };
     let root = store::state_directory().ok()?;
     if !Mirror::exists_in(&root, &host, &owner, &repo) {
         return None;
@@ -414,6 +477,9 @@ pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) 
     mirror.refresh_by_age_in(&environment, None, None).ok()?;
     let wants_url = call.fields.contains(&"url");
     let json = match call.target {
+        Target::Repository(_) => {
+            render_repository(&mirror.repository().ok()??, &call.fields)? + "\n"
+        }
         Target::PullView(selector) => {
             let pulls = stored_pull_requests(&mirror)?;
             let selector = match (&selector, &current) {
@@ -776,6 +842,32 @@ fn render_pull(pull: &PullRequest, fields: &[&str]) -> Option<String> {
     Some(format!("{{{}}}", members.join(",")))
 }
 
+/// The JSON object `gh repo view --json <fields>` prints for the repository,
+/// without the new line: the keys sorted. `None` when the store lacks a detail
+/// of a field.
+fn render_repository(repository: &RepositoryInfo, fields: &[&str]) -> Option<String> {
+    let mut values = BTreeMap::new();
+    for &field in fields {
+        let value = match field {
+            "id" => string(&repository.id),
+            "name" => string(&repository.name),
+            "nameWithOwner" => string(&repository.name_with_owner),
+            "url" => string(&repository.url),
+            "owner" => object(&[
+                ("id", string(&repository.owner_id)),
+                ("login", string(&repository.owner_login)),
+            ]),
+            "defaultBranchRef" => {
+                object(&[("name", string(repository.default_branch.as_deref()?))])
+            }
+            _ => return None,
+        };
+        values.insert(field, value);
+    }
+    let members: Vec<(&str, String)> = values.into_iter().collect();
+    Some(object(&members))
+}
+
 /// Whether one of `names` is `wanted` in another case.
 fn differs_in_case<'a>(wanted: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
     names.any(|name| name != wanted && name.eq_ignore_ascii_case(wanted))
@@ -1048,6 +1140,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_repository_view_takes_known_fields_jq_and_a_name_with_its_owner() {
+        let view = |named: Option<&'static str>, jq: Option<&'static str>| {
+            Some(Call {
+                target: Target::Repository(named),
+                repo: None,
+                fields: vec!["nameWithOwner", "owner"],
+                jq,
+            })
+        };
+        for (args, expected) in [
+            (&["--json", "nameWithOwner,owner"][..], view(None, None)),
+            (
+                &["O/r", "--json=nameWithOwner,owner", "-q", ".url"],
+                view(Some("O/r"), Some(".url")),
+            ),
+            (
+                &["--json", "nameWithOwner,owner", "--jq=.x", "ghe.dev/o/r"],
+                view(Some("ghe.dev/o/r"), Some(".x")),
+            ),
+        ] {
+            let args = [&["repo", "view"], args].concat();
+            assert_eq!(parse(&args), expected, "{args:?}");
+        }
+        for args in [
+            &["view"][..],
+            &["view", "o/r"],
+            &["view", "--json"],
+            &["view", "--json", ""],
+            &["view", "--json", "name,description"],
+            &["view", "--json", "isPrivate"],
+            &["view", "--json", "name", "--json", "url"],
+            &["view", "--json", "name", "--jq", ""],
+            &["view", "--json", "name", "--web"],
+            &["view", "--json", "name", "-w"],
+            &["view", "--json", "name", "--branch", "main"],
+            &["view", "--json", "name", "-t", "{{.name}}"],
+            // An error of `gh`: the command has no such flag.
+            &["view", "--json", "name", "-R", "o/r"],
+            &["view", "o/r", "o/r", "--json", "name"],
+            // The owner is the user of the token, or part of a URL.
+            &["view", "r", "--json", "name"],
+            &["view", "", "--json", "name"],
+            &["view", "https://github.com/o/r", "--json", "name"],
+            &["view", "git@github.com:o/r", "--json", "name"],
+            &["list", "--json", "name"],
+        ] {
+            let args = [&["repo"], args].concat();
+            assert_eq!(parse(&args), None, "{args:?}");
+        }
+    }
+
     fn pull_call<'a>(args: &[&'a str]) -> Option<Call<'a>> {
         let mut call = vec!["pr"];
         call.extend_from_slice(args);
@@ -1198,7 +1342,9 @@ mod tests {
         call.extend_from_slice(args);
         match parse(&call)?.target {
             Target::List(list) => Some(list),
-            Target::View(_) | Target::PullView(_) | Target::PullList(_) => None,
+            Target::View(_) | Target::PullView(_) | Target::PullList(_) | Target::Repository(_) => {
+                None
+            }
         }
     }
 

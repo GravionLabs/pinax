@@ -203,6 +203,21 @@ const MIGRATIONS: &[&str] = &[
     -- The next refresh is a full resync, which reads the pull requests.
     UPDATE sync_state SET last_full_resync = NULL;
 ",
+    "
+    -- The repository itself, in the case GitHub writes its names.
+    CREATE TABLE repository (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        node_id         TEXT NOT NULL,
+        name            TEXT NOT NULL,
+        name_with_owner TEXT NOT NULL,
+        url             TEXT NOT NULL,
+        owner_id        TEXT NOT NULL,
+        owner_login     TEXT NOT NULL,
+        default_branch  TEXT
+    );
+    -- The next refresh is a full resync, which reads it.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Adds the stored issues to the search index, as the last migration does; a
@@ -429,6 +444,23 @@ pub struct MilestoneInfo {
     pub closed_issues: u64,
 }
 
+/// The repository, with its names in the case GitHub writes them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepositoryInfo {
+    /// The GraphQL node id.
+    pub id: String,
+    pub name: String,
+    /// `<owner>/<name>`.
+    pub name_with_owner: String,
+    pub url: String,
+    /// The GraphQL node id of the user or organization.
+    pub owner_id: String,
+    pub owner_login: String,
+    /// `None` for a repository without a branch, or when the token of the
+    /// refresh could not read it (it lacks `Contents: read`).
+    pub default_branch: Option<String>,
+}
+
 /// A comment of an issue. Timestamps are kept as GitHub sends them (RFC 3339).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Comment {
@@ -501,6 +533,8 @@ pub(crate) struct Update {
     pub(crate) pull_requests: Vec<PullRequest>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
+    /// Read with `replace_all` only; `None` keeps the copy.
+    pub(crate) repository: Option<RepositoryInfo>,
     /// All there are: every other one is removed.
     pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
     /// `issues`, `comments` and `pull_requests` are all there are: every other
@@ -758,6 +792,34 @@ impl Mirror {
         read_milestones(&self.connection)
     }
 
+    /// The repository as the last full resync read it; `None` before that.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn repository(&self) -> Result<Option<RepositoryInfo>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT node_id, name, name_with_owner, url, owner_id, owner_login,
+                     default_branch
+                 FROM repository WHERE id = 1",
+                [],
+                |row| {
+                    Ok(RepositoryInfo {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        name_with_owner: row.get(2)?,
+                        url: row.get(3)?,
+                        owner_id: row.get(4)?,
+                        owner_login: row.get(5)?,
+                        default_branch: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Replaces the sync state.
     ///
     /// # Errors
@@ -962,6 +1024,9 @@ impl Mirror {
         // Before the issues: those just read name the current titles.
         if let Some(milestones) = &update.milestones {
             replace_milestones(&transaction, milestones)?;
+        }
+        if let Some(repository) = &update.repository {
+            replace_repository(&transaction, repository)?;
         }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
@@ -1518,6 +1583,24 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
     Ok(())
 }
 
+fn replace_repository(transaction: &Transaction<'_>, repository: &RepositoryInfo) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO repository
+             (id, node_id, name, name_with_owner, url, owner_id, owner_login, default_branch)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            repository.id,
+            repository.name,
+            repository.name_with_owner,
+            repository.url,
+            repository.owner_id,
+            repository.owner_login,
+            repository.default_branch,
+        ],
+    )?;
+    Ok(())
+}
+
 fn state_name(state: State) -> &'static str {
     match state {
         State::Open => "open",
@@ -1844,6 +1927,7 @@ mod tests {
             comments,
             pull_requests: Vec::new(),
             milestones: None,
+            repository: None,
             blockers: BTreeMap::new(),
             replace_all,
             state: SyncState::default(),
