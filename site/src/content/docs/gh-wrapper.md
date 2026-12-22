@@ -117,15 +117,17 @@ When a call that writes issues or pull requests succeeds, the wrapper marks them
 - `gh pr merge`: the pull request and the issues it closes, also those of another repository with a copy
 - `gh pr create`: the pull request whose URL it prints
 - `gh pr edit`, `close`, `reopen`, `ready` and `comment`: the pull request
-- `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
+- `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on a route below `repos/<owner>/<repo>/issues`; a `PATCH` of `issues/comments/<id>` marks the issue of the comment
 - `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`: as `gh pr merge`
 - a GraphQL mutation through `gh api graphql`, from a field, a file or stdin
 
 A `gh pr` call names its pull request by number, URL or branch, or means the branch that is checked out. A branch is looked up among the open pull requests of the copy before `gh` runs, and the issues a merge closes are those the copy knows at that time. An issue the copy does not list there is read when a later refresh finds it in the issue events.
 
+A pull request merged by number or URL may be missing in the copy, for example right after `gh pr create`. Then its number is marked, and the refresh that reads it as merged also reads the issues of the same repository it closes.
+
 A GraphQL mutation names its targets by ID, so it marks the whole repository: the one of the variables `owner` and `name` (or `repo`), else `GH_REPO` or the git remote, when it is on the host of the call. A GraphQL query marks nothing. A query or body that can only be read once, such as a process substitution, counts as a mutation.
 
-A call whose targets the wrapper cannot name marks the whole repository, and the next refresh is a [full resync](/refresh#full-resync). For `gh pr` that is a merge of a pull request the copy does not have, a branch without exactly one open pull request in the copy or while a new pull request is still unread, `<owner>:<branch>`, a flag the wrapper does not know, and `gh pr create` that prints no URL (on a terminal or with `--web`). A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
+A call whose targets the wrapper cannot name marks the whole repository, and the next refresh is a [full resync](/refresh#full-resync). For `gh api` that is also an edited comment the copy does not have and every deleted one. For `gh pr` it is a branch without exactly one open pull request in the copy or while a new pull request is still unread, `<owner>:<branch>`, a flag the wrapper does not know, and `gh pr create` that prints no URL (on a terminal or with `--web`). A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
 
 ## Exit code
 
