@@ -456,7 +456,8 @@ pub struct RepositoryInfo {
     /// The GraphQL node id of the user or organization.
     pub owner_id: String,
     pub owner_login: String,
-    /// `None` for a repository without a branch.
+    /// `None` for a repository without a branch, or when the token of the
+    /// refresh could not read it (it lacks `Contents: read`).
     pub default_branch: Option<String>,
 }
 

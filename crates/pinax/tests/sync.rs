@@ -144,6 +144,8 @@ struct Data {
     label_colors: BTreeMap<String, String>,
     /// The fields of the repository itself; without them GitHub sends none.
     repository: Option<Value>,
+    /// The errors next to the data of every page of the full sync of issues.
+    page_errors: Vec<Value>,
 }
 
 struct FakeGitHub {
@@ -409,6 +411,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
     }
     let mut errors = Vec::new();
     let repository = if query.contains("newest:") {
+        errors.clone_from(&data.page_errors);
         let after: usize = variables["after"]
             .as_str()
             .and_then(|after| after.parse().ok())
@@ -432,14 +435,11 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             },
         });
         // Only what the query asks for.
-        for (field, value) in data
-            .repository
-            .iter()
-            .filter_map(Value::as_object)
-            .flatten()
-        {
-            if query.contains(field.as_str()) {
-                repository[field] = value.clone();
+        if let Some(Value::Object(fields)) = &data.repository {
+            for (field, value) in fields {
+                if query.contains(field.as_str()) {
+                    repository[field] = value.clone();
+                }
             }
         }
         repository
@@ -922,6 +922,57 @@ fn a_repository_without_a_branch_is_stored_and_an_incomplete_answer_is_not() -> 
     fixture.environment.wait(24 * 60 * 60);
     fixture.refresh()?;
     assert_eq!(fixture.mirror()?.repository()?, Some(repository_info(None)));
+    Ok(())
+}
+
+/// What GitHub answers a token without `Contents: read` for a private
+/// repository: the data, and this error for the default branch.
+fn forbidden(path: &Value) -> Value {
+    json!({
+        "type": "FORBIDDEN",
+        "path": path,
+        "extensions": { "saml_failure": false },
+        "message": "Resource not accessible by personal access token",
+    })
+}
+
+#[test]
+fn a_default_branch_the_token_cannot_read_does_not_fail_the_full_resync() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.repository = Some(fake_repository(None));
+        data.page_errors = vec![forbidden(&json!(["repository", "defaultBranchRef"]))];
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    let mirror = fixture.mirror()?;
+    // One issue per page: each page came with the error.
+    assert!(mirror.issue(1)?.is_some());
+    assert!(mirror.issue(2)?.is_some());
+    assert_eq!(mirror.repository()?, Some(repository_info(None)));
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    Ok(())
+}
+
+#[test]
+fn an_error_of_another_field_still_fails_the_full_resync() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.repository = Some(fake_repository(None));
+        data.page_errors = vec![
+            forbidden(&json!(["repository", "defaultBranchRef"])),
+            forbidden(&json!(["repository", "issues", "nodes", 0, "blockedBy"])),
+        ];
+    }
+    assert!(fixture.refresh().is_err());
+    assert!(fixture.mirror()?.issue(1)?.is_none());
+
+    // An error that names no field may be about any of them.
+    fixture.server.data().page_errors = vec![json!({ "message": "Something went wrong" })];
+    assert!(fixture.refresh().is_err());
     Ok(())
 }
 

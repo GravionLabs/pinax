@@ -1876,6 +1876,24 @@ mod issue_view {
         Ok(())
     }
 
+    #[test]
+    fn a_default_branch_the_token_cannot_read_is_left_to_gh() -> Outcome {
+        let mirrored = Mirrored::with_files(&[("no-contents", "")])?;
+        let view = |fields| mirrored.gh(&["repo", "view", "o/r", "--json", fields], &[]);
+
+        let output = view("nameWithOwner,defaultBranchRef")?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "pass");
+
+        // The other fields are known.
+        let output = view("nameWithOwner")?;
+        assert_eq!(printed(&output), ok("{\"nameWithOwner\":\"O/R\"}\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "mirror");
+        Ok(())
+    }
+
     /// Pull request 5 of the branch `feat/x` closes issue 2.
     const OPEN_5: &str = r#"{"5": {"head": "feat/x", "state": "OPEN", "closes": [2]}}"#;
     const MERGED_5: &str = r#"{"5": {"head": "feat/x", "state": "MERGED", "closes": [2]}}"#;

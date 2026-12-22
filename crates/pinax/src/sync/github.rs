@@ -287,7 +287,10 @@ impl<'a> Client<'a> {
         let mut after: Option<String> = None;
         loop {
             let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
-            let (data, errors) = self.graphql(&query, &variables)?;
+            let (data, mut errors) = self.graphql(&query, &variables)?;
+            // A token without `Contents: read` cannot read the default branch
+            // of a private repository; the issues are complete all the same.
+            errors.retain(|error| !is_repository_field(error));
             if !errors.is_empty() {
                 return Err(graphql_error(&errors));
             }
@@ -711,7 +714,16 @@ fn issue_milestone(node: &Value) -> Option<IssueMilestone> {
     })
 }
 
-/// The fields of [`REPOSITORY`]; `None` when one is missing.
+/// Whether a GraphQL error is about a field of [`REPOSITORY`] only.
+fn is_repository_field(error: &Value) -> bool {
+    error["path"][0] == "repository"
+        && error["path"][1]
+            .as_str()
+            .is_some_and(|field| REPOSITORY.split_whitespace().any(|word| word == field))
+}
+
+/// The fields of [`REPOSITORY`]; `None` when one other than the default branch
+/// is missing.
 fn repository_info(node: &Value) -> Option<RepositoryInfo> {
     Some(RepositoryInfo {
         id: text(node, "id")?,

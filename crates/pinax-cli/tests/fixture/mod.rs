@@ -326,6 +326,17 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         if root.join("no-repository").exists() {
             repository["id"] = Value::Null;
         }
+        // With the file `no-contents` the token cannot read the contents of the
+        // repository, and so not its default branch.
+        let mut errors = Vec::new();
+        if root.join("no-contents").exists() && String::from_utf8_lossy(&body).contains("newest:") {
+            repository["defaultBranchRef"] = Value::Null;
+            errors.push(json!({
+                "type": "FORBIDDEN",
+                "path": ["repository", "defaultBranchRef"],
+                "message": "Resource not accessible by personal access token",
+            }));
+        }
         // The answers to the aliases `i<n>` and `p<n>` of a query for single
         // issues or pull requests.
         for issue in issues(root, &edits).as_array().into_iter().flatten() {
@@ -334,7 +345,10 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         for pull in pull_requests(root).as_array().into_iter().flatten() {
             repository[format!("p{}", pull["number"])] = pull.clone();
         }
-        json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
+        json!({
+            "data": { "rateLimit": { "cost": 1 }, "repository": repository },
+            "errors": errors,
+        })
     } else if request.starts_with("GET /repos/o/r/issues/2") {
         // The blocker of issue 3, read from the other repositories of the owner.
         json!({ "number": 2, "state": "open", "state_reason": null, "updated_at": TIME })
