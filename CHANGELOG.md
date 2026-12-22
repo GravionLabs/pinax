@@ -5,10 +5,29 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.18.0] — 2026-12-22
+
+### Bug Fixes
+- **release**: Changelog without split commits, v0.15.1 notes corrected (#93) (#120)
+- **wrapper**: A gh pr write marks its pull request and closing issues, not the whole repository (#91) (#121)
+- **sync**: Concurrent refreshes of one store ask GitHub once (#103) (#131)
+
+
+### Features
+- **wrapper**: Log the status of conditional reads that pass through (#92) (#123)
+- **wrapper**: Gh repo view --json answered from the mirror (#94) (#124)
+- **wrapper**: Log why a read was not answered from the mirror (#104) (#126)
+- **report**: Reasons for passed reads and repositories without a mirror (#105) (#127)
+- **sync**: Mirror the Project Status of issues (#75) (#128)
+- **report**: Queries of the CLI and MCP and the balance of the mirror (#106) (#129)
+- **query**: Show and filter the Project Status of issues (#89) (#130)
+
+
 ## [0.17.0] — 2026-12-22
 
 ### Documentation
 - **adr**: ADR 0002 on mirroring the Project Status (#74) (#97)
+- Update CHANGELOG.md for v0.17.0 [skip ci]
 
 
 ### Features
