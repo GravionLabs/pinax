@@ -588,7 +588,10 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
         ),
         (&["issue", "create", "-t", "x", "-R", "o/r"], Some(vec![42])),
         (&["issue", "close", "a-branch", "-R", "o/r"], None),
-        (&["pr", "merge", "12", "-sd", "-R", "github.com/o/r"], None),
+        (
+            &["pr", "merge", "12", "-sd", "-R", "github.com/o/r"],
+            Some(vec![12]),
+        ),
         (&["pr", "create", "--fill", "-R", "o/r"], None),
         (
             &["pr", "edit", "5", "--add-label", "x", "-R", "o/r"],
@@ -616,14 +619,19 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
         (&["pr", "edit", "a-branch", "-R", "o/r"], None),
         (&["pr", "close", "me:a-branch", "-R", "o/r"], None),
         (&["pr", "comment", "-b", "x", "-R", "o/r"], None),
-        (&["pr", "merge", "https://github.com/O/R/pull/12"], None),
+        (
+            &["pr", "merge", "https://github.com/O/R/pull/12"],
+            Some(vec![12]),
+        ),
+        // An unknown flag: 12 may be its value.
+        (&["pr", "merge", "--new", "12", "-R", "o/r"], None),
         (
             &["pr", "merge", "--squash", "https://github.com/o/r/pull/12"],
-            None,
+            Some(vec![12]),
         ),
         (
             &["pr", "merge", "--rebase", "https://github.com/o/r/pull/12"],
-            None,
+            Some(vec![12]),
         ),
         (&["api", "-X", "PATCH", "repos/o/r/issues/9"], Some(vec![9])),
         (
@@ -639,6 +647,8 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
             &["api", "-X", "DELETE", "repos/o/r/issues/comments/5"],
             None,
         ),
+        // The copy has no comment 5.
+        (&["api", "-X", "PATCH", "repos/o/r/issues/comments/5"], None),
         (
             &["issue", "comment", "13", "-b", "x", "-R", "o/r"],
             Some(vec![13]),
@@ -683,7 +693,10 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
             &["api", "-X", "PUT", "repos/o/r/issues/25/labels"],
             Some(vec![25]),
         ),
-        (&["api", "-X", "PUT", "repos/o/r/pulls/26/merge"], None),
+        (
+            &["api", "-X", "PUT", "repos/o/r/pulls/26/merge"],
+            Some(vec![26]),
+        ),
     ] {
         let sandbox = Sandbox::new()?;
         let mirror = store(&sandbox, "r")?;
@@ -2080,9 +2093,7 @@ mod issue_view {
                         "6": {"head": "feat/x", "state": "OPEN", "closes": []}}"#;
         for (pulls, args) in [
             // Not in the copy.
-            (OPEN_5, &["pr", "merge", "99"][..]),
-            (OPEN_5, &["pr", "merge", "feat/y"]),
-            (OPEN_5, &["api", "-X", "PUT", "repos/o/r/pulls/99/merge"]),
+            (OPEN_5, &["pr", "merge", "feat/y"][..]),
             // A branch of a merged one, of two and in another case.
             (MERGED_5, &["pr", "merge", "feat/x"]),
             (twice, &["pr", "merge", "feat/x"]),
@@ -2095,6 +2106,62 @@ mod issue_view {
             assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
             assert_eq!(marked(&mirrored.mirror()?)?, None, "{args:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_of_a_pull_request_the_copy_does_not_have_marks_its_number() -> Outcome {
+        for args in [
+            &["pr", "merge", "99", "--auto", "--squash"][..],
+            &["pr", "merge", "https://github.com/o/r/pull/99"],
+            &["api", "-X", "PUT", "repos/o/r/pulls/99/merge"],
+        ] {
+            // As right after `gh pr create`, before a refresh has stored it.
+            let mirrored = Mirrored::with_files(&[("pulls.json", OPEN_5)])?;
+
+            let output = mirrored.gh(args, &[("GH_REPO", "o/r")])?;
+
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
+            let mirror = mirrored.mirror()?;
+            assert_eq!(marked(&mirror)?, Some(vec![99]), "{args:?}");
+            fs::write(
+                mirrored.fixture.root.join("pulls.json"),
+                r#"{"99": {"head": "feat/y", "state": "MERGED", "closes": [2]}}"#,
+            )?;
+            assert_eq!(mirrored.refresh()?, "incremental", "{args:?}");
+            let pull = mirror.pull_request(99)?.result.ok_or("no 99")?;
+            assert_eq!(pull.state, pinax::PullRequestState::Merged, "{args:?}");
+            assert!(mirror.stale()?.is_empty(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_of_a_stored_comment_marks_its_issue() -> Outcome {
+        let route = "repos/o/r/issues/comments/11";
+        let mirrored = Mirrored::new()?;
+        let mirror = mirrored.mirror()?;
+
+        let edit = ["api", "-X", "PATCH", route, "-f", "body=edited"];
+        let output = mirrored.gh(&edit, &[])?;
+
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(marked(&mirror)?, Some(vec![2]));
+        fs::write(
+            mirrored.fixture.root.join("comments.json"),
+            r#"{"11": "edited"}"#,
+        )?;
+        assert_eq!(mirrored.refresh()?, "incremental");
+        let bodies: Vec<_> = mirror
+            .comments(2)?
+            .into_iter()
+            .map(|comment| comment.body)
+            .collect();
+        assert_eq!(bodies, ["edited", "comment 12"]);
+
+        // No refresh but a full resync notices a deleted comment.
+        mirrored.gh(&["api", "-X", "DELETE", route], &[])?;
+        assert_eq!(marked(&mirror)?, None);
         Ok(())
     }
 

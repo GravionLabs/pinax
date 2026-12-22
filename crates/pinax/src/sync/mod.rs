@@ -38,8 +38,8 @@ use github::{Client, Page};
 
 use crate::config::{self, Key, Setting};
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, RefreshState,
-    Stale, State, SyncState, Update,
+    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
+    RefreshState, Stale, State, SyncState, Update,
 };
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
@@ -403,10 +403,26 @@ impl Mirror {
                 changed.pull_requests.insert(number);
             }
         }
-        let numbers: Vec<u64> = changed.issues.into_iter().collect();
-        let issues = client.issues(&numbers)?;
+        let numbers: Vec<u64> = changed.issues.iter().copied().collect();
+        let mut issues = client.issues(&numbers)?;
         let numbers: Vec<u64> = changed.pull_requests.into_iter().collect();
         let pull_requests = client.pull_requests(&numbers)?;
+        // The merge of a pull request the store did not have marks its number
+        // alone: the issues it closed are known just now, and an event may not
+        // name them yet.
+        let (_, _, repo) = self.names();
+        let closed: BTreeSet<u64> = pull_requests
+            .iter()
+            .filter(|pull| {
+                pull.state == PullRequestState::Merged && marks.numbers.contains(&pull.number)
+            })
+            .flat_map(|pull| &pull.closes)
+            .filter(|issue| {
+                issue.repo.eq_ignore_ascii_case(repo) && !changed.issues.contains(&issue.number)
+            })
+            .map(|issue| issue.number)
+            .collect();
+        issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
         let comments = read_changed_comments(client, &state, &mut refresh, &mut etags)?;
         let update = Update {
             issues,
