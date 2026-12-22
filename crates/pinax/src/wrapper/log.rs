@@ -1,7 +1,8 @@
 //! The log of the wrapper: one tab-separated line per call in
 //! `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, with the
 //! columns of `github-quota`: time, parent, grandparent, cwd, run, agent,
-//! token, method, call and cache.
+//! token, method, call and cache. A `gh issue|pr view|list` call the mirror did
+//! not answer has an 11th column, the reason.
 //!
 //! It holds no token, header or field value: only the command words, the API
 //! route, the operation name of a GraphQL query and the kind of token. A log that cannot be written is skipped.
@@ -67,8 +68,9 @@ fn column(value: &str) -> String {
     }
 }
 
-/// Appends the line with its cache column.
-pub(super) fn append(line: &str, cache: &str) {
+/// Appends the line with its cache column and, for a read the mirror did not
+/// answer, the reason.
+pub(super) fn append(line: &str, cache: &str, reason: Option<&str>) {
     let Some(directory) = directory() else { return };
     // The day of the file is the day of the line.
     let Some(day) = line.get(..10) else { return };
@@ -79,7 +81,8 @@ pub(super) fn append(line: &str, cache: &str) {
         .open(directory.join(format!("{day}.tsv")));
     if let Ok(mut file) = file {
         // One write, so lines of parallel calls do not mix.
-        let _ = file.write_all(format!("{line}\t{cache}\n").as_bytes());
+        let reason = reason.map_or_else(String::new, |reason| format!("\t{reason}"));
+        let _ = file.write_all(format!("{line}\t{cache}{reason}\n").as_bytes());
     }
 }
 

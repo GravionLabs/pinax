@@ -232,16 +232,28 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    /// The columns of the log; older lines lack the last one, `cache`.
+    /// The columns of the log; older lines lack `cache`, and only a read the
+    /// mirror did not answer has the reason behind it, which is not counted.
     fn parse(line: &'a str) -> Option<Self> {
         let values: Vec<&str> = line.split('\t').collect();
         let (time, parent, grandparent, cwd, agent, call, cache) = match *values.as_slice() {
             [time, parent, grandparent, cwd, _, agent, _, _, call] => {
                 (time, parent, grandparent, cwd, agent, call, EMPTY)
             }
-            [time, parent, grandparent, cwd, _, agent, _, _, call, cache] => {
-                (time, parent, grandparent, cwd, agent, call, cache)
-            }
+            [time, parent, grandparent, cwd, _, agent, _, _, call, cache]
+            | [
+                time,
+                parent,
+                grandparent,
+                cwd,
+                _,
+                agent,
+                _,
+                _,
+                call,
+                cache,
+                _,
+            ] => (time, parent, grandparent, cwd, agent, call, cache),
             _ => return None,
         };
         is_time(time).then_some(Self {

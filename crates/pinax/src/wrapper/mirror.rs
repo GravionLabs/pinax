@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::SystemTime;
@@ -144,21 +145,114 @@ enum StateFilter {
 /// The `--limit` of `gh issue list` when none is given.
 const DEFAULT_LIMIT: usize = 30;
 
+/// Why the mirror does not answer a call: the last column of its log line. A
+/// name is kept only when it is made of letters, digits and `-`, and no value of
+/// a flag is kept.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// `GITHUB_QUOTA_CACHE=off`.
+    Off,
+    Tty,
+    NoJson,
+    /// `<owner>/<repo>` without a copy.
+    NoStore(String),
+    Field(Option<String>),
+    Flag(Option<String>),
+    /// The issue or pull request is not in the copy.
+    Missing,
+    /// The copy lacks a detail `gh` prints.
+    Detail,
+    Refresh,
+    Other,
+}
+
+impl Reason {
+    fn field(name: &str) -> Self {
+        Self::Field(loggable(name))
+    }
+
+    fn flag(name: &str) -> Self {
+        Self::Flag(loggable(name))
+    }
+
+    fn no_store(owner: &str, repo: &str) -> Self {
+        let plain = |name: &str| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        };
+        if plain(owner) && plain(repo) {
+            Self::NoStore(format!("{owner}/{repo}"))
+        } else {
+            Self::Other
+        }
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, name) = match self {
+            Self::Off => ("off", None),
+            Self::Tty => ("tty", None),
+            Self::NoJson => ("no-json", None),
+            Self::NoStore(repository) => ("no-store", Some(repository)),
+            Self::Field(name) => ("field", name.as_ref()),
+            Self::Flag(name) => ("flag", name.as_ref()),
+            Self::Missing => ("missing", None),
+            Self::Detail => ("detail", None),
+            Self::Refresh => ("refresh", None),
+            Self::Other => ("other", None),
+        };
+        match name {
+            Some(name) => write!(f, "{kind}:{name}"),
+            None => f.write_str(kind),
+        }
+    }
+}
+
+fn loggable(name: &str) -> Option<String> {
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    plain.then(|| name.to_owned())
+}
+
+/// Whether the call is one whose log line says why the mirror did not answer:
+/// `gh issue view|list` or `gh pr view|list`.
+pub(super) fn is_read(args: &[OsString]) -> bool {
+    matches!(
+        args,
+        [group, command, ..]
+            if matches!(group.to_str(), Some("issue" | "pr"))
+                && matches!(command.to_str(), Some("view" | "list"))
+    )
+}
+
+/// The error of the first field the copy does not serve.
+fn served(fields: &[&str], known: &[&str]) -> Result<(), Reason> {
+    match fields.iter().find(|field| !known.contains(field)) {
+        Some(field) => Err(Reason::field(field)),
+        None => Ok(()),
+    }
+}
+
 /// The call, when it is `gh issue view <n> --json <fields>` or `gh issue list
 /// --json <fields>` with only the filters of the list, `--jq` and `-R` beside,
 /// each once (`--label` as often as wanted), and every field one of
 /// [`FIELDS`].
-fn parse<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+fn parse<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     match args {
         ["pr", ..] => parse_pull(args),
-        ["repo", ..] => parse_repository(args),
+        ["repo", ..] => parse_repository(args).ok_or(Reason::Other),
         _ => parse_issue(args),
     }
 }
 
-fn parse_issue<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+fn parse_issue<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     let ["issue", command @ ("view" | "list"), rest @ ..] = args else {
-        return None;
+        return Err(Reason::Other);
     };
     let view = *command == "view";
     let (mut number, mut repo, mut fields, mut jq) = (None, None, None, None);
@@ -169,13 +263,18 @@ fn parse_issue<'a>(args: &[&'a str]) -> Option<Call<'a>> {
     while let Some(arg) = rest.next() {
         if !arg.starts_with('-') {
             if !view {
-                return None;
+                return Err(Reason::Other);
             }
             let number_text = arg.strip_prefix('#').unwrap_or(arg);
-            once(&mut number, number_text.parse::<u64>().ok()?)?;
+            number_text
+                .parse::<u64>()
+                .ok()
+                .and_then(|found| once(&mut number, found))
+                .ok_or(Reason::Other)?;
             continue;
         }
-        let (name, attached) = split_flag(arg)?;
+        let (name, attached) = split_flag(arg).ok_or(Reason::Flag(None))?;
+        let unsupported = || Reason::flag(name);
         let list_only = matches!(
             name,
             "-s" | "--state"
@@ -190,46 +289,41 @@ fn parse_issue<'a>(args: &[&'a str]) -> Option<Call<'a>> {
                 | "-L"
                 | "--limit"
         );
-        if list_only && view {
-            return None;
+        let shared = matches!(name, "--json" | "-q" | "--jq" | "-R" | "--repo");
+        if !(shared || list_only && !view) {
+            return Err(unsupported());
         }
         let value = match attached {
             Some(value) => value,
-            None => rest.next()?,
+            None => rest.next().ok_or_else(unsupported)?,
         };
         match name {
-            "--json" => once(&mut fields, value)?,
-            "-q" | "--jq" => once(&mut jq, value)?,
-            "-R" | "--repo" => once(&mut repo, value)?,
-            "-s" | "--state" => once(
-                &mut state,
-                match value {
-                    "open" => StateFilter::Open,
-                    "closed" => StateFilter::Closed,
-                    "all" => StateFilter::All,
-                    _ => return None,
-                },
-            )?,
-            "-l" | "--label" => {
-                // A comma separates labels for `gh`; leave that to it.
-                if value.is_empty() || value.contains(',') {
-                    return None;
-                }
-                labels.push(value);
+            "--json" => once(&mut fields, value),
+            "-q" | "--jq" => filled(value).and_then(|value| once(&mut jq, value)),
+            "-R" | "--repo" => once(&mut repo, value),
+            "-s" | "--state" => match value {
+                "open" => Some(StateFilter::Open),
+                "closed" => Some(StateFilter::Closed),
+                "all" => Some(StateFilter::All),
+                _ => None,
             }
-            "-m" | "--milestone" => once(&mut milestone, plain(value)?)?,
-            "-a" | "--assignee" => once(&mut assignee, plain(value)?)?,
-            "-A" | "--author" => once(&mut author, plain(value)?)?,
-            "-L" | "--limit" => once(&mut limit, value.parse::<usize>().ok().filter(|n| *n > 0)?)?,
-            _ => return None,
+            .and_then(|value| once(&mut state, value)),
+            // A comma separates labels for `gh`; leave that to it.
+            "-l" | "--label" => filled(value)
+                .filter(|value| !value.contains(','))
+                .map(|value| labels.push(value)),
+            "-m" | "--milestone" => plain(value).and_then(|value| once(&mut milestone, value)),
+            "-a" | "--assignee" => plain(value).and_then(|value| once(&mut assignee, value)),
+            "-A" | "--author" => plain(value).and_then(|value| once(&mut author, value)),
+            "-L" | "--limit" => count(value).and_then(|value| once(&mut limit, value)),
+            _ => None,
         }
+        .ok_or_else(unsupported)?;
     }
-    let fields: Vec<&str> = fields?.split(',').collect();
-    if !fields.iter().all(|field| FIELDS.contains(field)) {
-        return None;
-    }
+    let fields: Vec<&str> = fields.ok_or(Reason::NoJson)?.split(',').collect();
+    served(&fields, &FIELDS)?;
     let target = if view {
-        Target::View(number?)
+        Target::View(number.ok_or(Reason::Other)?)
     } else {
         Target::List(List {
             state: state.unwrap_or(StateFilter::Open),
@@ -240,14 +334,11 @@ fn parse_issue<'a>(args: &[&'a str]) -> Option<Call<'a>> {
             limit: limit.unwrap_or(DEFAULT_LIMIT),
         })
     };
-    Some(Call {
+    Ok(Call {
         target,
         repo,
         fields,
-        jq: match jq {
-            Some("") => return None,
-            jq => jq,
-        },
+        jq,
     })
 }
 
@@ -255,9 +346,9 @@ fn parse_issue<'a>(args: &[&'a str]) -> Option<Call<'a>> {
 /// list --json <fields>` with only the filters of the list, `--jq` and `-R`
 /// beside, each once (`--label` as often as wanted), and every field one of
 /// [`PULL_FIELDS`].
-fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
+fn parse_pull<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     let ["pr", command @ ("view" | "list"), rest @ ..] = args else {
-        return None;
+        return Err(Reason::Other);
     };
     let view = *command == "view";
     let (mut selector, mut repo, mut fields, mut jq) = (None, None, None, None);
@@ -267,16 +358,19 @@ fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
     while let Some(arg) = rest.next() {
         if !arg.starts_with('-') {
             if !view {
-                return None;
+                return Err(Reason::Other);
             }
-            once(&mut selector, selector_of(arg)?)?;
+            selector_of(arg)
+                .and_then(|found| once(&mut selector, found))
+                .ok_or(Reason::Other)?;
             continue;
         }
-        let (name, attached) = split_flag(arg)?;
+        let (name, attached) = split_flag(arg).ok_or(Reason::Flag(None))?;
+        let unsupported = || Reason::flag(name);
         if matches!(name, "-d" | "--draft") {
             // A switch: no value, and not `--draft=false`.
             if view || attached.is_some() || draft {
-                return None;
+                return Err(unsupported());
             }
             draft = true;
             continue;
@@ -295,48 +389,44 @@ fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
                 | "-L"
                 | "--limit"
         );
-        if list_only && view {
-            return None;
+        let shared = matches!(name, "--json" | "-q" | "--jq" | "-R" | "--repo");
+        if !(shared || list_only && !view) {
+            return Err(unsupported());
         }
         let value = match attached {
             Some(value) => value,
-            None => rest.next()?,
+            None => rest.next().ok_or_else(unsupported)?,
         };
         match name {
-            "--json" => once(&mut fields, value)?,
-            "-q" | "--jq" => once(&mut jq, value)?,
-            "-R" | "--repo" => once(&mut repo, value)?,
-            "-s" | "--state" => once(
-                &mut state,
-                match value {
-                    "open" => PullFilter::Open,
-                    "closed" => PullFilter::Closed,
-                    "merged" => PullFilter::Merged,
-                    "all" => PullFilter::All,
-                    _ => return None,
-                },
-            )?,
-            "-l" | "--label" => {
-                // A comma separates labels for `gh`; leave that to it.
-                if value.is_empty() || value.contains(',') {
-                    return None;
-                }
-                labels.push(value);
+            "--json" => once(&mut fields, value),
+            "-q" | "--jq" => filled(value).and_then(|value| once(&mut jq, value)),
+            "-R" | "--repo" => once(&mut repo, value),
+            "-s" | "--state" => match value {
+                "open" => Some(PullFilter::Open),
+                "closed" => Some(PullFilter::Closed),
+                "merged" => Some(PullFilter::Merged),
+                "all" => Some(PullFilter::All),
+                _ => None,
             }
-            "-H" | "--head" => once(&mut head, branch(value)?)?,
-            "-B" | "--base" => once(&mut base, branch(value)?)?,
-            "-A" | "--author" => once(&mut author, plain(value)?)?,
-            "-L" | "--limit" => once(&mut limit, value.parse::<usize>().ok().filter(|n| *n > 0)?)?,
-            _ => return None,
+            .and_then(|value| once(&mut state, value)),
+            // A comma separates labels for `gh`; leave that to it.
+            "-l" | "--label" => filled(value)
+                .filter(|value| !value.contains(','))
+                .map(|value| labels.push(value)),
+            "-H" | "--head" => branch(value).and_then(|value| once(&mut head, value)),
+            "-B" | "--base" => branch(value).and_then(|value| once(&mut base, value)),
+            "-A" | "--author" => plain(value).and_then(|value| once(&mut author, value)),
+            "-L" | "--limit" => count(value).and_then(|value| once(&mut limit, value)),
+            _ => None,
         }
+        .ok_or_else(unsupported)?;
     }
-    let fields: Vec<&str> = fields?.split(',').collect();
-    if !fields.iter().all(|field| PULL_FIELDS.contains(field)) {
-        return None;
-    }
+    let fields: Vec<&str> = fields.ok_or(Reason::NoJson)?.split(',').collect();
+    served(&fields, &PULL_FIELDS)?;
     let target = if view {
         // `gh pr view -R o/r` without a selector is an error of `gh`.
-        Target::PullView(selector.or(repo.is_none().then_some(Selector::Current))?)
+        let current = repo.is_none().then_some(Selector::Current);
+        Target::PullView(selector.or(current).ok_or(Reason::Other)?)
     } else {
         Target::PullList(PullList {
             state: state.unwrap_or(PullFilter::Open),
@@ -348,14 +438,11 @@ fn parse_pull<'a>(args: &[&'a str]) -> Option<Call<'a>> {
             limit: limit.unwrap_or(DEFAULT_LIMIT),
         })
     };
-    Some(Call {
+    Ok(Call {
         target,
         repo,
         fields,
-        jq: match jq {
-            Some("") => return None,
-            jq => jq,
-        },
+        jq,
     })
 }
 
@@ -422,6 +509,16 @@ fn branch(value: &str) -> Option<&str> {
     (!value.is_empty() && !value.contains(':')).then_some(value)
 }
 
+/// A value that is not empty.
+fn filled(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// The number of a `--limit`: at least 1.
+fn count(value: &str) -> Option<usize> {
+    value.parse().ok().filter(|number| *number > 0)
+}
+
 /// A value of a filter that names one thing: not empty, no `@me`, no `app/bot`.
 fn plain(value: &str) -> Option<&str> {
     (!value.is_empty() && !value.starts_with('@') && !value.contains('/')).then_some(value)
@@ -447,85 +544,118 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
 }
 
 /// What the call prints, from the store of its repository refreshed by
-/// `max-age`; `None` when the mirror cannot answer it exactly.
-pub(super) fn answer(gh: &Gh, args: &[OsString], environment: &dyn Environment) -> Option<Vec<u8>> {
-    if !cache::may_answer() {
-        return None;
-    }
-    let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+/// `max-age`; the reason when the mirror cannot answer it exactly.
+pub(super) fn answer(
+    gh: &Gh,
+    args: &[OsString],
+    environment: &dyn Environment,
+) -> Result<Vec<u8>, Reason> {
+    cache::may_answer()?;
+    let args: Vec<&str> = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<_>>()
+        .ok_or(Reason::Other)?;
     let call = parse(&args)?;
     // Asked before the refresh, so a missing `jq` costs nothing.
     let jq = match call.jq {
-        Some(filter) => Some((cache::find_jq()?, filter)),
+        Some(filter) => Some((cache::find_jq().ok_or(Reason::Other)?, filter)),
         None => None,
     };
     // Also before the refresh: the branch that is checked out.
     let current = match call.target {
-        Target::PullView(Selector::Current) => Some(current_branch()?),
+        Target::PullView(Selector::Current) => Some(current_branch().ok_or(Reason::Other)?),
         _ => None,
     };
     let (host, owner, repo) = match call.target {
-        Target::Repository(named) => stale::viewed_repository(named)?,
-        _ => stale::repository(call.repo)?,
-    };
-    let root = store::state_directory().ok()?;
-    if !Mirror::exists_in(&root, &host, &owner, &repo) {
-        return None;
+        Target::Repository(named) => stale::viewed_repository(named),
+        _ => stale::repository(call.repo),
     }
-    let mut mirror = Mirror::open_in(&root, &host, &owner, &repo).ok()?;
+    .ok_or(Reason::Other)?;
+    let root = store::state_directory().map_err(|_| Reason::Other)?;
+    if !Mirror::exists_in(&root, &host, &owner, &repo) {
+        return Err(Reason::no_store(&owner, &repo));
+    }
+    let mut mirror = Mirror::open_in(&root, &host, &owner, &repo).map_err(|_| Reason::Other)?;
     let environment = Through { environment, gh };
-    mirror.refresh_by_age_in(&environment, None, None).ok()?;
+    mirror
+        .refresh_by_age_in(&environment, None, None)
+        .map_err(|_| Reason::Refresh)?;
     let wants_url = call.fields.contains(&"url");
     let json = match call.target {
         Target::Repository(_) => {
-            render_repository(&mirror.repository().ok()??, &call.fields)? + "\n"
+            let repository = mirror.repository().ok().flatten().ok_or(Reason::Other)?;
+            render_repository(&repository, &call.fields).ok_or(Reason::Other)? + "\n"
         }
         Target::PullView(selector) => {
-            let pulls = stored_pull_requests(&mirror)?;
+            let pulls = stored_pull_requests(&mirror).ok_or(Reason::Other)?;
             let selector = match (&selector, &current) {
                 (Selector::Current, Some(branch)) => Selector::Branch(branch),
                 _ => selector,
             };
-            render_pull(find_pull(&pulls, &selector)?, &call.fields)? + "\n"
+            let pull = find_pull(&pulls, &selector).ok_or_else(|| unfound(&pulls, &selector))?;
+            render_pull(pull, &call.fields).ok_or(Reason::Detail)? + "\n"
         }
         Target::PullList(list) => {
-            let pulls = stored_pull_requests(&mirror)?;
-            let selected = select_pulls(&pulls, &list)?;
+            let pulls = stored_pull_requests(&mirror).ok_or(Reason::Other)?;
+            let selected = select_pulls(&pulls, &list).ok_or(Reason::Other)?;
             let mut objects = Vec::with_capacity(selected.len());
             for pull in selected {
-                objects.push(render_pull(pull, &call.fields)?);
+                objects.push(render_pull(pull, &call.fields).ok_or(Reason::Detail)?);
             }
             format!("[{}]\n", objects.join(","))
         }
         Target::View(number) => {
-            let issue = mirror.issue(number).ok()??;
+            let issue = mirror
+                .issue(number)
+                .map_err(|_| Reason::Other)?
+                .ok_or(Reason::Missing)?;
             let url = if wants_url {
-                let milestones = mirror.milestones().ok()?.result;
-                Some(issue_url(&milestones, &host, &owner, &repo, number)?)
+                let milestones = mirror.milestones().map_err(|_| Reason::Other)?.result;
+                let url = issue_url(&milestones, &host, &owner, &repo, number);
+                Some(url.ok_or(Reason::Detail)?)
             } else {
                 None
             };
-            render(&issue, &call.fields, url.as_deref())?
+            render(&issue, &call.fields, url.as_deref()).ok_or(Reason::Detail)?
         }
         Target::List(list) => {
-            let snapshot = mirror.snapshot().ok()?;
-            let issues = select(&snapshot, &list)?;
+            let snapshot = mirror.snapshot().map_err(|_| Reason::Other)?;
+            let issues = select(&snapshot, &list).ok_or(Reason::Other)?;
             let milestones = &snapshot.milestones;
             let mut objects = Vec::with_capacity(issues.len());
             for issue in issues {
                 let url = if wants_url {
-                    Some(issue_url(milestones, &host, &owner, &repo, issue.number)?)
+                    let url = issue_url(milestones, &host, &owner, &repo, issue.number);
+                    Some(url.ok_or(Reason::Detail)?)
                 } else {
                     None
                 };
-                objects.push(render_object(issue, &call.fields, url.as_deref())?);
+                let object = render_object(issue, &call.fields, url.as_deref());
+                objects.push(object.ok_or(Reason::Detail)?);
             }
             format!("[{}]\n", objects.join(","))
         }
     };
     match jq {
-        Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()),
-        None => Some(json.into_bytes()),
+        Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()).ok_or(Reason::Other),
+        None => Ok(json.into_bytes()),
+    }
+}
+
+/// Why [`find_pull`] found none: there is none, or `gh` has to choose.
+fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>) -> Reason {
+    let present = match selector {
+        Selector::Number(number) => pulls.contains_key(number),
+        Selector::Branch(name) => pulls
+            .values()
+            .any(|pull| pull.head_ref_name.eq_ignore_ascii_case(name)),
+        Selector::Current => true,
+    };
+    if present {
+        Reason::Other
+    } else {
+        Reason::Missing
     }
 }
 
@@ -1083,7 +1213,7 @@ mod tests {
     #[test]
     fn only_a_view_of_known_fields_with_jq_and_repo_is_answered() {
         assert_eq!(
-            parse(&["issue", "view", "#7", "--json", "title,labels", "-Ro/r"]),
+            parse(&["issue", "view", "#7", "--json", "title,labels", "-Ro/r"]).ok(),
             Some(Call {
                 target: Target::View(7),
                 repo: Some("o/r"),
@@ -1100,7 +1230,8 @@ mod tests {
                 "--json=title",
                 "-R",
                 "o/r"
-            ]),
+            ])
+            .ok(),
             Some(Call {
                 target: Target::View(7),
                 repo: Some("o/r"),
@@ -1136,7 +1267,46 @@ mod tests {
             &["pr", "checks", "7", "--json", "name"],
             &["pr", "status", "--json", "title"],
         ] {
-            assert_eq!(parse(args), None, "{args:?}");
+            assert_eq!(parse(args).ok(), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_names_the_first_field_or_flag_and_no_value() {
+        for (args, reason) in [
+            (&["issue", "view", "7"][..], "no-json"),
+            (&["pr", "view", "-R", "o/r"], "no-json"),
+            (&["issue", "view", "7", "--web"], "flag:--web"),
+            (
+                &["issue", "list", "--search=text", "--web"],
+                "flag:--search",
+            ),
+            (&["issue", "view", "7", "-L", "5"], "flag:-L"),
+            (&["pr", "list", "--state", "text"], "flag:--state"),
+            (&["pr", "view", "7", "-d"], "flag:-d"),
+            (&["issue", "view", "7", "--a_b=text"], "flag"),
+            (&["issue", "view", "7", "--json"], "flag:--json"),
+            (&["pr", "list", "--json", "title,files,x"], "field:files"),
+            (&["issue", "view", "7", "--json", "a b"], "field"),
+            (&["issue", "view", "7", "--json", "a\tb"], "field"),
+            (&["issue", "view", "7", "--json", "ghp_x"], "field"),
+            (&["issue", "view", "7", "--json", ""], "field"),
+            (&["issue", "view", "--json", "title"], "other"),
+            (&["issue", "list", "7", "--json", "title"], "other"),
+        ] {
+            let found = parse(args).map_err(|reason| reason.to_string());
+            assert_eq!(found, Err(reason.to_owned()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_repository_name_that_is_not_plain_is_not_logged() {
+        assert_eq!(
+            Reason::no_store("O-1", ".github_x").to_string(),
+            "no-store:O-1/.github_x"
+        );
+        for (owner, repo) in [("o", "r?token=x"), ("a b", "r"), ("o", "")] {
+            assert_eq!(Reason::no_store(owner, repo), Reason::Other);
         }
     }
 
@@ -1162,7 +1332,7 @@ mod tests {
             ),
         ] {
             let args = [&["repo", "view"], args].concat();
-            assert_eq!(parse(&args), expected, "{args:?}");
+            assert_eq!(parse(&args).ok(), expected, "{args:?}");
         }
         for args in [
             &["view"][..],
@@ -1188,14 +1358,14 @@ mod tests {
             &["list", "--json", "name"],
         ] {
             let args = [&["repo"], args].concat();
-            assert_eq!(parse(&args), None, "{args:?}");
+            assert_eq!(parse(&args).ok(), None, "{args:?}");
         }
     }
 
     fn pull_call<'a>(args: &[&'a str]) -> Option<Call<'a>> {
         let mut call = vec!["pr"];
         call.extend_from_slice(args);
-        parse(&call)
+        parse(&call).ok()
     }
 
     #[test]
@@ -1254,7 +1424,7 @@ mod tests {
     fn pull_list<'a>(args: &[&'a str]) -> Option<PullList<'a>> {
         let mut call = vec!["pr", "list", "--json", "title"];
         call.extend_from_slice(args);
-        match parse(&call)?.target {
+        match parse(&call).ok()?.target {
             Target::PullList(list) => Some(list),
             _ => None,
         }
@@ -1340,7 +1510,7 @@ mod tests {
     fn list<'a>(args: &[&'a str]) -> Option<List<'a>> {
         let mut call = vec!["issue", "list", "--json", "title"];
         call.extend_from_slice(args);
-        match parse(&call)?.target {
+        match parse(&call).ok()?.target {
             Target::List(list) => Some(list),
             Target::View(_) | Target::PullView(_) | Target::PullList(_) | Target::Repository(_) => {
                 None
