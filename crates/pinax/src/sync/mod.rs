@@ -261,6 +261,10 @@ impl Mirror {
     /// Brings the store up to date with GitHub and appends the cost to
     /// `refresh/<UTC day>.tsv` in the state directory.
     ///
+    /// One refresh of a store asks GitHub at a time. Another one waits for it,
+    /// up to [`Environment::refresh_wait`], and is [`Outcome::Skipped`] when the
+    /// store is then recent enough.
+    ///
     /// # Errors
     ///
     /// Fails without a token, when GitHub cannot be reached or refuses a
@@ -280,20 +284,22 @@ impl Mirror {
         environment: &dyn Environment,
         options: &RefreshOptions,
     ) -> Result<Refresh> {
-        let now = environment.now();
-        let refresh = self.refresh_state()?;
-        // Read before the requests: a mark set while they run stays.
-        let stale = self.stale()?;
-        if !options.force
-            && !options.full
-            && stale.is_empty()
-            && is_recent(&refresh, now, options.min_age)
-        {
-            return Ok(Refresh {
-                outcome: Outcome::Skipped,
-                cost: Cost::default(),
-            });
+        let skipped = Refresh {
+            outcome: Outcome::Skipped,
+            cost: Cost::default(),
+        };
+        if self.due(options, environment.now())?.is_none() {
+            return Ok(skipped);
         }
+        // Held until this function returns. Without it the refresh runs all the
+        // same: it may then repeat the requests of another one.
+        let _lock = self.lock_refresh(environment.refresh_wait());
+        // Another refresh may have done the work meanwhile. The time is read
+        // again too, else a refresh that began during the wait is in the future.
+        let now = environment.now();
+        let Some(stale) = self.due(options, now)? else {
+            return Ok(skipped);
+        };
 
         let (host, owner, repo) = self.names();
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
@@ -328,6 +334,19 @@ impl Mirror {
             outcome,
             cost: client.cost,
         })
+    }
+
+    /// The marks a refresh at `now` has to answer, maybe none; `None` when the
+    /// store needs no refresh.
+    fn due(&self, options: &RefreshOptions, now: SystemTime) -> Result<Option<Stale>> {
+        let refresh = self.refresh_state()?;
+        // Read before the requests: a mark set while they run stays.
+        let stale = self.stale()?;
+        let due = options.force
+            || options.full
+            || !stale.is_empty()
+            || !is_recent(&refresh, now, options.min_age);
+        Ok(due.then_some(stale))
     }
 
     /// Reads what changed; writes nothing.
