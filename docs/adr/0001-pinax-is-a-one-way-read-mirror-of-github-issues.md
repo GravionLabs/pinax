@@ -45,7 +45,7 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
   - Windows: `%LOCALAPPDATA%\pinax\<host>\<owner>\<repo>`
 - The store key and the sync take a host. Only github.com is tested in v1.
 - macOS, Linux and Windows are supported from the start.
-- Project fields (Project #17 Status) are not mirrored in v1.
+- Project fields (Project #17 Status) are not mirrored in v1. [ADR 0002](0002-mirror-the-project-status.md) decides how they are mirrored.
 
 ## Consequences
 
