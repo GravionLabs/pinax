@@ -1784,6 +1784,98 @@ mod issue_view {
         Ok(())
     }
 
+    #[test]
+    fn a_repository_view_is_answered_as_gh_prints_it() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        mirrored.git(&["init", "-q"])?;
+        mirrored.git(&["remote", "add", "origin", "git@github.com:o/r.git"])?;
+        let three = concat!(
+            r#"{"defaultBranchRef":{"name":"main"},"nameWithOwner":"O/R","#,
+            r#""owner":{"id":"MDQ6VXNlcjE=","login":"O"}}"#,
+            "\n"
+        );
+        let all = concat!(
+            r#"{"defaultBranchRef":{"name":"main"},"id":"R_kgDOWab3Tw","name":"R","#,
+            r#""nameWithOwner":"O/R","owner":{"id":"MDQ6VXNlcjE=","login":"O"},"#,
+            r#""url":"https://github.com/O/R"}"#,
+            "\n"
+        );
+        let three_fields = "nameWithOwner,owner,defaultBranchRef";
+        let all_fields = "id,name,nameWithOwner,url,owner,defaultBranchRef";
+        for (args, variables, expected) in [
+            (&["--json", three_fields][..], &[][..], three),
+            // `gh repo view` does not read `GH_REPO`.
+            (
+                &["--json", three_fields],
+                &[("GH_REPO", "o/other")][..],
+                three,
+            ),
+            (&["o/r", "--json", all_fields], &[], all),
+            (&["--json", all_fields, "github.com/O/r"], &[], all),
+        ] {
+            let args = [&["repo", "view"], args].concat();
+            let output = mirrored.gh(&args, variables)?;
+            assert_eq!(printed(&output), ok(expected), "{args:?}");
+            assert_eq!(mirrored.outcome(), "mirror", "{args:?}");
+        }
+        assert_eq!(mirrored.calls(), 0);
+        assert_eq!(mirrored.fixture.writes(), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn jq_is_applied_to_a_repository_view() -> Outcome {
+        if which(if cfg!(windows) { "jq.exe" } else { "jq" }).is_none() {
+            eprintln!("skipped: no jq");
+            return Ok(());
+        }
+        let mirrored = Mirrored::new()?;
+        for (fields, filter, expected) in [
+            ("nameWithOwner", ".nameWithOwner", "O/R\n"),
+            ("defaultBranchRef", ".defaultBranchRef.name", "main\n"),
+        ] {
+            let args = ["repo", "view", "o/r", "--json", fields, "--jq", filter];
+            let output = mirrored.gh(&args, &[])?;
+            assert_eq!(printed(&output), ok(expected), "{filter}");
+            assert_eq!(mirrored.outcome(), "mirror", "{filter}");
+        }
+        assert_eq!(mirrored.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_repository_view_cannot_answer_goes_to_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let passes = |args: &[&str], variables: &[(&str, &str)]| -> Outcome {
+            let before = mirrored.calls();
+            let output = mirrored.gh(args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(mirrored.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(mirrored.outcome(), "pass", "{args:?} {variables:?}");
+            Ok(())
+        };
+        let name = ["repo", "view", "o/r", "--json", "name"];
+        passes(&["repo", "view", "o/r", "--json", "description"], &[])?;
+        passes(&["repo", "view", "o/r", "--json", "name,isPrivate"], &[])?;
+        passes(&["repo", "view", "o/r", "--web"], &[])?;
+        passes(&["repo", "view", "o/r"], &[])?;
+        passes(&["repo", "view", "o/other", "--json", "name"], &[])?;
+        // No git remote, and `GH_REPO` names none for this command.
+        passes(&["repo", "view", "--json", "name"], &[("GH_REPO", "o/r")])?;
+        passes(&name, &[("GH_FORCE_TTY", "1")])?;
+        passes(&name, &[("GITHUB_QUOTA_CACHE", "off")])
+    }
+
+    #[test]
+    fn a_copy_without_the_repository_record_leaves_the_view_to_gh() -> Outcome {
+        let mirrored = Mirrored::with_files(&[("no-repository", "")])?;
+        let output = mirrored.gh(&["repo", "view", "o/r", "--json", "name"], &[])?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "pass");
+        Ok(())
+    }
+
     /// Pull request 5 of the branch `feat/x` closes issue 2.
     const OPEN_5: &str = r#"{"5": {"head": "feat/x", "state": "OPEN", "closes": [2]}}"#;
     const MERGED_5: &str = r#"{"5": {"head": "feat/x", "state": "MERGED", "closes": [2]}}"#;

@@ -1,9 +1,9 @@
 ---
 title: gh wrapper
-description: An optional gh wrapper that answers issue and pull request reads from the mirror, with an ETag cache and a call log.
+description: An optional gh wrapper that answers issue, pull request and repository reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), and [`gh repo view --json`](#repository-view-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
 
 ## Set up
 
@@ -62,6 +62,16 @@ The output is an array as `gh` prints it: the issues ordered by creation, the ne
 - A copy that has not had a full resync since pull requests were mirrored (it is migrated, not yet read again) may lack them all: it runs `gh` until the next refresh.
 
 The copy is as young as `max-age`. A change that no `gh pr` write of the wrapper made (a close on the web, a review, a push) is seen after the next refresh; `GITHUB_QUOTA_CACHE=off` reads live. The log line of an answered call has the cache result `mirror`.
+
+## Repository view from the mirror
+
+`gh repo view [<owner>/<repo>] --json <fields>` is answered from the copy under the conditions of `issue view` (a copy, no terminal, `GITHUB_QUOTA_CACHE` not `off`, refreshed by `max-age` first). The fields are `id`, `name`, `nameWithOwner`, `url`, `owner` and `defaultBranchRef`; the output is that of `gh` byte for byte, with the names in the case GitHub writes them.
+
+- The repository is the one named, `<owner>/<repo>` or `<host>/<owner>/<repo>`, else the git remote `gh` takes. As in `gh`, this command does not read `GH_REPO` and has no `-R`.
+- The only other flag is `--jq` (`jq` must be on `PATH`). Any other field (`description`, `isPrivate`, …) or flag (`--web`, `--branch`, `--template`), a URL and a name without its owner run `gh`.
+- The copy reads the repository with each [full resync](/refresh#full-resync), so a renamed repository or default branch is seen after the next one; `GITHUB_QUOTA_CACHE=off` reads live. A copy of an older pinax runs `gh` until its next refresh, and `defaultBranchRef` of a repository without a branch always does.
+
+The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 

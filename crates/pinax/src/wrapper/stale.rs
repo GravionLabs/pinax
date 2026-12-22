@@ -827,6 +827,12 @@ pub(crate) fn repository(named: Option<&str>) -> Option<Repository> {
     }
 }
 
+/// The repository of `gh repo view`: the one named, else a git remote. Unlike the
+/// other commands it does not read `GH_REPO`.
+pub(super) fn viewed_repository(named: Option<&str>) -> Option<Repository> {
+    named.map_or_else(remote_repository, named_repository)
+}
+
 /// `[host/]owner/repo` or a URL.
 fn named_repository(name: &str) -> Option<Repository> {
     if name.contains("://") || name.starts_with("git@") {

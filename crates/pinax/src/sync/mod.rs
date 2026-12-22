@@ -311,19 +311,20 @@ impl Mirror {
         refresh.last_event_id = events.last_id;
 
         if full || !events.complete {
-            let (issues, newest) = client.all_issues()?;
+            let all = client.all_issues()?;
             let pull_requests = client.all_pull_requests()?;
             let (comments, comments_since) = all_comments(client)?;
             refresh.comments_since = comments_since;
             let update = Update {
-                issues,
+                issues: all.issues,
                 comments,
                 pull_requests,
                 milestones: None,
+                repository: all.repository,
                 blockers: BTreeMap::new(),
                 replace_all: true,
                 state: SyncState {
-                    since: newest,
+                    since: all.newest,
                     etags,
                     last_full_resync: Some(rfc3339(now)),
                 },
@@ -356,6 +357,7 @@ impl Mirror {
             comments,
             pull_requests,
             milestones: None,
+            repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
             state: SyncState {

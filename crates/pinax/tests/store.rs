@@ -212,7 +212,7 @@ fn a_name_that_leaves_the_store_directory_is_refused() -> TestResult {
 fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     let root = TempDir::new()?;
     let path = open(root.path())?.path().to_owned();
-    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 11)?;
+    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 12)?;
 
     let result = open(root.path());
 
@@ -221,13 +221,66 @@ fn a_newer_schema_is_refused_and_names_both_versions() -> TestResult {
     };
     assert_eq!(
         error.to_string(),
-        "the store has schema version 11, this pinax supports up to version 10; update pinax"
+        "the store has schema version 12, this pinax supports up to version 11; update pinax"
     );
+    Ok(())
+}
+
+/// A store as pinax wrote it before it kept the repository itself.
+fn store_of_version_10(root: &Path) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let mut mirror = open(root)?;
+    let path = mirror.path().to_owned();
+    mirror.write_issue(&issue(5))?;
+    mirror.write_sync_state(&SyncState {
+        since: Some("2026-12-20T00:00:00Z".to_owned()),
+        etags: [("issues".to_owned(), "\"a\"".to_owned())].into(),
+        last_full_resync: Some("2026-12-19T00:00:00Z".to_owned()),
+    })?;
+    drop(mirror);
+    rusqlite::Connection::open(&path)?
+        .execute_batch("DROP TABLE repository; PRAGMA user_version = 10;")?;
+    Ok(path)
+}
+
+#[test]
+fn a_store_of_version_10_keeps_its_issues_and_is_due_for_a_full_resync() -> TestResult {
+    let root = TempDir::new()?;
+    store_of_version_10(root.path())?;
+
+    let mirror = open(root.path())?;
+
+    assert_eq!(mirror.issue(5)?, Some(issue(5)));
+    assert_eq!(mirror.repository()?, None);
+    let state = mirror.sync_state()?;
+    assert_eq!(state.since.as_deref(), Some("2026-12-20T00:00:00Z"));
+    assert_eq!(state.last_full_resync, None);
+    Ok(())
+}
+
+#[test]
+fn a_failed_migration_of_version_10_changes_nothing() -> TestResult {
+    let root = TempDir::new()?;
+    let path = store_of_version_10(root.path())?;
+    // The migration creates this table and fails.
+    rusqlite::Connection::open(&path)?.execute_batch("CREATE TABLE repository (x);")?;
+
+    let result = open(root.path());
+
+    assert!(result.is_err(), "{result:?}");
+    let connection = rusqlite::Connection::open(&path)?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, 10);
+    let resync: String =
+        connection.query_row("SELECT last_full_resync FROM sync_state", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(resync, "2026-12-19T00:00:00Z");
     Ok(())
 }
 
 /// Takes a store back to version 9, before it kept the pull requests.
 const TO_VERSION_9: &str = "
+    DROP TABLE repository;
     DROP TABLE closes;
     DROP TABLE pull_request_label;
     DROP TABLE pull_request;

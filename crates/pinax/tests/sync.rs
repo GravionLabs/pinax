@@ -15,7 +15,7 @@ use pinax::sync::{Api, Environment, Token};
 use pinax::{
     Actor, Comment, Cost, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo, Mirror,
     Outcome, PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter,
-    ReadyFilter, Refresh, RefreshOptions, State, StateFilter,
+    ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -142,6 +142,8 @@ struct Data {
     milestones: Vec<Value>,
     /// By label name; `ededed` for any other one.
     label_colors: BTreeMap<String, String>,
+    /// The fields of the repository itself; without them GitHub sends none.
+    repository: Option<Value>,
 }
 
 struct FakeGitHub {
@@ -419,7 +421,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .map(|(number, issue)| node(data, *number, issue))
             .collect();
         let newest = data.issues.values().map(|issue| &issue.updated_at).max();
-        json!({
+        let mut repository = json!({
             "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
             "issues": {
                 "nodes": nodes,
@@ -428,7 +430,19 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                     "endCursor": (after + 1).to_string(),
                 },
             },
-        })
+        });
+        // Only what the query asks for.
+        for (field, value) in data
+            .repository
+            .iter()
+            .filter_map(Value::as_object)
+            .flatten()
+        {
+            if query.contains(field.as_str()) {
+                repository[field] = value.clone();
+            }
+        }
+        repository
     } else if query.contains("pullRequests(") {
         let nodes: Vec<_> = data
             .pull_requests
@@ -848,9 +862,88 @@ fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestRes
     Ok(())
 }
 
-/// Takes a store of version 10 back to version 7, before it kept the details,
-/// the search index and the pull requests.
+fn fake_repository(default_branch: Option<&str>) -> Value {
+    json!({
+        "id": "R_kgDOWab3Tw",
+        "name": "R",
+        "nameWithOwner": "O/R",
+        "url": "https://github.com/O/R",
+        "owner": { "id": "MDQ6VXNlcjE=", "login": "O" },
+        "defaultBranchRef": default_branch.map(|name| json!({ "name": name })),
+    })
+}
+
+fn repository_info(default_branch: Option<&str>) -> RepositoryInfo {
+    RepositoryInfo {
+        id: "R_kgDOWab3Tw".to_owned(),
+        name: "R".to_owned(),
+        name_with_owner: "O/R".to_owned(),
+        url: "https://github.com/O/R".to_owned(),
+        owner_id: "MDQ6VXNlcjE=".to_owned(),
+        owner_login: "O".to_owned(),
+        default_branch: default_branch.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_full_resync_stores_the_repository_and_an_incremental_refresh_keeps_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().repository = Some(fake_repository(Some("main")));
+    assert_eq!(fixture.mirror()?.repository()?, None);
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    let main = Some(repository_info(Some("main")));
+    assert_eq!(fixture.mirror()?.repository()?, main);
+
+    // A renamed default branch is seen by the next full resync only.
+    fixture.server.data().repository = Some(fake_repository(Some("trunk")));
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(fixture.mirror()?.repository()?, main);
+
+    fixture.environment.wait(24 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    let trunk = Some(repository_info(Some("trunk")));
+    assert_eq!(fixture.mirror()?.repository()?, trunk);
+    Ok(())
+}
+
+#[test]
+fn a_repository_without_a_branch_is_stored_and_an_incomplete_answer_is_not() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut incomplete = fake_repository(Some("main"));
+    incomplete["owner"] = Value::Null;
+    fixture.server.data().repository = Some(incomplete);
+    // The issues are stored all the same.
+    fixture.refresh()?;
+    assert_eq!(fixture.mirror()?.repository()?, None);
+    assert!(fixture.mirror()?.issue(1)?.is_some());
+
+    fixture.server.data().repository = Some(fake_repository(None));
+    fixture.environment.wait(24 * 60 * 60);
+    fixture.refresh()?;
+    assert_eq!(fixture.mirror()?.repository()?, Some(repository_info(None)));
+    Ok(())
+}
+
+#[test]
+fn a_store_of_schema_version_10_gets_the_repository_with_its_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().repository = Some(fake_repository(Some("main")));
+    let path = fixture.mirror()?.path().to_owned();
+    rusqlite::Connection::open(path)?
+        .execute_batch("DROP TABLE repository; PRAGMA user_version = 10;")?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    let main = Some(repository_info(Some("main")));
+    assert_eq!(fixture.mirror()?.repository()?, main);
+    Ok(())
+}
+
+/// Takes a store of version 11 back to version 7, before it kept the details,
+/// the search index, the pull requests and the repository.
 const TO_VERSION_7: &str = "
+    DROP TABLE repository;
     DROP TABLE closes;
     DROP TABLE pull_request_label;
     DROP TABLE pull_request;

@@ -46,6 +46,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
     let mut mirror = Mirror::open_in(root, "github.com", "GravionLabs", repo)?;
     mirror.apply(&Update {
         milestones: None,
+        repository: None,
         issues,
         comments: Vec::new(),
         pull_requests: Vec::new(),
@@ -282,6 +283,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
     };
     mirror.apply(&Update {
         milestones: None,
+        repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
         pull_requests: Vec::new(),
@@ -661,6 +663,7 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
     let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
     mirror.apply(&Update {
         milestones: None,
+        repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
         pull_requests: vec![

@@ -309,11 +309,23 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         json!({ "message": "Bad credentials" })
     } else if request.starts_with("POST /graphql") {
         let newest = if edits.is_empty() { TIME } else { EDITED };
+        // The names in another case than the callers write them.
         let mut repository = json!({
+            "id": "R_kgDOWab3Tw",
+            "name": "R",
+            "nameWithOwner": "O/R",
+            "url": "https://github.com/O/R",
+            "owner": { "id": "MDQ6VXNlcjE=", "login": "O" },
+            "defaultBranchRef": { "name": "main" },
             "newest": { "nodes": [{ "updatedAt": newest }] },
             "issues": { "nodes": issues(root, &edits), "pageInfo": { "hasNextPage": false } },
             "pullRequests": { "nodes": pull_requests(root), "pageInfo": { "hasNextPage": false } },
         });
+        // With the file `no-repository` in the fixture root the copy gets no
+        // record of the repository, as a migrated one before its full resync.
+        if root.join("no-repository").exists() {
+            repository["id"] = Value::Null;
+        }
         // The answers to the aliases `i<n>` and `p<n>` of a query for single
         // issues or pull requests.
         for issue in issues(root, &edits).as_array().into_iter().flatten() {
