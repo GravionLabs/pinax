@@ -5,12 +5,22 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.18.1] — 2026-12-22
+
+### Bug Fixes
+- **wrapper**: A merge of a new pull request and a comment edit keep the refresh incremental (#133) (#134)
+
+
 ## [0.18.0] — 2026-12-22
 
 ### Bug Fixes
 - **release**: Changelog without split commits, v0.15.1 notes corrected (#93) (#120)
 - **wrapper**: A gh pr write marks its pull request and closing issues, not the whole repository (#91) (#121)
 - **sync**: Concurrent refreshes of one store ask GitHub once (#103) (#131)
+
+
+### Documentation
+- Update CHANGELOG.md for v0.18.0 [skip ci]
 
 
 ### Features
