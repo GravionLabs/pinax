@@ -1,7 +1,7 @@
 //! The SQLite store of one repository, shared by all checkouts and worktrees.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
@@ -13,6 +13,9 @@ use serde::Serialize;
 
 const DATABASE_FILE: &str = "store.db";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Next to the database; a refresh that asks GitHub holds a lock on it.
+const REFRESH_LOCK_FILE: &str = "refresh.lock";
+const REFRESH_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// One entry per schema version: entry `n` migrates version `n` to `n + 1`.
 /// A released entry never changes; a schema change appends a new one.
@@ -607,7 +610,7 @@ impl Mirror {
         let directory = root.join(&host).join(&owner).join(&repo);
         fs::create_dir_all(&directory)?;
         let path = directory.join(DATABASE_FILE);
-        create_private(&path)?;
+        drop(create_private(&path)?);
 
         let mut connection = Connection::open(&path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
@@ -909,6 +912,27 @@ impl Mirror {
     /// The state directory, and the names of the repository in lower case.
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Waits up to `limit` for the lock that one refresh of this store holds at
+    /// a time, until the file is dropped or its process dies. `None` when
+    /// another one still holds it then, or when the file cannot be used.
+    pub(crate) fn lock_refresh(&self, limit: Duration) -> Option<File> {
+        let file = create_private(&self.path.with_file_name(REFRESH_LOCK_FILE)).ok()?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(TryLockError::WouldBlock) => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    thread::sleep(left.min(REFRESH_LOCK_POLL));
+                }
+                Err(TryLockError::Error(_)) => return None,
+            }
+        }
     }
 
     /// To watch the statements a query runs.
@@ -1816,9 +1840,10 @@ pub(crate) fn state_directory() -> Result<PathBuf> {
         .ok_or(Error::NoStateDirectory)
 }
 
-/// Creates the database file for the owner only, before SQLite would create it
-/// with the default mode. SQLite gives the WAL files the mode of the database.
-fn create_private(path: &Path) -> Result<()> {
+/// Opens or creates a file for the owner only. The database is created this way
+/// before SQLite would do it with the default mode; SQLite gives the WAL files
+/// the mode of the database.
+fn create_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1832,8 +1857,7 @@ fn create_private(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    drop(file);
-    Ok(())
+    Ok(file)
 }
 
 /// The switch to WAL reports a busy database at once instead of waiting, so two

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::{Gh, cache, stale};
 use crate::store::{self, Actor, Issue, Label, Mirror, PullRequest, PullRequestState, State};
@@ -555,6 +555,10 @@ impl Environment for Through<'_> {
 
     fn now(&self) -> SystemTime {
         self.environment.now()
+    }
+
+    fn refresh_wait(&self) -> Duration {
+        self.environment.refresh_wait()
     }
 }
 

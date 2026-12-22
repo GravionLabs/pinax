@@ -11,6 +11,8 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 `pinax refresh` always asks GitHub. When the refresh of a query fails, the query answers nothing.
 
+When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
+
 ## What a refresh reads
 
 The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL.

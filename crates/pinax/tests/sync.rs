@@ -7,8 +7,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
@@ -146,6 +146,8 @@ struct Data {
     repository: Option<Value>,
     /// The errors next to the data of every page of the full sync of issues.
     page_errors: Vec<Value>,
+    /// How long every answer takes.
+    delay: Duration,
 }
 
 struct FakeGitHub {
@@ -264,7 +266,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         status,
         body: String::from_utf8_lossy(&body).into_owned(),
     });
+    let delay = data.delay;
     drop(data);
+    thread::sleep(delay);
     let length = answer.len();
     write!(
         reader.get_mut(),
@@ -592,6 +596,7 @@ fn pull_request_node(data: &Data, number: u64, pull_request: &FakePullRequest) -
     })
 }
 
+#[derive(Clone)]
 struct FakeEnvironment {
     variables: BTreeMap<String, String>,
     /// (host, account or `None` for the active one) to token.
@@ -600,6 +605,11 @@ struct FakeEnvironment {
     config: PathBuf,
     servers: BTreeMap<String, String>,
     now: Cell<SystemTime>,
+    /// How far each look at the clock moves it.
+    tick: Duration,
+    refresh_wait: Duration,
+    /// Told when a refresh is about to ask GitHub.
+    asking: Option<mpsc::Sender<()>>,
 }
 
 impl FakeEnvironment {
@@ -615,6 +625,9 @@ impl FakeEnvironment {
                 .collect(),
             // 2026-12-20T00:00:00Z
             now: Cell::new(UNIX_EPOCH + Duration::from_hours(499_368)),
+            tick: Duration::ZERO,
+            refresh_wait: Duration::from_mins(1),
+            asking: None,
         }
     }
 
@@ -653,6 +666,10 @@ impl Environment for FakeEnvironment {
     }
 
     fn api(&self, host: &str) -> Api {
+        if let Some(asking) = &self.asking {
+            // Nobody listens any more after the first refresh.
+            let _ = asking.send(());
+        }
         // An unknown host has an address nothing listens on.
         let url = self
             .servers
@@ -665,7 +682,13 @@ impl Environment for FakeEnvironment {
     }
 
     fn now(&self) -> SystemTime {
-        self.now.get()
+        let now = self.now.get();
+        self.now.set(now + self.tick);
+        now
+    }
+
+    fn refresh_wait(&self) -> Duration {
+        self.refresh_wait
     }
 }
 
@@ -1806,6 +1829,236 @@ fn a_mark_set_during_a_refresh_stays() -> TestResult {
     mirror.refresh_in(&WriteMeanwhile(&fixture), &RefreshOptions::default())?;
 
     assert_eq!(mirror.stale()?.numbers.into_iter().collect::<Vec<_>>(), [1]);
+    Ok(())
+}
+
+/// Two refreshes that start together, each with a `Mirror` of its own, against
+/// a server that answers slowly.
+fn refresh_together(fixture: &Fixture) -> Result<[Refresh; 2], Box<dyn Error + Send + Sync>> {
+    fixture.server.data().delay = Duration::from_millis(50);
+    let root = &fixture.root.0;
+    let start = Barrier::new(2);
+    let refresh = |environment: FakeEnvironment| -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+        let mirror = Mirror::open_in(root, "github.com", "o", "r");
+        start.wait();
+        Ok(mirror?.refresh_in(&environment, &RefreshOptions::default())?)
+    };
+    thread::scope(|scope| {
+        let environment = fixture.environment.clone();
+        let other = scope.spawn(|| refresh(environment));
+        let one = refresh(fixture.environment.clone());
+        Ok([one?, other.join().map_err(|_| "a refresh panicked")??])
+    })
+}
+
+/// Runs `second` while a refresh in `environment` waits for the slow server.
+/// The first result is that of this refresh.
+fn refresh_during<T>(
+    fixture: &Fixture,
+    mut environment: FakeEnvironment,
+    second: impl FnOnce() -> T,
+) -> Result<(pinax::sync::Result<Refresh>, T), Box<dyn Error + Send + Sync>> {
+    fixture.server.data().delay = Duration::from_millis(50);
+    let (sender, asking) = mpsc::channel();
+    environment.asking = Some(sender);
+    let mut mirror = fixture.mirror()?;
+    thread::scope(|scope| {
+        let first =
+            scope.spawn(move || mirror.refresh_in(&environment, &RefreshOptions::default()));
+        asking.recv()?;
+        let second = second();
+        Ok((first.join().map_err(|_| "a refresh panicked")?, second))
+    })
+}
+
+fn refresh_lock(fixture: &Fixture) -> PathBuf {
+    fixture.root.0.join("github.com/o/r/refresh.lock")
+}
+
+fn count(outcomes: [Refresh; 2], outcome: Outcome) -> usize {
+    let same = |refresh: &&Refresh| refresh.outcome == outcome;
+    outcomes.iter().filter(same).count()
+}
+
+#[test]
+fn two_refreshes_of_a_marked_store_read_it_once() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.mirror()?.mark_all_stale()?;
+    let log = fixture.root.0.join("refresh/2026-12-20.tsv");
+    let before = fs::read_to_string(&log)?.lines().count();
+
+    let refreshes = refresh_together(&fixture)?;
+
+    assert_eq!(count(refreshes, Outcome::Full), 1, "{refreshes:?}");
+    assert_eq!(count(refreshes, Outcome::Skipped), 1, "{refreshes:?}");
+    for refresh in refreshes {
+        let free = refresh.cost == Cost::default();
+        assert_eq!(free, refresh.outcome == Outcome::Skipped, "{refresh:?}");
+    }
+    // Only a full resync lists the comments by their creation.
+    let requests = fixture.server.take_requests();
+    let full = |request: &&Request| request.path.contains("comments?sort=created");
+    assert_eq!(requests.iter().filter(full).count(), 1);
+    assert_eq!(fs::read_to_string(&log)?.lines().count(), before + 1);
+    assert!(fixture.mirror()?.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn two_refreshes_of_an_old_copy_send_one_set_of_conditional_requests() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+
+    let refreshes = refresh_together(&fixture)?;
+
+    assert_eq!(count(refreshes, Outcome::Incremental), 1, "{refreshes:?}");
+    assert_eq!(count(refreshes, Outcome::Skipped), 1, "{refreshes:?}");
+    assert_eq!(
+        methods(&fixture.server.take_requests()),
+        [("GET", 304); 4],
+        "the events, the issues, the comments and the milestones"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_began_during_the_wait_is_not_in_the_future() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    let first = fixture.environment.clone();
+    first.wait(5);
+    // Its clock is before the first refresh when it starts, and after it later.
+    let mut second = fixture.environment.clone();
+    second.tick = Duration::from_secs(10);
+
+    let (first, second) = refresh_during(&fixture, first, || {
+        fixture
+            .mirror()?
+            .refresh_in(&second, &RefreshOptions::default())
+    })?;
+
+    assert_eq!(first?.outcome, Outcome::Incremental);
+    assert_eq!(second?.outcome, Outcome::Skipped);
+    Ok(())
+}
+
+#[test]
+fn force_and_full_ask_github_after_the_wait() -> TestResult {
+    let force = RefreshOptions {
+        force: true,
+        ..RefreshOptions::default()
+    };
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    for (options, outcome) in [(force, Outcome::Incremental), (full, Outcome::Full)] {
+        // Never synced: without the wait, `force` would be a full resync too.
+        let fixture = Fixture::new()?;
+
+        let (first, second) = refresh_during(&fixture, fixture.environment.clone(), || {
+            fixture.mirror()?.refresh_in(&fixture.environment, &options)
+        })?;
+
+        assert_eq!(first?.outcome, Outcome::Full);
+        let second = second?;
+        assert_eq!(second.outcome, outcome);
+        assert!(second.cost.rest_calls > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mark_set_during_a_refresh_is_answered_by_the_waiting_one() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let (first, second) = refresh_during(&fixture, fixture.environment.clone(), || {
+        let mut mirror = fixture.mirror()?;
+        mirror.mark_stale(&[2])?;
+        mirror.refresh_in(&fixture.environment, &RefreshOptions::default())
+    })?;
+
+    assert_eq!(first?.outcome, Outcome::Full);
+    assert_eq!(second?.outcome, Outcome::Incremental);
+    assert!(asked(&fixture.server.take_requests(), 2).0);
+    assert!(fixture.mirror()?.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_refresh_releases_the_lock_and_the_waiting_one_asks_itself() -> TestResult {
+    let fixture = Fixture::new()?;
+    let refused = fixture.environment.clone().set("GH_TOKEN", "other");
+
+    let (first, second) = refresh_during(&fixture, refused.clone(), || {
+        fixture
+            .mirror()?
+            .refresh_in(&fixture.environment, &RefreshOptions::default())
+    })?;
+
+    assert!(first.is_err());
+    assert_eq!(second?.outcome, Outcome::Full);
+
+    refused.wait(31);
+    let mut mirror = fixture.mirror()?;
+    let failed = mirror.refresh_in(&refused, &RefreshOptions::default());
+    assert!(failed.is_err());
+    // The mirror is still open.
+    fs::File::open(refresh_lock(&fixture))?.try_lock()?;
+    Ok(())
+}
+
+#[test]
+fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.environment.refresh_wait = Duration::from_millis(200);
+    let lock = fs::File::open(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+    let started = Instant::now();
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    Ok(())
+}
+
+#[test]
+fn a_young_copy_is_answered_without_the_lock() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.environment.refresh_wait = Duration::from_secs(5);
+    let lock = fs::File::open(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+    let started = Instant::now();
+
+    let refresh = fixture
+        .mirror()?
+        .refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Skipped);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+fn a_lock_file_that_cannot_be_used_does_not_fail_the_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fs::remove_file(refresh_lock(&fixture))?;
+    fs::create_dir(refresh_lock(&fixture))?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_lock_file_is_for_the_owner_only() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::synced()?;
+
+    let mode = fs::metadata(refresh_lock(&fixture))?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     Ok(())
 }
 
