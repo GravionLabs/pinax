@@ -47,16 +47,29 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
         "assignees": list(vec![json!({ "login": "hubot" })]),
         "subIssues": links(sub_issues),
         "blockedBy": links(blocked_by),
+        "projectItems": list(vec![json!({
+            "project": { "number": 17, "owner": { "login": "o" } },
+            "fieldValueByName": { "name": "Todo" },
+        })]),
     })
 }
 
 /// Issue 1 is a Feature with the sub-issues 2 and 3; 3 is blocked by 2. Issue 4
 /// is a PBI of milestone `M002 second` without the label `ready`. Issue 5 is
 /// closed, without a milestone, and was updated before the others. An edited
-/// issue has its new body and was updated at [`EDITED`].
-fn issues(edits: &BTreeMap<u64, String>) -> Value {
+/// issue has its new body and was updated at [`EDITED`]. A number of
+/// [`added_pull_requests`] is no issue.
+fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
+    let added = added_pull_requests(root);
+    if let Some(issues) = issues.as_array_mut() {
+        issues.retain(|issue| !added.contains_key(&issue["number"].to_string()));
+    }
+    let projects = projects(root);
     for issue in issues.as_array_mut().into_iter().flatten() {
+        if let Some(nodes) = projects.get(&issue["number"].to_string()) {
+            issue["projectItems"]["nodes"] = nodes.clone();
+        }
         if let Some(body) = issue["number"]
             .as_u64()
             .and_then(|number| edits.get(&number))
@@ -91,11 +104,31 @@ fn original_issues() -> Value {
     ])
 }
 
+/// The Project items of the file `projects.json` of the fixture root, when
+/// there is one: `{"<number>": [<item node>]}`. An issue it does not name is in
+/// Project 17 of `o` with the Status `Todo`.
+fn projects(root: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(root.join("projects.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The pull requests of the file `pulls.json` of the fixture root, when there is
+/// one: `{"<number>": {"head": "<branch>", "state": "OPEN", "closes": [<n>]}}`.
+/// The list of changed issues does not name them.
+fn added_pull_requests(root: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(root.join("pulls.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 /// Pull request 10 is open and closes issue 2, 11 is an open draft that closes
 /// issue 2 and 4 of another repository, 12 is merged and closes issue 3, 13 was
 /// closed without a merge and closes issue 4. The higher the number, the older
 /// the update. With the file `no-closes` in the fixture root none of them closes
-/// an issue.
+/// an issue. Those of [`added_pull_requests`] follow.
 fn pull_requests(root: &Path) -> Value {
     let node = |number: u64, state: &str, draft: bool, closes: Value, updated: &str| {
         json!({
@@ -174,6 +207,21 @@ fn pull_requests(root: &Path) -> Value {
             pull["closingIssuesReferences"]["nodes"] = json!([]);
         }
     }
+    for (number, added) in added_pull_requests(root) {
+        let issues = added["closes"].as_array().into_iter().flatten();
+        let links = issues.filter_map(Value::as_u64).map(|n| link("r", n));
+        let mut pull = node(
+            number.parse().unwrap_or(0),
+            added["state"].as_str().unwrap_or("OPEN"),
+            false,
+            links.collect(),
+            TIME,
+        );
+        pull["headRefName"] = added["head"].clone();
+        if let Some(pulls) = pulls.as_array_mut() {
+            pulls.push(pull);
+        }
+    }
     pulls
 }
 
@@ -232,6 +280,12 @@ fn broken(root: &Path, request: &str, body: &[u8]) -> bool {
         })
 }
 
+/// Whether the request asks for Projects and the token lacks `read:project`: the
+/// file `no-project-scope` in the fixture root says so.
+fn lacks_project_scope(root: &Path, body: &[u8]) -> bool {
+    root.join("no-project-scope").exists() && String::from_utf8_lossy(body).contains("projectItems")
+}
+
 /// Anything but a `GET` and a GraphQL query is a write.
 fn is_write(request: &str, body: &[u8]) -> bool {
     if request.starts_with("GET ") {
@@ -277,18 +331,50 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
 
     let answer = if !access {
         json!({ "message": "Bad credentials" })
+    } else if lacks_project_scope(root, &body) {
+        json!({ "data": null, "errors": [{ "type": "INSUFFICIENT_SCOPES", "message": "scope" }] })
     } else if request.starts_with("POST /graphql") {
         let newest = if edits.is_empty() { TIME } else { EDITED };
+        // The names in another case than the callers write them.
         let mut repository = json!({
+            "id": "R_kgDOWab3Tw",
+            "name": "R",
+            "nameWithOwner": "O/R",
+            "url": "https://github.com/O/R",
+            "owner": { "id": "MDQ6VXNlcjE=", "login": "O" },
+            "defaultBranchRef": { "name": "main" },
             "newest": { "nodes": [{ "updatedAt": newest }] },
-            "issues": { "nodes": issues(&edits), "pageInfo": { "hasNextPage": false } },
+            "issues": { "nodes": issues(root, &edits), "pageInfo": { "hasNextPage": false } },
             "pullRequests": { "nodes": pull_requests(root), "pageInfo": { "hasNextPage": false } },
         });
-        // The answer to the aliases `i<n>` of a query for single issues.
-        for issue in issues(&edits).as_array().into_iter().flatten() {
+        // With the file `no-repository` in the fixture root the copy gets no
+        // record of the repository, as a migrated one before its full resync.
+        if root.join("no-repository").exists() {
+            repository["id"] = Value::Null;
+        }
+        // With the file `no-contents` the token cannot read the contents of the
+        // repository, and so not its default branch.
+        let mut errors = Vec::new();
+        if root.join("no-contents").exists() && String::from_utf8_lossy(&body).contains("newest:") {
+            repository["defaultBranchRef"] = Value::Null;
+            errors.push(json!({
+                "type": "FORBIDDEN",
+                "path": ["repository", "defaultBranchRef"],
+                "message": "Resource not accessible by personal access token",
+            }));
+        }
+        // The answers to the aliases `i<n>` and `p<n>` of a query for single
+        // issues or pull requests.
+        for issue in issues(root, &edits).as_array().into_iter().flatten() {
             repository[format!("i{}", issue["number"])] = issue.clone();
         }
-        json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
+        for pull in pull_requests(root).as_array().into_iter().flatten() {
+            repository[format!("p{}", pull["number"])] = pull.clone();
+        }
+        json!({
+            "data": { "rateLimit": { "cost": 1 }, "repository": repository },
+            "errors": errors,
+        })
     } else if request.starts_with("GET /repos/o/r/issues/2") {
         // The blocker of issue 3, read from the other repositories of the owner.
         json!({ "number": 2, "state": "open", "state_reason": null, "updated_at": TIME })

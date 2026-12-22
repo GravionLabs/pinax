@@ -7,9 +7,11 @@ GitHub is the only source of truth; pinax never writes through its copy. There i
 
 ## When a query refreshes
 
-A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is.
+A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is: it reads the marked issues and pull requests, or everything when the whole repository is marked. A marked number the copy does not know is asked for as an issue and as a pull request.
 
 `pinax refresh` always asks GitHub. When the refresh of a query fails, the query answers nothing.
+
+When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
 
 ## What a refresh reads
 
@@ -21,9 +23,17 @@ GitHub lists pull requests among the changed issues and names them in the issue 
 
 Pull requests are kept apart from the issues: no issue query (`ready`, `list`, `show` and the others) answers one. Their comments, reviews, checks and files are not mirrored.
 
+## Project Status
+
+A refresh reads the Projects each issue is in, up to the field `Status` of each: the owner and number of the Project and the name of the option. Other fields are not mirrored, and pinax writes none. [`show` and `list`](/commands) print the Status and `list --status <name>` filters by it; `ready` and `blocked` ignore it.
+
+The token needs the scope `read:project`, which the default `gh auth login` token does not have; add it with `gh auth refresh -s read:project`. Without it the refresh still succeeds, the Status stays unknown, `pinax status` says so once in its text and sets `project_scope_missing` in its JSON. Turn the reading off with [`project-status = false`](/configuration#configuration-file).
+
+A change of a Status does not change the `updatedAt` of the issue; a refresh learns of it from the issue events. After the scope is added, the Status of unchanged issues fills in with the next full resync (`pinax refresh --full`).
+
 ## Full resync
 
-All issues, comments and pull requests are read again once a day, or with `pinax refresh --full`. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again once a day, with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 

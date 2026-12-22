@@ -4,15 +4,17 @@
   "title": "pinax report --json",
   "description": "Who uses the GitHub quota on one UTC day.",
   "type": "object",
-  "required": ["day", "calls", "mirror", "hours"],
+  "required": ["day", "calls", "mirror", "answers", "not_mirrored", "hours"],
   "additionalProperties": false,
   "properties": {
     "day": { "type": "string", "description": "UTC day, YYYY-MM-DD." },
     "calls": { "$ref": "#/$defs/calls" },
     "mirror": { "$ref": "#/$defs/refreshes" },
+    "answers": { "$ref": "#/$defs/answers" },
+    "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "hours": {
       "type": "array",
-      "description": "The hours with a call or a mirror refresh, in order.",
+      "description": "The hours with a call, a mirror refresh or an answer of the mirror, in order.",
       "items": { "$ref": "#/$defs/hour" }
     }
   },
@@ -26,7 +28,7 @@
       "properties": {
         "quota": {
           "type": "object",
-          "description": "The quota the calls cost, estimated from the call log: a hit or mirror call costs 0, any other call of a class 1. The mirror's refreshes are not in it.",
+          "description": "The quota the calls cost, estimated from the call log: a hit, mirror or revalidated call costs 0, any other call of a class 1. The mirror's refreshes are not in it.",
           "required": ["rest_requests", "graphql_points", "search_requests"],
           "additionalProperties": false,
           "properties": {
@@ -47,12 +49,13 @@
         "saved": {
           "type": "object",
           "description": "Calls that cost no quota.",
-          "required": ["calls", "cache_hit", "mirror"],
+          "required": ["calls", "cache_hit", "mirror", "revalidated"],
           "additionalProperties": false,
           "properties": {
-            "calls": { "$ref": "#/$defs/count", "description": "cache_hit + mirror." },
+            "calls": { "$ref": "#/$defs/count", "description": "cache_hit + mirror + revalidated." },
             "cache_hit": { "$ref": "#/$defs/count" },
-            "mirror": { "$ref": "#/$defs/count" }
+            "mirror": { "$ref": "#/$defs/count" },
+            "revalidated": { "$ref": "#/$defs/count" }
           }
         },
         "total": { "$ref": "#/$defs/count" },
@@ -61,7 +64,7 @@
         "other": { "$ref": "#/$defs/count" },
         "cache": {
           "type": "object",
-          "required": ["hit", "miss", "pass", "mirror"],
+          "required": ["hit", "miss", "pass", "mirror", "revalidated"],
           "additionalProperties": false,
           "properties": {
             "hit": { "$ref": "#/$defs/count" },
@@ -70,6 +73,10 @@
             "mirror": {
               "$ref": "#/$defs/count",
               "description": "Answered from the mirror, without asking GitHub."
+            },
+            "revalidated": {
+              "$ref": "#/$defs/count",
+              "description": "Conditional reads of the caller that GitHub answered with 304."
             }
           }
         }
@@ -86,14 +93,65 @@
         "graphql_points": { "$ref": "#/$defs/count" }
       }
     },
+    "answers": {
+      "type": "object",
+      "description": "What the mirror answered, by who asked.",
+      "required": ["gh", "cli", "mcp", "total"],
+      "additionalProperties": false,
+      "properties": {
+        "gh": { "$ref": "#/$defs/count", "description": "gh calls answered from the mirror." },
+        "cli": { "$ref": "#/$defs/count", "description": "Queries of the command line." },
+        "mcp": { "$ref": "#/$defs/count", "description": "Tool calls of the MCP server." },
+        "total": { "$ref": "#/$defs/count" }
+      }
+    },
+    "not_mirrored": {
+      "type": "object",
+      "description": "The reads of the day that the call log gives a reason for: why the mirror did not answer them.",
+      "required": ["calls", "reasons", "without_mirror"],
+      "additionalProperties": false,
+      "properties": {
+        "calls": { "$ref": "#/$defs/count" },
+        "reasons": {
+          "type": "array",
+          "description": "The most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["reason", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string",
+                "description": "As in the call log, no-store without its repository."
+              },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        },
+        "without_mirror": {
+          "type": "array",
+          "description": "The repositories without a copy, the most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "repo": { "type": "string", "description": "<owner>/<repo>." },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
+      }
+    },
     "hour": {
       "type": "object",
-      "required": ["hour", "calls", "mirror", "by_directory_and_agent", "by_call", "polls"],
+      "required": ["hour", "calls", "mirror", "answers", "by_directory_and_agent", "by_call", "polls"],
       "additionalProperties": false,
       "properties": {
         "hour": { "$ref": "#/$defs/count" },
         "calls": { "$ref": "#/$defs/calls" },
         "mirror": { "$ref": "#/$defs/refreshes" },
+        "answers": { "$ref": "#/$defs/answers" },
         "by_directory_and_agent": {
           "type": "array",
           "items": {

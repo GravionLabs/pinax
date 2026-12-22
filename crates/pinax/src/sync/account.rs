@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use std::{fmt, fs, io};
 
 use super::{Error, Result};
@@ -88,6 +88,12 @@ pub trait Environment {
 
     fn now(&self) -> SystemTime {
         SystemTime::now()
+    }
+
+    /// How long a refresh waits for another one of the same store before it
+    /// asks GitHub all the same.
+    fn refresh_wait(&self) -> Duration {
+        Duration::from_mins(1)
     }
 }
 

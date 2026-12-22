@@ -1,7 +1,8 @@
 //! The `gh` wrapper: `pinax gh …` logs one line per call, answers
 //! `gh issue view --json` from the mirror when it can do so exactly, revalidates
 //! plain REST reads with an `ETag` cache (a `304` costs no quota) and runs every
-//! other call of the real `gh` unchanged.
+//! other call of the real `gh` unchanged. Of a read the caller revalidates
+//! itself (`-i` with an `If-*` header) it reads the status on the way through.
 //!
 //! It never chooses an account and never sends a token itself: `gh` does both,
 //! and the refresh of the mirror takes its token from `gh`. Every cached read
@@ -16,7 +17,7 @@ mod stale;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -55,7 +56,8 @@ const GH: &str = if cfg!(windows) { "gh.exe" } else { "gh" };
 /// Runs one `gh` call and returns its exit code. A write of issues is awaited,
 /// and marks them stale in the store when it succeeded. On Unix any other call
 /// that is not answered from the mirror or the cache replaces this process with
-/// the real `gh`.
+/// the real `gh`, except a logged conditional read, which is awaited for its
+/// status.
 #[must_use]
 pub fn run(args: &[OsString]) -> i32 {
     run_in(args, &System)
@@ -90,18 +92,21 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         path: real,
         skip: env::join_paths(&skip).unwrap_or_default(),
     };
-    if let Some(stdout) = mirror::answer(&gh, args, environment) {
-        if let Some(line) = &line {
-            log::append(line, "mirror");
+    let reason = match mirror::answer(&gh, args, environment) {
+        Ok(stdout) => {
+            if let Some(line) = &line {
+                log::append(line, "mirror", None);
+            }
+            let mut out = std::io::stdout();
+            let _ = out.write_all(&stdout);
+            let _ = out.flush();
+            return 0;
         }
-        let mut out = std::io::stdout();
-        let _ = out.write_all(&stdout);
-        let _ = out.flush();
-        return 0;
-    }
+        Err(reason) => mirror::is_read(args).then(|| reason.to_string()),
+    };
     if let Some(answer) = cache::answer(&gh, args) {
         if let Some(line) = &line {
-            log::append(line, if answer.hit { "hit" } else { "miss" });
+            log::append(line, if answer.hit { "hit" } else { "miss" }, None);
         }
         // Like `gh`, a closed pipe is not worth a message.
         let _ = std::io::stderr().write_all(&answer.stderr);
@@ -110,14 +115,95 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         let _ = stdout.flush();
         return 0;
     }
+    let route = route(args, logged, std::io::stdout().is_terminal());
+    if route == Route::Conditional {
+        // Logged after the call, which tells the outcome.
+        let (code, status) = gh.observe(args);
+        if let Some(line) = &line {
+            let outcome = if status == Some(304) {
+                "revalidated"
+            } else {
+                "pass"
+            };
+            log::append(line, outcome, None);
+        }
+        return code;
+    }
     if let Some(line) = &line {
-        log::append(line, "pass");
+        log::append(line, "pass", reason.as_deref());
     }
-    // A wrapper behind this one leaves the marking to the first.
-    match logged.then(|| stale::write_of(args)).flatten() {
-        Some(write) => write.run(&gh, args),
-        None => gh.pass(args),
+    match route {
+        Route::Write(write) => write.run(&gh, args),
+        Route::Conditional | Route::Exec => gh.pass(args),
     }
+}
+
+/// How a call the wrapper does not answer itself reaches the real `gh`.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// Awaited, then marks what it wrote as stale.
+    Write(stale::Write),
+    /// Awaited, for the status the log needs.
+    Conditional,
+    /// Replaces this process.
+    Exec,
+}
+
+/// A wrapper behind the first (`logged` is false) leaves the marking and the
+/// log to it. On a terminal `gh` formats its output, so it keeps the terminal.
+fn route(args: &[OsString], logged: bool, terminal: bool) -> Route {
+    if !logged {
+        return Route::Exec;
+    }
+    if let Some(write) = stale::write_of(args) {
+        Route::Write(write)
+    } else if !terminal && is_conditional_read(args) {
+        Route::Conditional
+    } else {
+        Route::Exec
+    }
+}
+
+/// A `gh api` GET with `-i` and an `If-None-Match` or `If-Modified-Since`
+/// header: the caller has its own cache and may get a free `304`.
+fn is_conditional_read(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let Some((&"api", rest)) = args.split_first() else {
+        return false;
+    };
+    if !log::method_and_call(&args).0.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let (mut include, mut conditional) = (false, false);
+    let mut rest = rest.iter().copied();
+    while let Some(arg) = rest.next() {
+        let header = match arg {
+            "-i" | "--include" | "--include=true" => {
+                include = true;
+                None
+            }
+            "-H" | "--header" => rest.next(),
+            // The value of another flag is not a flag.
+            "-X" | "--method" | "-q" | "--jq" | "-t" | "--template" | "-f" | "-F" | "--field"
+            | "--raw-field" | "--input" | "--hostname" | "--cache" | "-p" | "--preview" => {
+                rest.next();
+                None
+            }
+            _ => arg.strip_prefix("--header=").or_else(|| {
+                let value = arg.strip_prefix("-H")?;
+                Some(value.strip_prefix('=').unwrap_or(value))
+            }),
+        };
+        conditional |= header
+            .and_then(|header| header.split_once(':'))
+            .is_some_and(|(name, _)| {
+                ["if-none-match", "if-modified-since"]
+                    .iter()
+                    .any(|condition| name.trim().eq_ignore_ascii_case(condition))
+            });
+    }
+    include && conditional
 }
 
 #[cfg(unix)]
@@ -162,6 +248,33 @@ impl Gh {
         };
         eprintln!("gh: cannot run {}: {error}", self.path.display());
         126
+    }
+
+    /// Runs the call as a child, passing its output on as it comes; returns
+    /// its exit code and the HTTP status of its first line.
+    fn observe(&self, args: &[OsString]) -> (i32, Option<u16>) {
+        // Enough for `HTTP/2.0 304 Not Modified`.
+        const STATUS_LINE: usize = 64;
+        let mut command = self.command();
+        command.args(args);
+        let mut head = Vec::with_capacity(STATUS_LINE);
+        let result = stale::tee(&mut command, |chunk| {
+            let room = STATUS_LINE - head.len();
+            head.extend(chunk.iter().take(room));
+        });
+        match result {
+            Ok(status) => {
+                let line = head.split(|byte| *byte == b'\n').next();
+                (
+                    stale::exit_code(status),
+                    line.and_then(cache::status_of_line),
+                )
+            }
+            Err(error) => {
+                eprintln!("gh: cannot run {}: {error}", self.path.display());
+                (126, None)
+            }
+        }
     }
 }
 
@@ -255,4 +368,41 @@ fn state_home() -> Option<PathBuf> {
         .filter(|state| !state.is_empty())
         .map(PathBuf::from)
         .or_else(|| home().map(|home| home.join(".local").join("state")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routed(args: &[&str], logged: bool, terminal: bool) -> Route {
+        let args: Vec<OsString> = args.iter().map(Into::into).collect();
+        route(&args, logged, terminal)
+    }
+
+    #[test]
+    fn only_a_logged_conditional_get_with_its_headers_shown_is_awaited() {
+        let etag = "If-None-Match: \"x\"";
+        for args in [
+            &["api", "r", "-i", "-H", etag][..],
+            &["api", "--include", "r", "--header=if-modified-since: x"],
+            &["api", "-XGET", "r", "-i", "-HIf-None-Match: x"],
+        ] {
+            assert_eq!(routed(args, true, false), Route::Conditional, "{args:?}");
+            assert_eq!(routed(args, false, false), Route::Exec, "{args:?}");
+            assert_eq!(routed(args, true, true), Route::Exec, "{args:?}");
+        }
+        for args in [
+            &["api", "r"][..],
+            &["api", "r", "-i"],
+            &["api", "r", "-H", etag],
+            &["api", "r", "-i", "-H", "Accept: If-None-Match"],
+            &["api", "r", "--jq", "-i", "-H", etag],
+            &["api", "r", "-i", "-H", etag, "-f", "a=b"],
+            &["api", "-X", "HEAD", "r", "-i", "-H", etag],
+            &["api", "graphql", "-i", "-H", etag],
+            &["run", "view", "-i", "-H", etag],
+        ] {
+            assert_eq!(routed(args, true, false), Route::Exec, "{args:?}");
+        }
+    }
 }

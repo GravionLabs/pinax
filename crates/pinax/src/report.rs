@@ -1,5 +1,6 @@
 //! Who uses the quota: one UTC day of the call log of the wrapper and of the
-//! refresh log of the mirror, as `github-quota report` shows the former.
+//! refresh log of the mirror, as `github-quota report` shows the former, and
+//! with the query log what the mirror answered for that cost.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -62,7 +63,9 @@ pub struct Report {
     pub day: String,
     pub calls: Calls,
     pub mirror: Refreshes,
-    /// The hours with a call or a refresh, in order.
+    pub answers: Answers,
+    pub not_mirrored: NotMirrored,
+    /// The hours with a call, a refresh or an answer, in order.
     pub hours: Vec<Hour>,
 }
 
@@ -78,8 +81,8 @@ pub struct Calls {
     pub saved: Saved,
 }
 
-/// The quota the calls cost, estimated from the call log: a `hit` or `mirror`
-/// call costs nothing, any other call of a class costs 1. The real GraphQL cost
+/// The quota the calls cost, estimated from the call log: a `hit`, `mirror` or
+/// `revalidated` call costs nothing, any other call of a class costs 1. The real GraphQL cost
 /// of a call is not in the log, so its points are a floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Quota {
@@ -97,6 +100,7 @@ pub struct Saved {
     pub calls: u64,
     pub cache_hit: u64,
     pub mirror: u64,
+    pub revalidated: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -106,6 +110,8 @@ pub struct CacheResults {
     pub pass: u64,
     /// Answered from the mirror, without asking GitHub.
     pub mirror: u64,
+    /// Conditional reads of the caller that GitHub answered with `304`.
+    pub revalidated: u64,
 }
 
 /// What the refreshes of the mirror used.
@@ -116,11 +122,49 @@ pub struct Refreshes {
     pub graphql_points: u64,
 }
 
+/// What the mirror answered, by who asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Answers {
+    /// `gh` calls the wrapper answered from the mirror.
+    pub gh: u64,
+    /// Queries of the command line.
+    pub cli: u64,
+    /// Tool calls of the MCP server.
+    pub mcp: u64,
+    pub total: u64,
+}
+
+/// The reads of the day that the call log gives a reason for: why the mirror
+/// did not answer them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotMirrored {
+    pub calls: u64,
+    /// The most frequent first, then by name.
+    pub reasons: Vec<ReasonCount>,
+    /// The repositories without a copy, the most frequent first, then by name.
+    pub without_mirror: Vec<RepoCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReasonCount {
+    /// As in the log, `no-store` without its repository.
+    pub reason: String,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoCount {
+    /// `<owner>/<repo>`.
+    pub repo: String,
+    pub calls: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hour {
     pub hour: u8,
     pub calls: Calls,
     pub mirror: Refreshes,
+    pub answers: Answers,
     pub by_directory_and_agent: Vec<Caller>,
     pub by_call: Vec<CallCount>,
     pub polls: Vec<Poll>,
@@ -226,19 +270,21 @@ struct Entry<'a> {
     agent: &'a str,
     call: &'a str,
     cache: &'a str,
+    /// Why the mirror did not answer the read, when the line says so.
+    reason: Option<&'a str>,
 }
 
 impl<'a> Entry<'a> {
-    /// The columns of the log; older lines lack the last one, `cache`.
+    /// The columns of the log; older lines lack `cache`, and only a read the
+    /// mirror did not answer has the reason behind it.
     fn parse(line: &'a str) -> Option<Self> {
         let values: Vec<&str> = line.split('\t').collect();
-        let (time, parent, grandparent, cwd, agent, call, cache) = match *values.as_slice() {
-            [time, parent, grandparent, cwd, _, agent, _, _, call] => {
-                (time, parent, grandparent, cwd, agent, call, EMPTY)
-            }
-            [time, parent, grandparent, cwd, _, agent, _, _, call, cache] => {
-                (time, parent, grandparent, cwd, agent, call, cache)
-            }
+        let (&[time, parent, grandparent, cwd, _, agent, _, _, call], rest) =
+            values.split_first_chunk()?;
+        let (cache, reason) = match *rest {
+            [] => (EMPTY, None),
+            [cache] => (cache, None),
+            [cache, reason] => (cache, Some(reason)),
             _ => return None,
         };
         is_time(time).then_some(Self {
@@ -249,6 +295,7 @@ impl<'a> Entry<'a> {
             agent,
             call,
             cache,
+            reason,
         })
     }
 
@@ -309,7 +356,7 @@ fn is_day(day: &str) -> bool {
 }
 
 /// The report of `day` (`None`: today, UTC). Then removes the daily files of
-/// both logs that are older than 14 days.
+/// the three logs that are older than 14 days.
 ///
 /// # Errors
 ///
@@ -321,13 +368,16 @@ pub fn report(day: Option<&str>) -> Result<Report, Error> {
         return Err(Error::NotADate(day));
     }
     let calls = wrapper::log_directory();
-    let refreshes = state_directory().ok().map(|state| state.join("refresh"));
+    let state = state_directory().ok();
+    let refreshes = state.as_ref().map(|state| state.join("refresh"));
+    let queries = state.map(|state| state.join("query"));
     let call_log = read_day(calls.as_deref(), &day).map_err(Error::Io)?;
     let refresh_log = read_day(refreshes.as_deref(), &day).map_err(Error::Io)?;
-    for directory in [calls, refreshes].into_iter().flatten() {
+    let query_log = read_day(queries.as_deref(), &day).map_err(Error::Io)?;
+    for directory in [calls, refreshes, queries].into_iter().flatten() {
         wrapper::prune_logs(&directory, now);
     }
-    Ok(Report::new(day, &call_log, &refresh_log))
+    Ok(Report::new(day, &call_log, &refresh_log, &query_log))
 }
 
 /// The file of a day, empty when there is none.
@@ -343,7 +393,7 @@ fn read_day(directory: Option<&Path>, day: &str) -> io::Result<String> {
 }
 
 impl Report {
-    fn new(day: String, call_log: &str, refresh_log: &str) -> Self {
+    fn new(day: String, call_log: &str, refresh_log: &str, query_log: &str) -> Self {
         let entries: Vec<Entry> = call_log
             .split('\n')
             .filter_map(Entry::parse)
@@ -374,7 +424,39 @@ impl Report {
                     .add(rest, points);
             }
         }
-        let all: BTreeSet<u8> = hours.keys().chain(mirror_hours.keys()).copied().collect();
+        let mut answers = Answers::default();
+        let mut answer_hours: BTreeMap<u8, Answers> = BTreeMap::new();
+        for line in query_log.lines() {
+            let values: Vec<&str> = line.split('\t').collect();
+            let [time, _repository, interface, _name] = *values.as_slice() else {
+                continue;
+            };
+            let count: fn(&mut Answers) = match interface {
+                "cli" => |answers| answers.cli += 1,
+                "mcp" => |answers| answers.mcp += 1,
+                _ => continue,
+            };
+            if is_time(time) && time.starts_with(&day) {
+                let hour = answer_hours.entry(two_digits(time, 11)).or_default();
+                for answers in [&mut answers, hour] {
+                    count(answers);
+                    answers.total += 1;
+                }
+            }
+        }
+        for entry in entries.iter().filter(|entry| entry.cache == "mirror") {
+            let hour = answer_hours.entry(two_digits(entry.time, 11)).or_default();
+            for answers in [&mut answers, hour] {
+                answers.gh += 1;
+                answers.total += 1;
+            }
+        }
+        let all: BTreeSet<u8> = hours
+            .keys()
+            .chain(mirror_hours.keys())
+            .chain(answer_hours.keys())
+            .copied()
+            .collect();
         let hours = all
             .into_iter()
             .map(|hour| {
@@ -383,6 +465,7 @@ impl Report {
                     hour,
                     calls: Calls::of(entries),
                     mirror: mirror_hours.get(&hour).copied().unwrap_or_default(),
+                    answers: answer_hours.get(&hour).copied().unwrap_or_default(),
                     by_directory_and_agent: callers(entries),
                     by_call: call_counts(entries),
                     polls: polls(entries),
@@ -392,6 +475,8 @@ impl Report {
         Self {
             calls: Calls::of(&entries.iter().collect::<Vec<_>>()),
             mirror,
+            answers,
+            not_mirrored: NotMirrored::of(&entries),
             hours,
             day,
         }
@@ -422,9 +507,10 @@ impl Calls {
                 "miss" => calls.cache.miss += 1,
                 "pass" => calls.cache.pass += 1,
                 "mirror" => calls.cache.mirror += 1,
+                "revalidated" => calls.cache.revalidated += 1,
                 _ => {}
             }
-            if matches!(entry.cache, "hit" | "mirror") {
+            if matches!(entry.cache, "hit" | "mirror" | "revalidated") {
                 continue;
             }
             if is_search(entry.call) {
@@ -438,11 +524,79 @@ impl Calls {
             }
         }
         calls.saved = Saved {
-            calls: calls.cache.hit + calls.cache.mirror,
+            calls: calls.cache.hit + calls.cache.mirror + calls.cache.revalidated,
             cache_hit: calls.cache.hit,
             mirror: calls.cache.mirror,
+            revalidated: calls.cache.revalidated,
         };
         calls
+    }
+}
+
+impl NotMirrored {
+    fn of(entries: &[Entry]) -> Self {
+        let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry.reason).collect();
+        let kinds = reasons.iter().map(|reason| {
+            if reason.starts_with("no-store:") {
+                "no-store"
+            } else {
+                reason
+            }
+        });
+        let repositories = reasons
+            .iter()
+            .filter_map(|reason| reason.strip_prefix("no-store:"));
+        Self {
+            calls: reasons.len() as u64,
+            reasons: tally(kinds, |reason| (*reason).to_owned())
+                .into_iter()
+                .map(|(reason, calls)| ReasonCount {
+                    reason: reason.to_owned(),
+                    calls,
+                })
+                .collect(),
+            without_mirror: tally(repositories, |repo| (*repo).to_owned())
+                .into_iter()
+                .map(|(repo, calls)| RepoCount {
+                    repo: repo.to_owned(),
+                    calls,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The lines under the totals of the day, none without a reason.
+impl fmt::Display for NotMirrored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.calls == 0 {
+            return Ok(());
+        }
+        let plural = if self.calls == 1 { "" } else { "s" };
+        let reasons: Vec<String> = self
+            .reasons
+            .iter()
+            .map(|count| format!("{} {}", count.reason, count.calls))
+            .collect();
+        writeln!(
+            f,
+            "not from the mirror: {} call{plural}: {}",
+            self.calls,
+            reasons.join(", ")
+        )?;
+        if self.without_mirror.is_empty() {
+            return Ok(());
+        }
+        let repositories: Vec<String> = self
+            .without_mirror
+            .iter()
+            .map(|count| format!("{} {}", count.repo, count.calls))
+            .collect();
+        writeln!(
+            f,
+            "without a mirror: {} (pinax refresh --repo <owner/repo> creates one)",
+            repositories.join(", ")
+        )
     }
 }
 
@@ -468,6 +622,7 @@ impl Calls {
             calls,
             cache_hit,
             mirror,
+            revalidated,
         } = self.saved;
         writeln!(
             f,
@@ -475,7 +630,7 @@ impl Calls {
         )?;
         writeln!(
             f,
-            "{indent}saved: {calls} calls (cache hit {cache_hit}, mirror {mirror})"
+            "{indent}saved: {calls} calls (cache hit {cache_hit}, mirror {mirror}, revalidated {revalidated})"
         )
     }
 }
@@ -486,6 +641,31 @@ impl Refreshes {
         self.rest_calls = self.rest_calls.saturating_add(rest_calls);
         self.graphql_points = self.graphql_points.saturating_add(graphql_points);
     }
+}
+
+/// The answers of the mirror against the cost of its refreshes; nothing when
+/// there is neither.
+fn write_balance(
+    f: &mut fmt::Formatter<'_>,
+    indent: &str,
+    answers: Answers,
+    cost: Refreshes,
+) -> fmt::Result {
+    let Answers {
+        gh,
+        cli,
+        mcp,
+        total,
+    } = answers;
+    if total == 0 && cost.refreshes == 0 {
+        return Ok(());
+    }
+    let plural = if total == 1 { "" } else { "s" };
+    writeln!(
+        f,
+        "{indent}mirror: {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp}) for REST calls {}, GraphQL points {}",
+        cost.rest_calls, cost.graphql_points
+    )
 }
 
 /// How often each key is there, the most frequent first.
@@ -585,6 +765,7 @@ impl fmt::Display for Calls {
                     miss,
                     pass,
                     mirror,
+                    revalidated,
                 },
             ..
         } = *self;
@@ -593,10 +774,13 @@ impl fmt::Display for Calls {
             f,
             "{total} call{plural}: REST {rest}, GraphQL {graphql}, other {other}"
         )?;
-        if hit + miss + pass + mirror > 0 {
+        if hit + miss + pass + mirror + revalidated > 0 {
             write!(f, "; cache: hit {hit}, miss {miss}, pass {pass}")?;
             if mirror > 0 {
                 write!(f, ", mirror {mirror}")?;
+            }
+            if revalidated > 0 {
+                write!(f, ", revalidated {revalidated}")?;
             }
         }
         Ok(())
@@ -624,6 +808,8 @@ impl fmt::Display for Report {
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
         }
+        write_balance(f, "", self.answers, self.mirror)?;
+        write!(f, "{}", self.not_mirrored)?;
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
             if hour.calls.total > 0 {
@@ -632,6 +818,7 @@ impl fmt::Display for Report {
             if hour.mirror.refreshes > 0 {
                 writeln!(f, "  {}", hour.mirror)?;
             }
+            write_balance(f, "  ", hour.answers, hour.mirror)?;
             if hour.calls.total == 0 {
                 continue;
             }

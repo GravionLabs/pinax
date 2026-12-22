@@ -7,15 +7,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
     Actor, Comment, Cost, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo, Mirror,
-    Outcome, PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter,
-    ReadyFilter, Refresh, RefreshOptions, State, StateFilter,
+    Outcome, ProjectItem, PullRequest, PullRequestState, PullRequestStateFilter,
+    PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -55,6 +55,23 @@ struct FakeIssue {
     open: bool,
     /// A bot wrote it, not a user.
     bot_author: bool,
+    /// Owner, number and Status of each Project it is in.
+    projects: Vec<(&'static str, u64, Option<&'static str>)>,
+}
+
+/// How GitHub refuses the Projects of the issues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// A classic token without the scope: no data at all.
+    Query,
+    /// The same error next to the data, without the Projects.
+    FieldScope,
+    /// A token without the permission: the data, without the Projects.
+    Field,
+    /// Only the first item of each issue.
+    Item,
+    /// The same, because its organization asks for single sign-on.
+    ItemSignOn,
 }
 
 fn fake_issue(number: u64) -> FakeIssue {
@@ -68,6 +85,7 @@ fn fake_issue(number: u64) -> FakeIssue {
         blocked_by: Vec::new(),
         open: false,
         bot_author: false,
+        projects: Vec::new(),
     }
 }
 
@@ -113,6 +131,7 @@ struct Request {
     authorization: String,
     if_none_match: Option<String>,
     status: u16,
+    body: String,
 }
 
 #[derive(Default)]
@@ -141,6 +160,14 @@ struct Data {
     milestones: Vec<Value>,
     /// By label name; `ededed` for any other one.
     label_colors: BTreeMap<String, String>,
+    /// The fields of the repository itself; without them GitHub sends none.
+    repository: Option<Value>,
+    /// The errors next to the data of every page of the full sync of issues.
+    page_errors: Vec<Value>,
+    /// Applies to a query that asks for `projectItems`.
+    projects_refused: Option<Refusal>,
+    /// How long every answer takes.
+    delay: Duration,
 }
 
 struct FakeGitHub {
@@ -257,8 +284,11 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         authorization,
         if_none_match,
         status,
+        body: String::from_utf8_lossy(&body).into_owned(),
     });
+    let delay = data.delay;
     drop(data);
+    thread::sleep(delay);
     let length = answer.len();
     write!(
         reader.get_mut(),
@@ -403,30 +433,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository" }],
         });
     }
-    let mut errors = Vec::new();
+    let refusal = data
+        .projects_refused
+        .filter(|_| query.contains("projectItems("));
+    if refusal == Some(Refusal::Query) {
+        return json!({ "data": null, "errors": [insufficient_scopes()] });
+    }
+    let mut errors: Vec<_> = refusal.map(refusal_error).into_iter().collect();
     let repository = if query.contains("newest:") {
-        let after: usize = variables["after"]
-            .as_str()
-            .and_then(|after| after.parse().ok())
-            .unwrap_or(0);
-        let nodes: Vec<_> = data
-            .issues
-            .iter()
-            .skip(after)
-            .take(1)
-            .map(|(number, issue)| node(data, *number, issue))
-            .collect();
-        let newest = data.issues.values().map(|issue| &issue.updated_at).max();
-        json!({
-            "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
-            "issues": {
-                "nodes": nodes,
-                "pageInfo": {
-                    "hasNextPage": after + 1 < data.issues.len(),
-                    "endCursor": (after + 1).to_string(),
-                },
-            },
-        })
+        errors.extend(data.page_errors.iter().cloned());
+        issue_page(data, query, variables)
     } else if query.contains("pullRequests(") {
         let nodes: Vec<_> = data
             .pull_requests
@@ -434,54 +450,142 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
             .collect();
         json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
-    } else if query.contains("page: labels") {
-        let number = variables["number"].as_u64().unwrap_or(0);
-        let labels = if query.contains("item: pullRequest(") {
-            &data.pull_requests[&number].labels
-        } else {
-            &data.issues[&number].labels
-        };
-        let after: usize = variables["after"]
-            .as_str()
-            .and_then(|after| after.parse().ok())
-            .unwrap_or(0);
-        json!({ "item": { "page": label_page(data, labels, after) } })
-    } else if query.contains("pullRequest(number: ") {
-        let mut repository = serde_json::Map::new();
-        for part in query.split("pullRequest(number: ").skip(1) {
-            let number: u64 = part
-                .split_once(')')
-                .and_then(|(number, _)| number.parse().ok())
-                .unwrap_or(0);
-            let value = data
-                .pull_requests
-                .get(&number)
-                .map(|pull_request| pull_request_node(data, number, pull_request));
-            if value.is_none() {
-                errors.push(json!({ "type": "NOT_FOUND", "message": "no pull request" }));
-            }
-            repository.insert(format!("p{number}"), json!(value));
-        }
-        Value::Object(repository)
+    } else if query.contains("page: ") {
+        further_page(data, query, variables)
     } else {
+        let (field, alias) = if query.contains("pullRequest(number: ") {
+            ("pullRequest(number: ", 'p')
+        } else {
+            ("issue(number: ", 'i')
+        };
         let mut repository = serde_json::Map::new();
-        for part in query.split("issue(number: ").skip(1) {
+        for part in query.split(field).skip(1) {
             let number: u64 = part
                 .split_once(')')
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
-            let value = data
-                .issues
-                .get(&number)
-                .map(|issue| node(data, number, issue));
+            let value = if alias == 'p' {
+                let pull_request = data.pull_requests.get(&number);
+                pull_request.map(|pull_request| pull_request_node(data, number, pull_request))
+            } else {
+                let issue = data.issues.get(&number);
+                issue.map(|issue| node(data, number, issue, query))
+            };
             if value.is_none() {
-                errors.push(json!({ "type": "NOT_FOUND", "message": "no issue" }));
+                errors.push(json!({ "type": "NOT_FOUND", "message": "no such number" }));
             }
-            repository.insert(format!("i{number}"), json!(value));
+            repository.insert(format!("{alias}{number}"), json!(value));
         }
         Value::Object(repository)
     };
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
+}
+
+/// A page of the full sync of issues.
+fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
+    let after = cursor(variables);
+    let nodes: Vec<_> = data
+        .issues
+        .iter()
+        .skip(after)
+        .take(1)
+        .map(|(number, issue)| node(data, *number, issue, query))
+        .collect();
+    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
+    let mut repository = json!({
+        "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
+        "issues": {
+            "nodes": nodes,
+            "pageInfo": {
+                "hasNextPage": after + 1 < data.issues.len(),
+                "endCursor": (after + 1).to_string(),
+            },
+        },
+    });
+    // Only what the query asks for.
+    if let Some(Value::Object(fields)) = &data.repository {
+        for (field, value) in fields {
+            if query.contains(field.as_str()) {
+                repository[field] = value.clone();
+            }
+        }
+    }
+    repository
+}
+
+/// A further page of the labels or the Projects of one number.
+fn further_page(data: &Data, query: &str, variables: &Value) -> Value {
+    let number = variables["number"].as_u64().unwrap_or(0);
+    let after = cursor(variables);
+    let page = if query.contains("page: projectItems") {
+        project_page(&data.issues[&number].projects, after)
+    } else if query.contains("item: pullRequest(") {
+        label_page(data, &data.pull_requests[&number].labels, after)
+    } else {
+        label_page(data, &data.issues[&number].labels, after)
+    };
+    json!({ "item": { "page": page } })
+}
+
+fn cursor(variables: &Value) -> usize {
+    variables["after"]
+        .as_str()
+        .and_then(|after| after.parse().ok())
+        .unwrap_or(0)
+}
+
+fn refusal_error(refusal: Refusal) -> Value {
+    let item = json!([
+        "repository",
+        "issues",
+        "nodes",
+        0,
+        "projectItems",
+        "nodes",
+        0
+    ]);
+    match refusal {
+        Refusal::Query | Refusal::FieldScope => insufficient_scopes(),
+        Refusal::Field => forbidden(&json!(["repository", "i1", "projectItems"])),
+        Refusal::Item => forbidden(&item),
+        Refusal::ItemSignOn => {
+            let mut error = forbidden(&item);
+            error["extensions"]["saml_failure"] = json!(true);
+            error
+        }
+    }
+}
+
+fn insufficient_scopes() -> Value {
+    json!({
+        "type": "INSUFFICIENT_SCOPES",
+        "locations": [{ "line": 4, "column": 5 }],
+        "message": "Your token has not been granted the required scopes to execute this query. \
+                    The 'projectItems' field requires one of the following scopes: \
+                    ['read:project'], but your token has only been granted the: ['repo'] scopes.",
+    })
+}
+
+/// One Project per page, to exercise the pagination.
+fn project_page(projects: &[(&str, u64, Option<&str>)], after: usize) -> Value {
+    let nodes: Vec<_> = projects
+        .iter()
+        .skip(after)
+        .take(1)
+        .map(|(owner, number, status)| {
+            json!({
+                "project": { "number": number, "owner": { "login": owner } },
+                "fieldValueByName": status.map(|name| json!({ "name": name })),
+            })
+        })
+        .collect();
+    json!({
+        "nodes": nodes,
+        "pageInfo": {
+            "hasNextPage": after + 1 < projects.len(),
+            "endCursor": (after + 1).to_string(),
+        },
+    })
 }
 
 fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
@@ -504,7 +608,8 @@ fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
     })
 }
 
-fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
+/// The issue as `query` asks for it.
+fn node(data: &Data, number: u64, issue: &FakeIssue, query: &str) -> Value {
     let link = |(name, number): &(String, u64)| {
         let (owner, repo) = name.split_once('/').unwrap_or(("o", name));
         json!({ "number": number, "repository": { "name": repo, "owner": { "login": owner } } })
@@ -519,7 +624,7 @@ fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
         json!({ "__typename": "User", "login": "octocat", "id": "U_1", "name": "The Octocat" })
     };
     let hubot = json!({ "__typename": "User", "id": "U_2", "login": "hubot", "name": null });
-    json!({
+    let mut node = json!({
         "id": format!("I_{number}"),
         "number": number,
         "title": issue.title,
@@ -541,7 +646,20 @@ fn node(data: &Data, number: u64, issue: &FakeIssue) -> Value {
         "parent": issue.parent.as_ref().map(link),
         "subIssues": links(&issue.sub_issues),
         "blockedBy": links(&issue.blocked_by),
-    })
+    });
+    if query.contains("projectItems(") {
+        node["projectItems"] = project_page(&issue.projects, 0);
+        match data.projects_refused {
+            Some(Refusal::Item | Refusal::ItemSignOn) => {
+                if let Some(item) = node["projectItems"]["nodes"].get_mut(0) {
+                    *item = Value::Null;
+                }
+            }
+            Some(_) => node["projectItems"] = Value::Null,
+            None => {}
+        }
+    }
+    node
 }
 
 fn link(name: &str, number: u64) -> Value {
@@ -576,6 +694,7 @@ fn pull_request_node(data: &Data, number: u64, pull_request: &FakePullRequest) -
     })
 }
 
+#[derive(Clone)]
 struct FakeEnvironment {
     variables: BTreeMap<String, String>,
     /// (host, account or `None` for the active one) to token.
@@ -584,6 +703,11 @@ struct FakeEnvironment {
     config: PathBuf,
     servers: BTreeMap<String, String>,
     now: Cell<SystemTime>,
+    /// How far each look at the clock moves it.
+    tick: Duration,
+    refresh_wait: Duration,
+    /// Told when a refresh is about to ask GitHub.
+    asking: Option<mpsc::Sender<()>>,
 }
 
 impl FakeEnvironment {
@@ -599,6 +723,9 @@ impl FakeEnvironment {
                 .collect(),
             // 2026-12-20T00:00:00Z
             now: Cell::new(UNIX_EPOCH + Duration::from_hours(499_368)),
+            tick: Duration::ZERO,
+            refresh_wait: Duration::from_mins(1),
+            asking: None,
         }
     }
 
@@ -637,6 +764,10 @@ impl Environment for FakeEnvironment {
     }
 
     fn api(&self, host: &str) -> Api {
+        if let Some(asking) = &self.asking {
+            // Nobody listens any more after the first refresh.
+            let _ = asking.send(());
+        }
         // An unknown host has an address nothing listens on.
         let url = self
             .servers
@@ -649,7 +780,13 @@ impl Environment for FakeEnvironment {
     }
 
     fn now(&self) -> SystemTime {
-        self.now.get()
+        let now = self.now.get();
+        self.now.set(now + self.tick);
+        now
+    }
+
+    fn refresh_wait(&self) -> Duration {
+        self.refresh_wait
     }
 }
 
@@ -846,9 +983,145 @@ fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestRes
     Ok(())
 }
 
-/// Takes a store of version 10 back to version 7, before it kept the details,
-/// the search index and the pull requests.
+fn fake_repository(default_branch: Option<&str>) -> Value {
+    json!({
+        "id": "R_kgDOWab3Tw",
+        "name": "R",
+        "nameWithOwner": "O/R",
+        "url": "https://github.com/O/R",
+        "owner": { "id": "MDQ6VXNlcjE=", "login": "O" },
+        "defaultBranchRef": default_branch.map(|name| json!({ "name": name })),
+    })
+}
+
+fn repository_info(default_branch: Option<&str>) -> RepositoryInfo {
+    RepositoryInfo {
+        id: "R_kgDOWab3Tw".to_owned(),
+        name: "R".to_owned(),
+        name_with_owner: "O/R".to_owned(),
+        url: "https://github.com/O/R".to_owned(),
+        owner_id: "MDQ6VXNlcjE=".to_owned(),
+        owner_login: "O".to_owned(),
+        default_branch: default_branch.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_full_resync_stores_the_repository_and_an_incremental_refresh_keeps_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().repository = Some(fake_repository(Some("main")));
+    assert_eq!(fixture.mirror()?.repository()?, None);
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    let main = Some(repository_info(Some("main")));
+    assert_eq!(fixture.mirror()?.repository()?, main);
+
+    // A renamed default branch is seen by the next full resync only.
+    fixture.server.data().repository = Some(fake_repository(Some("trunk")));
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(fixture.mirror()?.repository()?, main);
+
+    fixture.environment.wait(24 * 60 * 60);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    let trunk = Some(repository_info(Some("trunk")));
+    assert_eq!(fixture.mirror()?.repository()?, trunk);
+    Ok(())
+}
+
+#[test]
+fn a_repository_without_a_branch_is_stored_and_an_incomplete_answer_is_not() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut incomplete = fake_repository(Some("main"));
+    incomplete["owner"] = Value::Null;
+    fixture.server.data().repository = Some(incomplete);
+    // The issues are stored all the same.
+    fixture.refresh()?;
+    assert_eq!(fixture.mirror()?.repository()?, None);
+    assert!(fixture.mirror()?.issue(1)?.is_some());
+
+    fixture.server.data().repository = Some(fake_repository(None));
+    fixture.environment.wait(24 * 60 * 60);
+    fixture.refresh()?;
+    assert_eq!(fixture.mirror()?.repository()?, Some(repository_info(None)));
+    Ok(())
+}
+
+/// What GitHub answers a token without `Contents: read` for a private
+/// repository: the data, and this error for the default branch.
+fn forbidden(path: &Value) -> Value {
+    json!({
+        "type": "FORBIDDEN",
+        "path": path,
+        "extensions": { "saml_failure": false },
+        "message": "Resource not accessible by personal access token",
+    })
+}
+
+#[test]
+fn a_default_branch_the_token_cannot_read_does_not_fail_the_full_resync() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.repository = Some(fake_repository(None));
+        data.page_errors = vec![forbidden(&json!(["repository", "defaultBranchRef"]))];
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    let mirror = fixture.mirror()?;
+    // One issue per page: each page came with the error.
+    assert!(mirror.issue(1)?.is_some());
+    assert!(mirror.issue(2)?.is_some());
+    assert_eq!(mirror.repository()?, Some(repository_info(None)));
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    Ok(())
+}
+
+#[test]
+fn an_error_of_another_field_still_fails_the_full_resync() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.repository = Some(fake_repository(None));
+        data.page_errors = vec![
+            forbidden(&json!(["repository", "defaultBranchRef"])),
+            forbidden(&json!(["repository", "issues", "nodes", 0, "blockedBy"])),
+        ];
+    }
+    assert!(fixture.refresh().is_err());
+    assert!(fixture.mirror()?.issue(1)?.is_none());
+
+    // An error that names no field may be about any of them.
+    fixture.server.data().page_errors = vec![json!({ "message": "Something went wrong" })];
+    assert!(fixture.refresh().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_store_of_schema_version_10_gets_the_repository_with_its_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().repository = Some(fake_repository(Some("main")));
+    let path = fixture.mirror()?.path().to_owned();
+    rusqlite::Connection::open(path)?.execute_batch(
+        "DROP TABLE project_items;
+         ALTER TABLE refresh_state DROP COLUMN project_scope;
+         DROP TABLE repository;
+         PRAGMA user_version = 10;",
+    )?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+
+    let main = Some(repository_info(Some("main")));
+    assert_eq!(fixture.mirror()?.repository()?, main);
+    Ok(())
+}
+
+/// Takes a store of version 12 back to version 7, before it kept the details,
+/// the search index, the pull requests, the repository and the Projects.
 const TO_VERSION_7: &str = "
+    DROP TABLE project_items;
+    ALTER TABLE refresh_state DROP COLUMN project_scope;
+    DROP TABLE repository;
     DROP TABLE closes;
     DROP TABLE pull_request_label;
     DROP TABLE pull_request;
@@ -1554,6 +1827,58 @@ fn a_marked_issue_is_read_again_although_the_copy_is_young() -> TestResult {
     Ok(())
 }
 
+/// Which of the queries for single issues and pull requests ask for `number`.
+fn asked(requests: &[Request], number: u64) -> (bool, bool) {
+    let any = |field: &str| {
+        let field = format!(": {field}(number: {number})");
+        requests.iter().any(|request| request.body.contains(&field))
+    };
+    (any("issue"), any("pullRequest"))
+}
+
+#[test]
+fn a_marked_number_is_read_as_what_the_store_knows_it_to_be() -> TestResult {
+    let fixture = Fixture::new()?;
+    let old = "2026-12-01T00:00:00Z";
+    let insert = |number| {
+        let pull_request = fake_pull_request(old);
+        let mut data = fixture.server.data();
+        data.pull_requests.insert(number, pull_request);
+    };
+    insert(4);
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    // Older than the watermark and without an event: only the marks name them.
+    if let Some(pull_request) = fixture.server.data().pull_requests.get_mut(&4) {
+        pull_request.state = "MERGED";
+    }
+    insert(5);
+    let mut new_issue = fake_issue(6);
+    new_issue.updated_at = old.to_owned();
+    fixture.server.data().issues.insert(6, new_issue);
+    // GitHub does not have 99.
+    fixture.mirror()?.mark_stale(&[2, 4, 5, 6, 99])?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(asked(&requests, 2), (true, false), "a stored issue");
+    assert_eq!(asked(&requests, 4), (false, true), "a stored pull request");
+    for unknown in [5, 6, 99] {
+        assert_eq!(asked(&requests, unknown), (true, true), "{unknown}");
+    }
+    assert_eq!(
+        pull_requests(&fixture)?,
+        [(4, PullRequestState::Merged), (5, PullRequestState::Open)]
+    );
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(6)?.is_some());
+    assert!(mirror.issue(99)?.is_none());
+    assert!(mirror.stale()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_marked_repository_is_read_in_full() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1608,6 +1933,236 @@ fn a_mark_set_during_a_refresh_stays() -> TestResult {
     mirror.refresh_in(&WriteMeanwhile(&fixture), &RefreshOptions::default())?;
 
     assert_eq!(mirror.stale()?.numbers.into_iter().collect::<Vec<_>>(), [1]);
+    Ok(())
+}
+
+/// Two refreshes that start together, each with a `Mirror` of its own, against
+/// a server that answers slowly.
+fn refresh_together(fixture: &Fixture) -> Result<[Refresh; 2], Box<dyn Error + Send + Sync>> {
+    fixture.server.data().delay = Duration::from_millis(50);
+    let root = &fixture.root.0;
+    let start = Barrier::new(2);
+    let refresh = |environment: FakeEnvironment| -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+        let mirror = Mirror::open_in(root, "github.com", "o", "r");
+        start.wait();
+        Ok(mirror?.refresh_in(&environment, &RefreshOptions::default())?)
+    };
+    thread::scope(|scope| {
+        let environment = fixture.environment.clone();
+        let other = scope.spawn(|| refresh(environment));
+        let one = refresh(fixture.environment.clone());
+        Ok([one?, other.join().map_err(|_| "a refresh panicked")??])
+    })
+}
+
+/// Runs `second` while a refresh in `environment` waits for the slow server.
+/// The first result is that of this refresh.
+fn refresh_during<T>(
+    fixture: &Fixture,
+    mut environment: FakeEnvironment,
+    second: impl FnOnce() -> T,
+) -> Result<(pinax::sync::Result<Refresh>, T), Box<dyn Error + Send + Sync>> {
+    fixture.server.data().delay = Duration::from_millis(50);
+    let (sender, asking) = mpsc::channel();
+    environment.asking = Some(sender);
+    let mut mirror = fixture.mirror()?;
+    thread::scope(|scope| {
+        let first =
+            scope.spawn(move || mirror.refresh_in(&environment, &RefreshOptions::default()));
+        asking.recv()?;
+        let second = second();
+        Ok((first.join().map_err(|_| "a refresh panicked")?, second))
+    })
+}
+
+fn refresh_lock(fixture: &Fixture) -> PathBuf {
+    fixture.root.0.join("github.com/o/r/refresh.lock")
+}
+
+fn count(outcomes: [Refresh; 2], outcome: Outcome) -> usize {
+    let same = |refresh: &&Refresh| refresh.outcome == outcome;
+    outcomes.iter().filter(same).count()
+}
+
+#[test]
+fn two_refreshes_of_a_marked_store_read_it_once() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.mirror()?.mark_all_stale()?;
+    let log = fixture.root.0.join("refresh/2026-12-20.tsv");
+    let before = fs::read_to_string(&log)?.lines().count();
+
+    let refreshes = refresh_together(&fixture)?;
+
+    assert_eq!(count(refreshes, Outcome::Full), 1, "{refreshes:?}");
+    assert_eq!(count(refreshes, Outcome::Skipped), 1, "{refreshes:?}");
+    for refresh in refreshes {
+        let free = refresh.cost == Cost::default();
+        assert_eq!(free, refresh.outcome == Outcome::Skipped, "{refresh:?}");
+    }
+    // Only a full resync lists the comments by their creation.
+    let requests = fixture.server.take_requests();
+    let full = |request: &&Request| request.path.contains("comments?sort=created");
+    assert_eq!(requests.iter().filter(full).count(), 1);
+    assert_eq!(fs::read_to_string(&log)?.lines().count(), before + 1);
+    assert!(fixture.mirror()?.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn two_refreshes_of_an_old_copy_send_one_set_of_conditional_requests() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+
+    let refreshes = refresh_together(&fixture)?;
+
+    assert_eq!(count(refreshes, Outcome::Incremental), 1, "{refreshes:?}");
+    assert_eq!(count(refreshes, Outcome::Skipped), 1, "{refreshes:?}");
+    assert_eq!(
+        methods(&fixture.server.take_requests()),
+        [("GET", 304); 4],
+        "the events, the issues, the comments and the milestones"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_began_during_the_wait_is_not_in_the_future() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    let first = fixture.environment.clone();
+    first.wait(5);
+    // Its clock is before the first refresh when it starts, and after it later.
+    let mut second = fixture.environment.clone();
+    second.tick = Duration::from_secs(10);
+
+    let (first, second) = refresh_during(&fixture, first, || {
+        fixture
+            .mirror()?
+            .refresh_in(&second, &RefreshOptions::default())
+    })?;
+
+    assert_eq!(first?.outcome, Outcome::Incremental);
+    assert_eq!(second?.outcome, Outcome::Skipped);
+    Ok(())
+}
+
+#[test]
+fn force_and_full_ask_github_after_the_wait() -> TestResult {
+    let force = RefreshOptions {
+        force: true,
+        ..RefreshOptions::default()
+    };
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    for (options, outcome) in [(force, Outcome::Incremental), (full, Outcome::Full)] {
+        // Never synced: without the wait, `force` would be a full resync too.
+        let fixture = Fixture::new()?;
+
+        let (first, second) = refresh_during(&fixture, fixture.environment.clone(), || {
+            fixture.mirror()?.refresh_in(&fixture.environment, &options)
+        })?;
+
+        assert_eq!(first?.outcome, Outcome::Full);
+        let second = second?;
+        assert_eq!(second.outcome, outcome);
+        assert!(second.cost.rest_calls > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mark_set_during_a_refresh_is_answered_by_the_waiting_one() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let (first, second) = refresh_during(&fixture, fixture.environment.clone(), || {
+        let mut mirror = fixture.mirror()?;
+        mirror.mark_stale(&[2])?;
+        mirror.refresh_in(&fixture.environment, &RefreshOptions::default())
+    })?;
+
+    assert_eq!(first?.outcome, Outcome::Full);
+    assert_eq!(second?.outcome, Outcome::Incremental);
+    assert!(asked(&fixture.server.take_requests(), 2).0);
+    assert!(fixture.mirror()?.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_refresh_releases_the_lock_and_the_waiting_one_asks_itself() -> TestResult {
+    let fixture = Fixture::new()?;
+    let refused = fixture.environment.clone().set("GH_TOKEN", "other");
+
+    let (first, second) = refresh_during(&fixture, refused.clone(), || {
+        fixture
+            .mirror()?
+            .refresh_in(&fixture.environment, &RefreshOptions::default())
+    })?;
+
+    assert!(first.is_err());
+    assert_eq!(second?.outcome, Outcome::Full);
+
+    refused.wait(31);
+    let mut mirror = fixture.mirror()?;
+    let failed = mirror.refresh_in(&refused, &RefreshOptions::default());
+    assert!(failed.is_err());
+    // The mirror is still open.
+    fs::File::open(refresh_lock(&fixture))?.try_lock()?;
+    Ok(())
+}
+
+#[test]
+fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.environment.refresh_wait = Duration::from_millis(200);
+    let lock = fs::File::open(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+    let started = Instant::now();
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    Ok(())
+}
+
+#[test]
+fn a_young_copy_is_answered_without_the_lock() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.environment.refresh_wait = Duration::from_secs(5);
+    let lock = fs::File::open(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+    let started = Instant::now();
+
+    let refresh = fixture
+        .mirror()?
+        .refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Skipped);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+fn a_lock_file_that_cannot_be_used_does_not_fail_the_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fs::remove_file(refresh_lock(&fixture))?;
+    fs::create_dir(refresh_lock(&fixture))?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_lock_file_is_for_the_owner_only() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::synced()?;
+
+    let mode = fs::metadata(refresh_lock(&fixture))?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     Ok(())
 }
 
@@ -1884,6 +2439,7 @@ fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() ->
     let listed: Vec<u64> = mirror
         .issues(&IssuesFilter {
             state: StateFilter::All,
+            status: None,
             limit: None,
         })?
         .result
@@ -2199,5 +2755,230 @@ fn a_store_of_schema_version_6_gets_the_milestones_with_its_next_refresh() -> Te
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
     assert_eq!(milestones(&fixture)?, [(1, "M001".to_owned(), State::Open)]);
+    Ok(())
+}
+
+fn project_item(owner: &str, number: u64, status: Option<&str>) -> ProjectItem {
+    ProjectItem {
+        owner: owner.to_owned(),
+        number,
+        status: status.map(str::to_owned),
+    }
+}
+
+/// Puts issue `number` into `projects`, which only an event of it shows.
+fn move_to_projects(
+    fixture: &Fixture,
+    number: u64,
+    projects: &[(&'static str, u64, Option<&'static str>)],
+) {
+    let mut data = fixture.server.data();
+    if let Some(issue) = data.issues.get_mut(&number) {
+        issue.projects = projects.to_vec();
+    }
+    let id = data.events.last().map_or(1, |(id, _)| id + 1);
+    data.events.push((id, number));
+}
+
+fn project_items(
+    fixture: &Fixture,
+    number: u64,
+) -> Result<Vec<ProjectItem>, Box<dyn Error + Send + Sync>> {
+    let issue = fixture.mirror()?.issue(number)?;
+    Ok(issue.ok_or("the issue is missing")?.project_items)
+}
+
+fn full_refresh(fixture: &Fixture) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    Ok(fixture.mirror()?.refresh_in(&fixture.environment, &full)?)
+}
+
+#[test]
+fn the_projects_of_an_issue_are_stored_and_followed_by_its_events() -> TestResult {
+    let fixture = Fixture::new()?;
+    move_to_projects(
+        &fixture,
+        2,
+        &[("o", 17, Some("Todo")), ("Stranger", 3, None)],
+    );
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [
+            project_item("Stranger", 3, None),
+            project_item("o", 17, Some("Todo"))
+        ]
+    );
+    assert_eq!(project_items(&fixture, 1)?, []);
+
+    // `project_v2_item_status_changed`
+    move_to_projects(
+        &fixture,
+        2,
+        &[("o", 17, Some("Done")), ("Stranger", 3, None)],
+    );
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [
+            project_item("Stranger", 3, None),
+            project_item("o", 17, Some("Done"))
+        ]
+    );
+
+    // `removed_from_project_v2`
+    move_to_projects(&fixture, 2, &[("Stranger", 3, None)]);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [project_item("Stranger", 3, None)]
+    );
+    Ok(())
+}
+
+#[test]
+fn without_the_scope_the_issues_are_stored_and_the_store_says_so_until_it_is_there() -> TestResult {
+    for refusal in [Refusal::Query, Refusal::FieldScope, Refusal::Field] {
+        let fixture = Fixture::new()?;
+        let missing =
+            || -> pinax::Result<bool> { Ok(fixture.mirror()?.status()?.project_scope_missing) };
+        move_to_projects(&fixture, 2, &[("o", 17, Some("Todo"))]);
+        fixture.server.data().projects_refused = Some(refusal);
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Full, "{refusal:?}");
+        for number in 1..=3 {
+            assert_eq!(project_items(&fixture, number)?, [], "{refusal:?}");
+        }
+        assert!(missing()?, "{refusal:?}");
+
+        // An incremental refresh succeeds too, and stores what changed.
+        if let Some(issue) = fixture.server.data().issues.get_mut(&2) {
+            issue.body = "edited".to_owned();
+        }
+        move_to_projects(&fixture, 2, &[("o", 17, Some("Done"))]);
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+        let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+        assert_eq!(issue.body, "edited", "{refusal:?}");
+        assert_eq!(issue.project_items, [], "{refusal:?}");
+        assert!(missing()?, "{refusal:?}");
+
+        // A refresh that reads no issue learns nothing about the scope.
+        fixture.server.data().projects_refused = None;
+        fixture.refresh()?;
+        assert!(missing()?, "{refusal:?}");
+
+        move_to_projects(&fixture, 2, &[("o", 17, Some("Done"))]);
+        fixture.refresh()?;
+        assert!(!missing()?, "{refusal:?}");
+        assert_eq!(
+            project_items(&fixture, 2)?,
+            [project_item("o", 17, Some("Done"))],
+            "{refusal:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_scope_is_told_again_only_after_it_was_there() -> TestResult {
+    let fixture = Fixture::new()?;
+    let refresh = |refused: Option<Refusal>| -> Result<bool, Box<dyn Error + Send + Sync>> {
+        fixture.server.data().projects_refused = refused;
+        full_refresh(&fixture)?;
+        Ok(fixture.mirror()?.take_project_scope_notice()?)
+    };
+
+    assert!(refresh(Some(Refusal::Query))?);
+    assert!(!refresh(Some(Refusal::Query))?);
+    assert!(!refresh(None)?);
+    assert!(refresh(Some(Refusal::Query))?);
+    Ok(())
+}
+
+#[test]
+fn a_project_the_token_cannot_read_leaves_out_only_that_item() -> TestResult {
+    for (refusal, missing) in [(Refusal::Item, true), (Refusal::ItemSignOn, false)] {
+        let fixture = Fixture::new()?;
+        let projects = [("closed", 1, Some("Todo")), ("o", 17, Some("Todo"))];
+        move_to_projects(&fixture, 1, &projects);
+        fixture.server.data().projects_refused = Some(refusal);
+
+        fixture.refresh()?;
+
+        assert_eq!(
+            project_items(&fixture, 1)?,
+            [project_item("o", 17, Some("Todo"))],
+            "{refusal:?}"
+        );
+        assert!(fixture.mirror()?.issue(3)?.is_some(), "{refusal:?}");
+        let status = fixture.mirror()?.status()?;
+        assert_eq!(status.project_scope_missing, missing, "{refusal:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scope_missing_for_another_field_still_fails_the_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Also the query without the Projects gets it.
+    fixture.server.data().page_errors = vec![insufficient_scopes()];
+
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(fixture.mirror()?.issue(1)?, None);
+    assert!(!fixture.mirror()?.status()?.project_scope_missing);
+    Ok(())
+}
+
+#[test]
+fn with_the_project_status_off_nothing_is_asked_and_a_full_resync_deletes_the_items() -> TestResult
+{
+    let fixture = Fixture::new()?;
+    move_to_projects(&fixture, 2, &[("o", 17, Some("Todo"))]);
+    fixture.refresh()?;
+    fixture.server.data().projects_refused = Some(Refusal::Query);
+    move_to_projects(&fixture, 1, &[]);
+    fixture.refresh()?;
+    assert!(fixture.mirror()?.status()?.project_scope_missing);
+    fixture.server.take_requests();
+    fs::write(&fixture.environment.config, "project-status = false\n")?;
+
+    // An issue that did not change keeps its item until the full resync.
+    move_to_projects(&fixture, 3, &[]);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    assert_eq!(
+        project_items(&fixture, 2)?,
+        [project_item("o", 17, Some("Todo"))]
+    );
+    full_refresh(&fixture)?;
+
+    assert_eq!(project_items(&fixture, 2)?, []);
+    assert!(!fixture.mirror()?.status()?.project_scope_missing);
+    let requests = fixture.server.take_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.body.contains("issue(number: 3)"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.body.contains("projectItems"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_project_status_that_is_no_switch_is_an_error() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(&fixture.environment.config, "project-status = \"off\"\n")?;
+
+    let error = fixture.refresh().err().ok_or("the refresh went on")?;
+
+    assert!(error.to_string().contains("project-status"), "{error}");
+    assert!(fixture.server.take_requests().is_empty());
     Ok(())
 }

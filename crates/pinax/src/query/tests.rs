@@ -46,6 +46,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
     let mut mirror = Mirror::open_in(root, "github.com", "GravionLabs", repo)?;
     mirror.apply(&Update {
         milestones: None,
+        repository: None,
         issues,
         comments: Vec::new(),
         pull_requests: Vec::new(),
@@ -83,6 +84,7 @@ fn issue(number: u64, title: &str) -> Issue {
         milestone_details: None,
         label_details: Vec::new(),
         assignee_details: Vec::new(),
+        project_items: Vec::new(),
     }
 }
 
@@ -282,6 +284,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
     };
     mirror.apply(&Update {
         milestones: None,
+        repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
         pull_requests: Vec::new(),
@@ -473,7 +476,11 @@ fn updated(mut issue: Issue, day: u8) -> Issue {
 }
 
 fn listed_numbers(mirror: &Mirror, state: StateFilter, limit: Option<usize>) -> Result<Vec<u64>> {
-    let answer = mirror.issues(&IssuesFilter { state, limit })?;
+    let answer = mirror.issues(&IssuesFilter {
+        state,
+        status: None,
+        limit,
+    })?;
     Ok(answer.result.iter().map(|issue| issue.number).collect())
 }
 
@@ -568,6 +575,7 @@ fn issues_carry_their_fields_parent_sub_issue_counts_and_blockers() -> TestResul
 
     let answer = mirror.issues(&IssuesFilter {
         state: StateFilter::Open,
+        status: None,
         limit: Some(1),
     })?;
 
@@ -601,7 +609,8 @@ fn issues_carry_their_fields_parent_sub_issue_counts_and_blockers() -> TestResul
                 {"issue": "gravionlabs/pinax#2", "state": "closed"},
                 {"issue": "gravionlabs/pinax#4", "state": "open"},
                 {"issue": "gravionlabs/skills#99", "state": null}
-            ]
+            ],
+            "project_items": []
         }])
     );
     // It read a sub-issue from the older store.
@@ -661,6 +670,7 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
     let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
     mirror.apply(&Update {
         milestones: None,
+        repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
         pull_requests: vec![

@@ -9,12 +9,14 @@ use serde::Serialize;
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike, value};
 
 const MAX_AGE: &str = "max-age";
+const PROJECT_STATUS: &str = "project-status";
 const ACCOUNTS: &str = "accounts";
 
 /// Why the configuration cannot be read or changed.
 #[derive(Debug)]
 pub enum Error {
-    /// Not `max-age`, `accounts.<host>` or `accounts.<host>/<owner>`.
+    /// Not `max-age`, `project-status`, `accounts.<host>` or
+    /// `accounts.<host>/<owner>`.
     UnknownKey(String),
     /// A value the key cannot have.
     InvalidValue { key: String, reason: &'static str },
@@ -27,7 +29,8 @@ impl fmt::Display for Error {
         match self {
             Self::UnknownKey(key) => write!(
                 f,
-                "unknown key {key:?}: use max-age, accounts.<host> or accounts.<host>/<owner>"
+                "unknown key {key:?}: use max-age, project-status, accounts.<host> or \
+                 accounts.<host>/<owner>"
             ),
             Self::InvalidValue { key, reason } => write!(f, "invalid value for {key}: {reason}"),
             Self::File { path, reason } => {
@@ -44,6 +47,8 @@ impl std::error::Error for Error {}
 pub enum Key {
     /// The default of `--max-age`, in seconds.
     MaxAge,
+    /// Whether a refresh reads the Project Status of issues.
+    ProjectStatus,
     /// The `gh` account of a host, or of one owner on it.
     Account { host: String, owner: Option<String> },
 }
@@ -53,6 +58,7 @@ impl Key {
     fn entry(&self) -> String {
         match self {
             Self::MaxAge => MAX_AGE.to_owned(),
+            Self::ProjectStatus => PROJECT_STATUS.to_owned(),
             Self::Account { host, owner: None } => host.clone(),
             Self::Account {
                 host,
@@ -68,6 +74,9 @@ impl FromStr for Key {
     fn from_str(text: &str) -> Result<Self, Error> {
         if text == MAX_AGE {
             return Ok(Self::MaxAge);
+        }
+        if text == PROJECT_STATUS {
+            return Ok(Self::ProjectStatus);
         }
         let unknown = || Error::UnknownKey(text.to_owned());
         let name = text.strip_prefix("accounts.").ok_or_else(unknown)?;
@@ -95,6 +104,7 @@ impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MaxAge => f.write_str(MAX_AGE),
+            Self::ProjectStatus => f.write_str(PROJECT_STATUS),
             Self::Account { .. } => write!(f, "{ACCOUNTS}.{}", self.entry()),
         }
     }
@@ -105,6 +115,7 @@ impl fmt::Display for Key {
 #[serde(untagged)]
 pub enum Setting {
     Seconds(u64),
+    Switch(bool),
     Account(String),
 }
 
@@ -126,6 +137,10 @@ impl Setting {
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .map(Self::Seconds)
                 .ok_or_else(|| invalid("expected a number of seconds")),
+            Key::ProjectStatus => text
+                .parse()
+                .map(Self::Switch)
+                .map_err(|_| invalid("expected true or false")),
             Key::Account { .. } => {
                 if text.is_empty() || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     return Err(invalid("expected the name of a gh account"));
@@ -139,6 +154,7 @@ impl Setting {
         match self {
             // `parse` and `read` keep the number within an integer of TOML.
             Self::Seconds(seconds) => value(i64::try_from(*seconds).unwrap_or(i64::MAX)),
+            Self::Switch(on) => value(*on),
             Self::Account(name) => value(name.as_str()),
         }
     }
@@ -148,6 +164,7 @@ impl fmt::Display for Setting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Seconds(seconds) => seconds.fmt(f),
+            Self::Switch(on) => on.fmt(f),
             Self::Account(name) => f.write_str(name),
         }
     }
@@ -201,7 +218,8 @@ impl Config {
             .transpose()
     }
 
-    /// Every setting of the file that pinax knows: `max-age`, then the accounts.
+    /// Every setting of the file that pinax knows: `max-age`, `project-status`, then the
+    /// accounts.
     ///
     /// # Errors
     ///
@@ -209,8 +227,10 @@ impl Config {
     pub fn list(&self) -> Result<Vec<(Key, Setting)>, Error> {
         let document = self.document()?;
         let mut all = Vec::new();
-        if let Some(seconds) = self.get(&Key::MaxAge)? {
-            all.push((Key::MaxAge, seconds));
+        for key in [Key::MaxAge, Key::ProjectStatus] {
+            if let Some(setting) = self.get(&key)? {
+                all.push((key, setting));
+            }
         }
         let any = Key::Account {
             host: String::new(),
@@ -347,8 +367,8 @@ impl Config {
             document = DocumentMut::new();
         }
         match key {
-            Key::MaxAge => {
-                document.insert(MAX_AGE, setting.item());
+            Key::MaxAge | Key::ProjectStatus => {
+                document.insert(&key.entry(), setting.item());
             }
             Key::Account { .. } => {
                 document
@@ -377,7 +397,7 @@ impl Config {
         key: &Key,
     ) -> Result<Option<&'a dyn TableLike>, Error> {
         match key {
-            Key::MaxAge => Ok(Some(document.as_table())),
+            Key::MaxAge | Key::ProjectStatus => Ok(Some(document.as_table())),
             Key::Account { .. } => document
                 .get(ACCOUNTS)
                 .map(|item| {
@@ -395,6 +415,10 @@ impl Config {
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .map(Setting::Seconds)
                 .ok_or_else(|| self.error("max-age is not a number of seconds".to_owned())),
+            Key::ProjectStatus => item
+                .as_bool()
+                .map(Setting::Switch)
+                .ok_or_else(|| self.error("project-status is not true or false".to_owned())),
             Key::Account { .. } => item
                 .as_str()
                 .filter(|name| !name.is_empty())
@@ -531,6 +555,9 @@ other = true
         ] {
             assert!(key.parse::<Key>().is_err(), "{key}");
         }
+        for text in ["", "1", "yes", "True"] {
+            assert!(Setting::parse(&Key::ProjectStatus, text).is_err(), "{text}");
+        }
         for text in ["", "-1", "1.5", "soon", "9223372036854775808"] {
             assert!(Setting::parse(&Key::MaxAge, text).is_err(), "{text}");
         }
@@ -550,6 +577,11 @@ other = true
     fn a_value_of_the_wrong_kind_in_the_file_is_an_error() {
         assert!(config("max-age = \"5\"").get(&Key::MaxAge).is_err());
         assert!(config("max-age = -5").get(&Key::MaxAge).is_err());
+        assert!(
+            config("project-status = \"false\"")
+                .get(&Key::ProjectStatus)
+                .is_err()
+        );
         assert!(config("accounts = 1").list().is_err());
     }
 }

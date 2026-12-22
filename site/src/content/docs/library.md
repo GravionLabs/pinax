@@ -45,10 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
 | `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
-| `status` | Store path, age, last full resync and last quota cost. |
+| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). |
 | `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
-| `mark_stale`, `mark_all_stale` | The next refresh reads these issues, or all, again. |
+| `repository` | The `RepositoryInfo` of the last full resync: node id, name, `name_with_owner`, URL, owner and default branch, in the case GitHub writes them. `None` before the first one. `default_branch` is `None` without a branch or when the token could not read it. |
+| `mark_stale`, `mark_all_stale` | The next refresh reads these issues and pull requests, or all, again. |
 
 The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone`, `milestones` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
 
@@ -76,6 +77,7 @@ use pinax::{IssuesFilter, Mirror, StateFilter};
 fn list(mirror: &Mirror) -> pinax::Result<()> {
     let filter = IssuesFilter {
         state: StateFilter::All,
+        status: Some("In Progress".to_owned()),
         limit: Some(50),
     };
     for issue in mirror.issues(&filter)?.result {
@@ -88,7 +90,7 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
 }
 ```
 
-`IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`) and the `limit`, the number of the newest issues to keep (default `None`: all).
+`IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`), the `status` (only issues with a Project item of this [Status](/refresh#project-status), in any case and Project; default `None`) and the `limit`, the number of the newest issues to keep (default `None`: all).
 
 Each `ListedIssue` has the fields of an `Issue` without body, comments and details, and:
 
@@ -96,6 +98,7 @@ Each `ListedIssue` has the fields of an `Issue` without body, comments and detai
 - `parent`: the `IssueRef` of its parent, also in another repository, or `None`.
 - `sub_issues_total` and `sub_issues_completed`: the sub-issues, and those known to be closed as completed (not as not planned or as a duplicate).
 - `blocked_by`: every blocker, closed ones included, as `owner/repo#n` with its `state`; `None` when the copy does not know it.
+- `project_items`: the Projects it is in, each a `ProjectItem` with the `owner` and `number` of the Project and the `status`, `None` when none is set. An `Issue` has the same field.
 
 ## Pull requests
 

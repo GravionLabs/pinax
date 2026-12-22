@@ -1,12 +1,13 @@
-//! Marks the issues a `gh` call wrote as stale in their store, so that the next
-//! refresh reads them again although the copy is young.
+//! Marks the issues and pull requests a `gh` call wrote as stale in their store,
+//! so that the next refresh reads them again although the copy is young.
 //!
 //! The wrapper knows these writes: the writing `gh issue` subcommands,
 //! the writing `gh pr` subcommands, `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on an issue
 //! route, `gh api -X PUT` on the merge route of a pull request and GraphQL
-//! mutations through `gh api graphql`. A call whose issues it cannot name marks
-//! the whole repository. Marking never changes the call: an error goes to
-//! `gh-calls/errors.log`.
+//! mutations through `gh api graphql`. A merge also marks the issues the pull
+//! request closes, as the mirror knows them before the call. A call whose
+//! targets it cannot name marks the whole repository. Marking never changes the
+//! call: an error goes to `gh-calls/errors.log`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -16,18 +17,20 @@ use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::SystemTime;
 
+use super::mirror::{self, Selector};
 use super::{Gh, log};
-use crate::store::{self, Mirror};
+use crate::store::{self, Mirror, PullRequestState};
 use crate::sync::rfc3339;
 
 const DEFAULT_HOST: &str = "github.com";
-/// The URL `gh issue create` prints is at the end of this much output.
+/// The URL `gh issue create` or `gh pr create` prints is at the end of this much
+/// output.
 const KEPT_OUTPUT: usize = 64 * 1024;
 
 /// A call that changes issues when it succeeds.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Write {
-    /// `gh issue create`: the number is in the output.
+    /// `gh issue create` or `gh pr create`: the number is in the output.
     Create { repo: Option<String> },
     /// Another writing `gh issue` subcommand: the issues named, those linked
     /// by flags and the repository an issue is transferred to.
@@ -37,12 +40,16 @@ pub(super) enum Write {
         linked: Vec<String>,
         destination: Option<String>,
     },
-    /// A writing `gh pr` subcommand (`merge`, `create`, `edit`, `close`,
-    /// `reopen`, `ready`, `comment`): it changes the pull requests of the copy,
-    /// and a merge closes issues the call does not name. The whole repository.
-    Merge {
+    /// Another writing `gh pr` subcommand: `merge`, `edit`, `close`, `reopen`,
+    /// `ready` or `comment`.
+    Pull {
         repo: Option<String>,
+        /// A number, URL or branch; `None` for the branch that is checked out.
         pull: Option<String>,
+        /// Whether every flag is a known one: the value of an unknown flag and
+        /// the pull request are not told apart.
+        certain: bool,
+        merges: bool,
     },
     /// `gh api` on an issue or merge route.
     Api {
@@ -68,42 +75,112 @@ pub(super) fn write_of(args: &[OsString]) -> Option<Write> {
     match args.split_first()? {
         (&"api", rest) => api_write(&args, rest),
         (&"issue", rest) => issue_write(rest),
-        (&"pr", rest) => {
-            let booleans = [
-                "admin",
-                "auto",
-                "disable-auto",
-                "delete-branch",
-                "merge",
-                "rebase",
-                "squash",
+        (&"pr", rest) => pull_write(rest),
+        _ => None,
+    }
+}
+
+fn pull_write(args: &[&str]) -> Option<Write> {
+    // The subcommand decides which flags take no value.
+    let command = *parse(args, &[], &[]).words.first()?;
+    // The flags without a value, their short forms and the flags with one.
+    let (booleans, short, valued): (&[&str], &[char], &[&str]) = match command {
+        "create" | "new" => (
+            &[
+                "draft",
+                "dry-run",
+                "editor",
                 "fill",
                 "fill-first",
                 "fill-verbose",
-                "draft",
-                "web",
-                "dry-run",
-                "editor",
                 "no-maintainer-edit",
+                "web",
+            ],
+            &['d', 'e', 'f', 'w'],
+            &[],
+        ),
+        "merge" => (
+            &[
+                "admin",
+                "auto",
+                "delete-branch",
+                "disable-auto",
+                "merge",
+                "rebase",
+                "squash",
+            ],
+            &['d', 'm', 'r', 's'],
+            &[
+                "author-email",
+                "A",
+                "body",
+                "b",
+                "body-file",
+                "F",
+                "match-head-commit",
+                "subject",
+                "t",
+            ],
+        ),
+        "edit" => (
+            &["remove-milestone"],
+            &[],
+            &[
+                "add-assignee",
+                "add-label",
+                "add-project",
+                "add-reviewer",
+                "attach",
+                "base",
+                "B",
+                "body",
+                "b",
+                "body-file",
+                "F",
+                "milestone",
+                "m",
+                "remove-assignee",
+                "remove-label",
+                "remove-project",
+                "remove-reviewer",
+                "title",
+                "t",
+            ],
+        ),
+        "close" => (&["delete-branch"], &['d'], &["comment", "c"]),
+        "reopen" => (&[], &[], &["comment", "c"]),
+        "ready" => (&["undo"], &[], &[]),
+        "comment" => (
+            &[
                 "create-if-none",
                 "delete-last",
                 "edit-last",
+                "editor",
+                "web",
                 "yes",
-                "remove-milestone",
-            ];
-            let parsed = parse(rest, &booleans, &['d', 'm', 'r', 's', 'f', 'w', 'e']);
-            let (&command, pulls) = parsed.words.split_first()?;
-            let writes = matches!(
-                command,
-                "merge" | "create" | "new" | "edit" | "close" | "reopen" | "ready" | "comment"
-            );
-            (writes && !parsed.help).then(|| Write::Merge {
-                repo: parsed.last(&["repo", "R"]),
-                pull: pulls.first().map(|&pull| pull.to_owned()),
-            })
-        }
-        _ => None,
+            ],
+            &['e', 'w'],
+            &["attach", "body", "b", "body-file", "F"],
+        ),
+        _ => return None,
+    };
+    let parsed = parse(args, booleans, short);
+    if parsed.help {
+        return None;
     }
+    let repo = parsed.last(&["repo", "R"]);
+    if matches!(command, "create" | "new") {
+        return Some(Write::Create { repo });
+    }
+    Some(Write::Pull {
+        repo,
+        pull: parsed.words.get(1).map(|&pull| pull.to_owned()),
+        // A flag without a value has one in the form `--squash=true`.
+        certain: parsed.flags.iter().all(|(name, _)| {
+            matches!(*name, "repo" | "R") || valued.contains(name) || booleans.contains(name)
+        }),
+        merges: command == "merge",
+    })
 }
 
 fn issue_write(args: &[&str]) -> Option<Write> {
@@ -454,6 +531,8 @@ fn parse<'a>(args: &[&'a str], booleans: &[&str], short: &[char]) -> Parsed<'a> 
 impl Write {
     /// Runs the call, then marks what it wrote; returns the exit code of `gh`.
     pub(super) fn run(&self, gh: &Gh, args: &[OsString]) -> i32 {
+        // Before the call: `gh pr merge --delete-branch` leaves the branch.
+        let pull = self.pull_targets();
         let mut command = gh.command();
         command.args(args);
         // `gh` asks questions on a terminal, so its output is only read without.
@@ -462,13 +541,20 @@ impl Write {
             Self::Graphql {
                 stdin: Some(input), ..
             } => feed(&mut command, input).map(|status| (status, Vec::new())),
-            _ if capture => tee(&mut command),
+            _ if capture => {
+                let mut kept = Vec::new();
+                let status = tee(&mut command, |chunk| {
+                    kept.extend_from_slice(chunk);
+                    kept.drain(..kept.len().saturating_sub(KEPT_OUTPUT));
+                });
+                status.map(|status| (status, kept))
+            }
             _ => command.status().map(|status| (status, Vec::new())),
         };
         match result {
             Ok((status, output)) => {
                 if status.success() {
-                    self.mark(&String::from_utf8_lossy(&output));
+                    self.mark(pull, &String::from_utf8_lossy(&output));
                 }
                 exit_code(status)
             }
@@ -479,12 +565,91 @@ impl Write {
         }
     }
 
-    fn mark(&self, output: &str) {
-        for ((host, owner, repo), numbers) in self.targets(output) {
+    fn mark(&self, pull: Option<Targets>, output: &str) {
+        let targets = pull.unwrap_or_else(|| self.targets(output));
+        for ((host, owner, repo), numbers) in targets {
             if let Err(error) = mark(&host, &owner, &repo, numbers.as_ref()) {
                 report(&format!("{host}/{owner}/{repo}: {error}"));
             }
         }
+    }
+
+    /// The pull request the call writes and, for a merge, the issues it closes;
+    /// `None` for another call and when the mirror cannot tell.
+    fn pull_targets(&self) -> Option<Targets> {
+        let (repository, selector, merges) = match self {
+            Self::Pull {
+                repo,
+                pull,
+                certain: true,
+                merges,
+            } => {
+                let (repository, selector) = match pull.as_deref() {
+                    Some(pull) => match issue_url(pull) {
+                        Some((repository, number)) => (repository, Selector::Number(number)),
+                        None => (repository(repo.as_deref())?, mirror::selector_of(pull)?),
+                    },
+                    // With `-R` and no pull request `gh` fails.
+                    None if repo.is_some() => return None,
+                    None => (repository(None)?, Selector::Current),
+                };
+                (repository, selector, *merges)
+            }
+            Self::Api { hostname, route } => {
+                let (owner, repo, section, below) = repository_route(route)?;
+                if section != "pulls" {
+                    return None;
+                }
+                let number = below.first()?.parse().ok()?;
+                let repository = api_repository(hostname.as_deref(), owner, repo);
+                (repository, Selector::Number(number), true)
+            }
+            _ => return None,
+        };
+        let mut targets = Targets::new();
+        if let (Selector::Number(number), false) = (&selector, merges) {
+            add(&mut targets, repository, Some(*number));
+            return Some(targets);
+        }
+        // An error is no answer here: marking the repository reports it.
+        let (host, owner, repo) = &repository;
+        let root = store::state_directory().ok()?;
+        if !Mirror::exists_in(&root, host, owner, repo) {
+            return None;
+        }
+        let mirror = Mirror::open_in(&root, host, owner, repo).ok()?;
+        let mut pulls = mirror::stored_pull_requests(&mirror)?;
+        let branch = match &selector {
+            Selector::Number(_) => None,
+            Selector::Branch(branch) => Some((*branch).to_owned()),
+            Selector::Current => Some(mirror::current_branch()?),
+        };
+        let selector = match &branch {
+            Some(branch) => {
+                // A mark the copy knows nothing of may be a new pull request of
+                // the same branch.
+                for number in mirror.stale().ok()?.numbers {
+                    if !pulls.contains_key(&number) && mirror.updated_at(number).ok()?.is_none() {
+                        return None;
+                    }
+                }
+                pulls.retain(|_, pull| pull.state == PullRequestState::Open);
+                Selector::Branch(branch)
+            }
+            None => selector,
+        };
+        let pull = mirror::find_pull(&pulls, &selector)?;
+        for issue in pull.closes.iter().filter(|_| merges) {
+            // The name without an owner is one of the same owner.
+            let closed = match issue.repo.split_once('/') {
+                Some((owner, repo)) => (host.clone(), owner.to_owned(), repo.to_owned()),
+                None if issue.repo.eq_ignore_ascii_case(repo) => repository.clone(),
+                None => (host.clone(), owner.clone(), issue.repo.clone()),
+            };
+            add(&mut targets, closed, Some(issue.number));
+        }
+        add(&mut targets, repository, Some(pull.number));
+        Some(targets)
     }
 
     /// The issues written per repository; `None` for a whole repository.
@@ -532,35 +697,21 @@ impl Write {
                     }
                 }
             }
-            Self::Merge { repo, pull } => match pull.as_deref().and_then(issue_url) {
+            // What `pull_targets` could not name.
+            Self::Pull { repo, pull, .. } => match pull.as_deref().and_then(issue_url) {
                 Some((repository, _)) => add(&mut targets, repository, None),
                 None => add_all(&mut targets, repo.as_deref()),
             },
             Self::Api { hostname, route } => {
                 if let Some((owner, repo, section, rest)) = repository_route(route) {
-                    let placeholder = |name: &str| name.starts_with(['{', ':']);
-                    let current = (placeholder(owner) || placeholder(repo))
-                        .then(|| repository(None))
-                        .flatten();
-                    let host = api_host(hostname.as_deref());
-                    let owner = match &current {
-                        Some((_, current, _)) if placeholder(owner) => current,
-                        _ => owner,
-                    };
-                    let repo = match &current {
-                        Some((_, _, current)) if placeholder(repo) => current,
-                        _ => repo,
-                    };
-                    // A merge closes issues the route does not name.
+                    // A merge comes here when the mirror does not know the
+                    // pull request.
                     let number = rest
                         .first()
                         .filter(|_| section == "issues")
                         .and_then(|number| number.parse().ok());
-                    add(
-                        &mut targets,
-                        (host, owner.to_owned(), repo.to_owned()),
-                        number,
-                    );
+                    let repository = api_repository(hostname.as_deref(), owner, repo);
+                    add(&mut targets, repository, number);
                 }
             }
             // A mutation names nodes by their ID: the whole repository.
@@ -638,6 +789,24 @@ fn host_of(authority: &str) -> String {
     host.split(':').next().unwrap_or_default().to_owned()
 }
 
+/// The repository of a route of `gh api`, with its placeholders filled in as
+/// `gh` does.
+fn api_repository(hostname: Option<&str>, owner: &str, repo: &str) -> Repository {
+    let placeholder = |name: &str| name.starts_with(['{', ':']);
+    let current = (placeholder(owner) || placeholder(repo))
+        .then(|| repository(None))
+        .flatten();
+    let owner = match &current {
+        Some((_, current, _)) if placeholder(owner) => current,
+        _ => owner,
+    };
+    let repo = match &current {
+        Some((_, _, current)) if placeholder(repo) => current,
+        _ => repo,
+    };
+    (api_host(hostname), owner.to_owned(), repo.to_owned())
+}
+
 /// The host `gh api` asks.
 fn api_host(named: Option<&str>) -> String {
     named
@@ -656,6 +825,12 @@ pub(crate) fn repository(named: Option<&str>) -> Option<Repository> {
         Some(name) => named_repository(&name),
         None => remote_repository(),
     }
+}
+
+/// The repository of `gh repo view`: the one named, else a git remote. Unlike the
+/// other commands it does not read `GH_REPO`.
+pub(super) fn viewed_repository(named: Option<&str>) -> Option<Repository> {
+    named.map_or_else(remote_repository, named_repository)
 }
 
 /// `[host/]owner/repo` or a URL.
@@ -776,17 +951,19 @@ fn report(message: &str) {
     }
 }
 
-/// Runs the command, passing its output on and keeping the end of it.
-fn tee(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+/// Runs the command, passing its output on as it comes and showing each piece
+/// of it to `seen`.
+pub(super) fn tee(
+    command: &mut Command,
+    mut seen: impl FnMut(&[u8]),
+) -> std::io::Result<ExitStatus> {
     let mut child = command.stdout(Stdio::piped()).spawn()?;
-    let mut kept = Vec::new();
     if let Some(mut output) = child.stdout.take() {
         let mut stdout = std::io::stdout();
         let mut buffer = [0; 8192];
         while let Ok(length @ 1..) = output.read(&mut buffer) {
             let chunk = &buffer[..length];
-            kept.extend_from_slice(chunk);
-            kept.drain(..kept.len().saturating_sub(KEPT_OUTPUT));
+            seen(chunk);
             // A closed pipe: dropping ours closes that of `gh` too.
             if stdout
                 .write_all(chunk)
@@ -797,7 +974,7 @@ fn tee(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
             }
         }
     }
-    Ok((child.wait()?, kept))
+    child.wait()
 }
 
 /// Runs the command with `input` on its stdin.
@@ -811,7 +988,7 @@ fn feed(command: &mut Command, input: &[u8]) -> std::io::Result<ExitStatus> {
 }
 
 /// As a shell reports it, also for a `gh` ended by a signal.
-fn exit_code(status: ExitStatus) -> i32 {
+pub(super) fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         return 128 + signal;

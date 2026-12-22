@@ -3,6 +3,8 @@
 //! GraphQL cost, as GitHub computes it from the connections of a query: a page
 //! of the full sync (100 issues, four connections each) about 4 points, a batch
 //! of 50 changed issues about 2 points, a further page of one connection 1 point.
+//! The Projects of the issues add 1 point to a page of the full sync. A token
+//! without the scope for them costs one more query per refresh that reads issues.
 //! Pull requests are asked in queries of their own, with two connections each:
 //! a page of the full sync and a batch of changed ones about 2 points each.
 
@@ -16,7 +18,7 @@ use super::account::{Api, Token};
 use super::{Cost, Error, Result};
 use crate::store::{
     Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
-    PullRequest, PullRequestState, State,
+    ProjectItem, PullRequest, PullRequestState, RepositoryInfo, State,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +31,8 @@ const ASSIGNEE: &str = "__typename id login name";
 /// Every kind of author is a node; only a user has a name.
 const AUTHOR: &str = "__typename login ... on Node { id } ... on User { name }";
 const LINK: &str = "number repository { name owner { login } }";
+/// What `gh repo view` prints of the repository itself; it adds no points.
+const REPOSITORY: &str = "id name nameWithOwner url owner { id login } defaultBranchRef { name }";
 /// The connections of an issue and the fields of their nodes.
 const CONNECTIONS: [(&str, &str); 4] = [
     ("labels", LABEL),
@@ -36,6 +40,14 @@ const CONNECTIONS: [(&str, &str); 4] = [
     ("subIssues", LINK),
     ("blockedBy", LINK),
 ];
+/// The connection of an issue to its Projects, asked only when the Project
+/// Status is on, and what it reads of each: of the fields of a Project only
+/// `Status`, and only as a single select.
+const PROJECT_ITEMS: (&str, &str) = (
+    "projectItems",
+    "project { number owner { ... on Organization { login } ... on User { login } } }
+    fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }",
+);
 /// The connections of a pull request and the fields of their nodes.
 const PULL_REQUEST_CONNECTIONS: [(&str, &str); 2] =
     [("labels", LABEL), ("closingIssuesReferences", LINK)];
@@ -66,6 +78,14 @@ pub(super) enum Page {
     },
 }
 
+/// The answer to [`Client::all_issues`].
+pub(super) struct AllIssues {
+    pub(super) issues: Vec<Issue>,
+    /// The newest `updatedAt` of an issue; `None` without one.
+    pub(super) newest: Option<String>,
+    pub(super) repository: Option<RepositoryInfo>,
+}
+
 pub(super) struct Client<'a> {
     agent: ureq::Agent,
     api: Api,
@@ -75,10 +95,22 @@ pub(super) struct Client<'a> {
     pub(super) cost: Cost,
     /// The longest `X-Poll-Interval` GitHub sent, in seconds.
     pub(super) poll_interval: Option<u64>,
+    /// Whether the queries for issues ask for their Projects.
+    projects: bool,
+    /// Whether the token lacks the scope for the Projects; `None` until a query
+    /// asked for them.
+    pub(super) project_scope_missing: Option<bool>,
 }
 
 impl<'a> Client<'a> {
-    pub(super) fn new(api: Api, token: Token, owner: &'a str, repo: &'a str) -> Self {
+    /// With `projects` the issues are read with their Projects.
+    pub(super) fn new(
+        api: Api,
+        token: Token,
+        owner: &'a str,
+        repo: &'a str,
+        projects: bool,
+    ) -> Self {
         // A redirect is not followed: the token goes to the API of its host only.
         // The proxy comes from the variables `ureq` reads (`ALL_PROXY`,
         // `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), the default of the config.
@@ -99,6 +131,8 @@ impl<'a> Client<'a> {
             repo,
             cost: Cost::default(),
             poll_interval: None,
+            projects,
+            project_scope_missing: None,
         }
     }
 
@@ -228,8 +262,45 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    /// Runs a query; returns its data and errors.
+    /// Runs a query; returns its data and errors. Without the repository in the
+    /// data it fails.
     fn graphql(&mut self, query: &str, variables: &Value) -> Result<(Value, Vec<Value>)> {
+        let (data, errors) = self.graphql_answer(query, variables)?;
+        if !data["repository"].is_object() {
+            return Err(graphql_error(&errors));
+        }
+        Ok((data, errors))
+    }
+
+    /// Like [`Client::graphql`], for the query that `query` makes of the fields
+    /// of an issue. When the token may not read the Projects, the issues are
+    /// read without them, in this query and every later one.
+    fn graphql_of_issues(
+        &mut self,
+        query: impl Fn(&str) -> String,
+        variables: &Value,
+    ) -> Result<(Value, Vec<Value>)> {
+        if self.projects {
+            let (data, mut errors) = self.graphql_answer(&query(&issue_fields(true)), variables)?;
+            let missing = errors.iter().any(is_project_scope_missing);
+            self.project_scope_missing =
+                Some(missing || self.project_scope_missing.unwrap_or(false));
+            // GitHub may refuse the whole query, and then sends no issues.
+            if !errors.iter().any(is_projects_refusal) {
+                if !data["repository"].is_object() {
+                    return Err(graphql_error(&errors));
+                }
+                // What is left names single items, which the answer leaves out.
+                errors.retain(|error| !is_project_forbidden(error));
+                return Ok((data, errors));
+            }
+            self.projects = false;
+        }
+        self.graphql(&query(&issue_fields(false)), variables)
+    }
+
+    /// Runs a query; returns its data, which may be `null`, and errors.
+    fn graphql_answer(&mut self, query: &str, variables: &Value) -> Result<(Value, Vec<Value>)> {
         let url = self.api.graphql.clone();
         let request = json!({ "query": query, "variables": variables }).to_string();
         let response = self
@@ -247,35 +318,38 @@ impl<'a> Client<'a> {
             _ => Vec::new(),
         };
         self.cost.graphql_points += data["rateLimit"]["cost"].as_u64().unwrap_or(0);
-        if !data["repository"].is_object() {
-            return Err(graphql_error(&errors));
-        }
         Ok((data, errors))
     }
 
-    /// All issues with their links, and the newest `updatedAt` at the start.
-    pub(super) fn all_issues(&mut self) -> Result<(Vec<Issue>, Option<String>)> {
-        let query = format!(
-            "query($owner: String!, $repo: String!, $after: String) {{
-              rateLimit {{ cost }}
-              repository(owner: $owner, name: $repo) {{
-                newest: issues(first: 1, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
-                  nodes {{ updatedAt }}
-                }}
-                issues(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
-                  nodes {{ {} }}
-                  pageInfo {{ hasNextPage endCursor }}
-                }}
-              }}
-            }}",
-            issue_fields()
-        );
+    /// All issues with their links, and the newest `updatedAt` and the
+    /// repository at the start.
+    pub(super) fn all_issues(&mut self) -> Result<AllIssues> {
+        let query = |fields: &str| {
+            format!(
+                "query($owner: String!, $repo: String!, $after: String) {{
+                  rateLimit {{ cost }}
+                  repository(owner: $owner, name: $repo) {{
+                    {REPOSITORY}
+                    newest: issues(first: 1, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+                      nodes {{ updatedAt }}
+                    }}
+                    issues(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+                      nodes {{ {fields} }}
+                      pageInfo {{ hasNextPage endCursor }}
+                    }}
+                  }}
+                }}"
+            )
+        };
         let mut issues = Vec::new();
-        let mut newest = None;
+        let (mut newest, mut info) = (None, None);
         let mut after: Option<String> = None;
         loop {
             let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
-            let (data, errors) = self.graphql(&query, &variables)?;
+            let (data, mut errors) = self.graphql_of_issues(query, &variables)?;
+            // A token without `Contents: read` cannot read the default branch
+            // of a private repository; the issues are complete all the same.
+            errors.retain(|error| !is_repository_field(error));
             if !errors.is_empty() {
                 return Err(graphql_error(&errors));
             }
@@ -284,13 +358,18 @@ impl<'a> Client<'a> {
                 newest = repository["newest"]["nodes"][0]["updatedAt"]
                     .as_str()
                     .map(str::to_owned);
+                info = repository_info(repository);
             }
             for node in nodes(&repository["issues"])? {
                 issues.push(self.issue(node)?);
             }
             after = next_cursor(&repository["issues"]);
             if after.is_none() {
-                return Ok((issues, newest));
+                return Ok(AllIssues {
+                    issues,
+                    newest,
+                    repository: info,
+                });
             }
         }
     }
@@ -299,23 +378,21 @@ impl<'a> Client<'a> {
     pub(super) fn issues(&mut self, numbers: &[u64]) -> Result<Vec<Issue>> {
         let mut issues = Vec::new();
         for batch in numbers.chunks(BATCH) {
-            let mut aliases = String::new();
-            for number in batch {
-                // Writing to a String cannot fail.
-                let _ = writeln!(
-                    aliases,
-                    "i{number}: issue(number: {number}) {{ {} }}",
-                    issue_fields()
-                );
-            }
-            let query = format!(
-                "query($owner: String!, $repo: String!) {{
-                  rateLimit {{ cost }}
-                  repository(owner: $owner, name: $repo) {{ {aliases} }}
-                }}"
-            );
+            let query = |fields: &str| {
+                let mut aliases = String::new();
+                for number in batch {
+                    // Writing to a String cannot fail.
+                    let _ = writeln!(aliases, "i{number}: issue(number: {number}) {{ {fields} }}");
+                }
+                format!(
+                    "query($owner: String!, $repo: String!) {{
+                      rateLimit {{ cost }}
+                      repository(owner: $owner, name: $repo) {{ {aliases} }}
+                    }}"
+                )
+            };
             let variables = json!({ "owner": self.owner, "repo": self.repo });
-            let (data, errors) = self.graphql(&query, &variables)?;
+            let (data, errors) = self.graphql_of_issues(query, &variables)?;
             if errors.iter().any(|error| error["type"] != "NOT_FOUND") {
                 return Err(graphql_error(&errors));
             }
@@ -344,6 +421,11 @@ impl<'a> Client<'a> {
         let assignees = self.connection(Kind::Issue, node, number, assignees)?;
         let sub_issues = self.connection(Kind::Issue, node, number, sub_issues)?;
         let blocked_by = self.connection(Kind::Issue, node, number, blocked_by)?;
+        let project_items = if self.projects {
+            self.connection(Kind::Issue, node, number, PROJECT_ITEMS)?
+        } else {
+            Vec::new()
+        };
         Ok(Issue {
             number,
             title: text("title")?,
@@ -363,6 +445,7 @@ impl<'a> Client<'a> {
             milestone_details: issue_milestone(&node["milestone"]),
             label_details: labels.iter().filter_map(label).collect(),
             assignee_details: assignees.iter().filter_map(actor).collect(),
+            project_items: project_items.iter().filter_map(project_item).collect(),
             created_at: text("createdAt")?,
             updated_at: text("updatedAt")?,
             closed_at: node["closedAt"].as_str().map(str::to_owned),
@@ -517,7 +600,11 @@ impl<'a> Client<'a> {
             let variables = json!({
                 "owner": self.owner, "repo": self.repo, "number": number, "after": cursor,
             });
-            let (data, errors) = self.graphql(&query, &variables)?;
+            let (data, mut errors) = self.graphql(&query, &variables)?;
+            if name == PROJECT_ITEMS.0 {
+                // As on the first page: an item the token cannot read is left out.
+                errors.retain(|error| error["type"] != "FORBIDDEN");
+            }
             if !errors.is_empty() {
                 return Err(graphql_error(&errors));
             }
@@ -609,15 +696,23 @@ fn header(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<Str
         .map(str::to_owned)
 }
 
-fn issue_fields() -> String {
+/// The fields of an issue, with its Projects when `projects` says so.
+fn issue_fields(projects: bool) -> String {
     let mut fields = format!(
         "id number title body state stateReason createdAt updatedAt closedAt
         author {{ {AUTHOR} }} milestone {{ number title description dueOn }}"
     );
     let _ = write!(fields, " parent {{ {LINK} }}");
-    for (name, node) in CONNECTIONS {
-        // GitHub allows 10 assignees.
-        let size = if name == "assignees" { 20 } else { 100 };
+    for (name, node) in CONNECTIONS
+        .into_iter()
+        .chain(projects.then_some(PROJECT_ITEMS))
+    {
+        // GitHub allows 10 assignees; few issues are in more than one Project.
+        let size = match name {
+            "assignees" => 20,
+            "projectItems" => 10,
+            _ => 100,
+        };
         let _ = write!(
             fields,
             " {name}(first: {size}) {{ nodes {{ {node} }} pageInfo {{ hasNextPage endCursor }} }}"
@@ -691,6 +786,67 @@ fn issue_milestone(node: &Value) -> Option<IssueMilestone> {
         title: text(node, "title")?,
         description: text(node, "description"),
         due_on: text(node, "dueOn"),
+    })
+}
+
+/// An item node of [`PROJECT_ITEMS`]; `None` for one the token cannot read.
+fn project_item(node: &Value) -> Option<ProjectItem> {
+    let project = &node["project"];
+    Some(ProjectItem {
+        owner: text(&project["owner"], "login")?,
+        number: project["number"].as_u64()?,
+        status: text(&node["fieldValueByName"], "name"),
+    })
+}
+
+/// Whether a GraphQL error refuses `projectItems` as a whole, not one item: a
+/// token without a scope of the query gets `INSUFFICIENT_SCOPES`, one without
+/// the permission `FORBIDDEN`. If another field needs the scope, the query
+/// without `projectItems` fails too.
+fn is_projects_refusal(error: &Value) -> bool {
+    error["type"] == "INSUFFICIENT_SCOPES"
+        || is_project_forbidden(error)
+            && error["path"]
+                .as_array()
+                .and_then(|path| path.last())
+                .is_some_and(|field| field == PROJECT_ITEMS.0)
+}
+
+/// Whether a GraphQL error says that the token may not read `projectItems` or
+/// an item of it.
+fn is_project_forbidden(error: &Value) -> bool {
+    error["type"] == "FORBIDDEN"
+        && error["path"]
+            .as_array()
+            .is_some_and(|path| path.iter().any(|field| field == PROJECT_ITEMS.0))
+}
+
+/// Whether the token needs another scope for the Projects; for an organization
+/// that asks for single sign-on it does not.
+fn is_project_scope_missing(error: &Value) -> bool {
+    (is_projects_refusal(error) || is_project_forbidden(error))
+        && error["extensions"]["saml_failure"] != true
+}
+
+/// Whether a GraphQL error is about a field of [`REPOSITORY`] only.
+fn is_repository_field(error: &Value) -> bool {
+    error["path"][0] == "repository"
+        && error["path"][1]
+            .as_str()
+            .is_some_and(|field| REPOSITORY.split_whitespace().any(|word| word == field))
+}
+
+/// The fields of [`REPOSITORY`]; `None` when one other than the default branch
+/// is missing.
+fn repository_info(node: &Value) -> Option<RepositoryInfo> {
+    Some(RepositoryInfo {
+        id: text(node, "id")?,
+        name: text(node, "name")?,
+        name_with_owner: text(node, "nameWithOwner")?,
+        url: text(node, "url")?,
+        owner_id: text(&node["owner"], "id")?,
+        owner_login: text(&node["owner"], "login")?,
+        default_branch: text(&node["defaultBranchRef"], "name"),
     })
 }
 

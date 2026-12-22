@@ -160,6 +160,9 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
         "body 2\nsecond\u{1b}[31m line"
     );
     assert_eq!(answers[2]["result"]["comments"][0]["body"], "comment 11");
+    let todo = json!([{ "owner": "o", "number": 17, "status": "Todo" }]);
+    assert_eq!(answers[2]["result"]["project_items"], todo);
+    assert_eq!(answers[7]["result"][0]["project_items"], todo);
     assert_eq!(answers[3]["result"]["sub_issues"][1]["issue"], "o/r#3");
     assert_eq!(answers[4]["result"]["title"], "M001 first");
     assert_eq!(answers[5]["outcome"], "full");
@@ -591,5 +594,36 @@ fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> 
     // Without an owner the answer is that of one repository.
     let single = server.call("ready", &json!({}))?;
     assert_eq!(single["structuredContent"].get("failed"), None);
+    Ok(())
+}
+
+#[test]
+fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    for (name, arguments) in [
+        ("show", json!({ "nr": 2 })),
+        ("search", json!({ "query": "comment" })),
+        ("ready", json!({ "owner": "o" })),
+        // Neither of these appends a line.
+        ("show", json!({ "nr": 99 })),
+        ("status", json!({})),
+        ("refresh", json!({})),
+    ] {
+        server.call(name, &arguments)?;
+    }
+    server.close()?;
+
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(fixture.root.join("pinax").join("query"))? {
+        for line in std::fs::read_to_string(entry?.path())?.lines() {
+            let (_time, rest) = line.split_once('\t').ok_or("no columns")?;
+            lines.push(rest.to_owned());
+        }
+    }
+    assert_eq!(
+        lines,
+        ["show", "search", "ready"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
+    );
     Ok(())
 }

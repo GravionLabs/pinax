@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use super::mirror::Reason;
 use super::{Gh, sha256, state_home};
 
 const MAX_AGE: Duration = Duration::from_hours(7 * 24);
@@ -94,9 +95,7 @@ fn parse_read<'a>(args: &[&'a str]) -> Option<Read<'a>> {
 /// The answer to a call from a revalidated or a new response; `None` when the
 /// call is not cached. Nothing is printed here.
 pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
-    if !may_answer() {
-        return None;
-    }
+    may_answer().ok()?;
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
     let read = parse_read(&args)?;
     // Asked before the request, so a missing `jq` does not cost quota twice.
@@ -158,11 +157,16 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
 
 /// Whether a call may be answered without the real `gh`: not with
 /// `GITHUB_QUOTA_CACHE=off`, and not for a terminal, for which `gh` formats.
-pub(super) fn may_answer() -> bool {
-    let off = env::var_os("GITHUB_QUOTA_CACHE").is_some_and(|value| value == "off");
+pub(super) fn may_answer() -> Result<(), Reason> {
+    if env::var_os("GITHUB_QUOTA_CACHE").is_some_and(|value| value == "off") {
+        return Err(Reason::Off);
+    }
     let terminal = env::var_os("GH_FORCE_TTY").is_some_and(|value| !value.is_empty())
         || std::io::stdout().is_terminal();
-    !off && !terminal
+    if terminal {
+        return Err(Reason::Tty);
+    }
+    Ok(())
 }
 
 /// The token `gh` will use, only to keep the entries of accounts apart.
@@ -308,6 +312,15 @@ struct Response<'a> {
     body: &'a [u8],
 }
 
+/// The status of `HTTP/x.y <code> …`.
+pub(super) fn status_of_line(line: &[u8]) -> Option<u16> {
+    let mut words = std::str::from_utf8(line).ok()?.trim_end().split(' ');
+    if !words.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    words.next()?.parse().ok()
+}
+
 /// The output of `gh api -i`: a status line, headers, an empty line, the body.
 fn parse_include(output: &[u8]) -> Option<Response<'_>> {
     let end = output.windows(4).position(|window| window == b"\r\n\r\n")?;
@@ -315,11 +328,7 @@ fn parse_include(output: &[u8]) -> Option<Response<'_>> {
     let mut lines = head
         .split(|byte| *byte == b'\n')
         .map(|line| std::str::from_utf8(line).map_or("", str::trim_end));
-    let mut status = lines.next()?.split(' ');
-    if !status.next()?.starts_with("HTTP/") {
-        return None;
-    }
-    let status = status.next()?.parse().ok()?;
+    let status = status_of_line(lines.next()?.as_bytes())?;
     let etag = lines
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("etag"))

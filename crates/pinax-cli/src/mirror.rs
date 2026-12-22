@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::process::{Command, ExitCode};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pinax::sync::{Api, Environment, System, Token};
+use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
-    Answer, Blocked, Blocker, IssueDetail, IssueSummary, IssuesFilter, ListedIssue, Milestone,
-    MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState, PullRequestStateFilter,
-    PullRequestsFilter, ReadyFilter, RefreshOptions, SearchFilter, SearchHit, State, StateFilter,
-    Status, TreeNode,
+    Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
+    Milestone, MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState,
+    PullRequestStateFilter, PullRequestsFilter, ReadyFilter, RefreshOptions, SearchFilter,
+    SearchHit, State, StateFilter, Status, TreeNode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,9 @@ enum Verb {
         /// At most this many, the most recently updated [default: all]
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        /// Only issues with this Project Status, in any case and any Project
+        #[arg(long, value_name = "NAME")]
+        status: Option<String>,
         #[command(flatten)]
         query: Query,
     },
@@ -499,26 +502,41 @@ fn of(query: &Query) -> Result<Mirror, Failure> {
     current(mirror, query.account.account.clone(), query.max_age)
 }
 
+/// What `ask` reads from the store of a query; an answer is logged as `name`.
+fn asked<T>(
+    query: &Query,
+    name: &str,
+    ask: impl FnOnce(&Mirror) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mirror = of(query)?;
+    let answer = ask(&mirror)?;
+    mirror.log_query(Interface::Cli, name);
+    Ok(answer)
+}
+
 /// `ready` with its two filters; an unknown milestone is an error.
 fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Result<String, Failure> {
-    let mirror = of(query)?;
-    if let Some(title) = &milestone {
-        found(mirror.milestone(title)?, || {
-            format!("no milestone {title:?}")
-        })?;
-    }
-    let filter = ReadyFilter {
-        ready_label: labeled_ready,
-        milestone,
-    };
-    let answer = mirror.ready(&filter)?;
+    let answer = asked(query, "ready", |mirror| {
+        if let Some(title) = &milestone {
+            found(mirror.milestone(title)?, || {
+                format!("no milestone {title:?}")
+            })?;
+        }
+        let filter = ReadyFilter {
+            ready_label: labeled_ready,
+            milestone,
+        };
+        Ok(mirror.ready(&filter)?)
+    })?;
     render(query.target.json, &answer, || summaries(&answer.result))
 }
 
 /// `milestone <title>`: its fields, then its issues.
 fn milestone(query: &Query, title: &str) -> Result<String, Failure> {
-    let answer = found(of(query)?.milestone(title)?, || {
-        format!("no milestone {title:?}")
+    let answer = asked(query, "milestone", |mirror| {
+        found(mirror.milestone(title)?, || {
+            format!("no milestone {title:?}")
+        })
     })?;
     render(query.target.json, &answer, || {
         let milestone = &answer.result;
@@ -549,7 +567,7 @@ fn milestone(query: &Query, title: &str) -> Result<String, Failure> {
 
 /// `milestone` without a title.
 fn milestones(query: &Query) -> Result<String, Failure> {
-    let answer = of(query)?.milestones()?;
+    let answer = asked(query, "milestone", |mirror| Ok(mirror.milestones()?))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for milestone in &answer.result {
@@ -569,13 +587,9 @@ fn milestones(query: &Query) -> Result<String, Failure> {
     })
 }
 
-/// `list` with its state and limit.
-fn list(query: &Query, state: ListState, limit: Option<usize>) -> Result<String, Failure> {
-    let filter = IssuesFilter {
-        state: state.into(),
-        limit,
-    };
-    let answer = of(query)?.issues(&filter)?;
+/// `list` with its filter.
+fn list(query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
+    let answer = asked(query, "list", |mirror| Ok(mirror.issues(filter)?))?;
     render(query.target.json, &answer, || listed(&answer.result))
 }
 
@@ -594,7 +608,7 @@ pub(crate) fn prs(
 
 /// `prs`: one line per pull request.
 fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<String, Failure> {
-    let answer = prs(&of(query)?, state, limit)?;
+    let answer = asked(query, "prs", |mirror| prs(mirror, state, limit))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for pull_request in &answer.result {
@@ -640,7 +654,9 @@ fn search_command(
     state: ListState,
     limit: usize,
 ) -> Result<String, Failure> {
-    let answer = search(&of(query)?, &terms.join(" "), state, limit)?;
+    let answer = asked(query, "search", |mirror| {
+        search(mirror, &terms.join(" "), state, limit)
+    })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for hit in &answer.result {
@@ -653,7 +669,7 @@ fn search_command(
 
 /// `blocked`, each issue with what blocks it.
 fn blocked(query: &Query) -> Result<String, Failure> {
-    let answer = of(query)?.blocked()?;
+    let answer = asked(query, "blocked", |mirror| Ok(mirror.blocked()?))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for blocked in &answer.result {
@@ -739,13 +755,15 @@ impl<T> Gathered<T> {
     }
 }
 
-/// Refreshes each store of `owner` by `max_age`, then asks it. A store that
+/// Refreshes each store of `owner` by `max_age`, then asks it. Each answer is
+/// logged as `name`, asked through `interface`. A store that
 /// fails to refresh or to answer is listed as failed; `ask` returns `None` for
 /// a store with nothing to say.
 fn gather<T>(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
+    (interface, name): (Interface, &str),
     ask: impl Fn(&Mirror) -> Result<Option<Answer<T>>, Failure>,
 ) -> Result<Gathered<T>, Failure> {
     let mirrors = Mirror::all_of(&owner.host, &owner.owner)?;
@@ -757,17 +775,22 @@ fn gather<T>(
     let (mut parts, mut failed) = (Vec::new(), Vec::new());
     let mut as_ofs = Vec::new();
     for mirror in mirrors {
-        let name = mirror.full_name();
-        let answered =
-            current(mirror, account.map(str::to_owned), max_age).and_then(|mirror| ask(&mirror));
+        let repo = mirror.full_name();
+        let answered = current(mirror, account.map(str::to_owned), max_age).and_then(|mirror| {
+            let answer = ask(&mirror)?;
+            if answer.is_some() {
+                mirror.log_query(interface, name);
+            }
+            Ok(answer)
+        });
         match answered {
             Ok(Some(answer)) => {
                 as_ofs.push(answer.as_of);
-                parts.push((name, answer.result));
+                parts.push((repo, answer.result));
             }
             Ok(None) => {}
             Err(Failure::Usage(error) | Failure::Error(error)) => {
-                failed.push(Failed { repo: name, error });
+                failed.push(Failed { repo, error });
             }
         }
     }
@@ -802,6 +825,7 @@ pub(crate) fn ready_across(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
+    interface: Interface,
     labeled_ready: bool,
     milestone: Option<&str>,
 ) -> Result<Across<Vec<InRepo<IssueSummary>>>, Failure> {
@@ -809,7 +833,7 @@ pub(crate) fn ready_across(
         ready_label: labeled_ready,
         milestone: milestone.map(str::to_owned),
     };
-    let gathered = gather(owner, account, max_age, |mirror| {
+    let gathered = gather(owner, account, max_age, (interface, "ready"), |mirror| {
         if let Some(title) = milestone
             && mirror.milestone(title)?.result.is_none()
         {
@@ -831,8 +855,9 @@ pub(crate) fn blocked_across(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
+    interface: Interface,
 ) -> Result<Across<Vec<BlockedIn>>, Failure> {
-    let gathered = gather(owner, account, max_age, |mirror| {
+    let gathered = gather(owner, account, max_age, (interface, "blocked"), |mirror| {
         Ok(Some(mirror.blocked()?))
     })?;
     Ok(gathered.into_answer(|parts| {
@@ -848,12 +873,19 @@ pub(crate) fn milestone_across(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
+    interface: Interface,
     title: &str,
 ) -> Result<Across<MilestoneAcross>, Failure> {
-    let gathered = gather(owner, account, max_age, |mirror| {
-        let Answer { as_of, result } = mirror.milestone(title)?;
-        Ok(result.map(|result| Answer { as_of, result }))
-    })?;
+    let gathered = gather(
+        owner,
+        account,
+        max_age,
+        (interface, "milestone"),
+        |mirror| {
+            let Answer { as_of, result } = mirror.milestone(title)?;
+            Ok(result.map(|result| Answer { as_of, result }))
+        },
+    )?;
     let missing = gathered.parts.is_empty() && gathered.failed.is_empty();
     let mut merged: Option<MilestoneAcross> = None;
     let answer = gathered.into_answer(|parts| {
@@ -919,10 +951,15 @@ pub(crate) fn milestones_across(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
+    interface: Interface,
 ) -> Result<Across<Vec<InRepo<MilestoneInfo>>>, Failure> {
-    let gathered = gather(owner, account, max_age, |mirror| {
-        Ok(Some(mirror.milestones()?))
-    })?;
+    let gathered = gather(
+        owner,
+        account,
+        max_age,
+        (interface, "milestone"),
+        |mirror| Ok(Some(mirror.milestones()?)),
+    )?;
     Ok(gathered.into_answer(|parts| in_repo(parts, |repo, item| InRepo { repo, item })))
 }
 
@@ -974,6 +1011,7 @@ fn ready_of(
         owner,
         query.account.account.as_deref(),
         query.max_age,
+        Interface::Cli,
         labeled_ready,
         milestone,
     )?;
@@ -984,7 +1022,12 @@ fn ready_of(
 }
 
 fn blocked_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
-    let answer = blocked_across(owner, query.account.account.as_deref(), query.max_age)?;
+    let answer = blocked_across(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+    )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
         let mut text = String::new();
@@ -1018,6 +1061,7 @@ fn milestone_of(owner: &Owner, query: &Query, title: Option<&str>) -> Result<Str
         owner,
         query.account.account.as_deref(),
         query.max_age,
+        Interface::Cli,
         title,
     )?;
     report_failed(&answer.failed);
@@ -1046,7 +1090,12 @@ fn milestone_of(owner: &Owner, query: &Query, title: Option<&str>) -> Result<Str
 }
 
 fn milestones_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
-    let answer = milestones_across(owner, query.account.account.as_deref(), query.max_age)?;
+    let answer = milestones_across(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+    )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
         let mut text = String::new();
@@ -1067,14 +1116,40 @@ fn milestones_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
     })
 }
 
+fn show(query: &Query, nr: u64) -> Result<String, Failure> {
+    let answer = asked(query, "show", |mirror| {
+        found(mirror.show(nr)?, || format!("no issue #{nr}"))
+    })?;
+    render(query.target.json, &answer, || detail(&answer.result))
+}
+
+fn tree(query: &Query, nr: u64) -> Result<String, Failure> {
+    let answer = asked(query, "tree", |mirror| {
+        found(mirror.tree(nr)?, || format!("no issue #{nr}"))
+    })?;
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        node(&mut text, &answer.result, 0);
+        text
+    })
+}
+
 /// The text a command prints.
 fn answer(command: Verb) -> Result<String, Failure> {
     match command {
         Verb::List {
             state,
             limit,
+            status,
             query,
-        } => list(&query, state, limit),
+        } => list(
+            &query,
+            &IssuesFilter {
+                state: state.into(),
+                status,
+                limit,
+            },
+        ),
         Verb::Ready {
             labeled_ready,
             milestone,
@@ -1088,18 +1163,8 @@ fn answer(command: Verb) -> Result<String, Failure> {
             Some(owner) => blocked_of(&owner, &query),
             None => blocked(&query),
         },
-        Verb::Show { nr, query } => {
-            let answer = found(of(&query)?.show(nr)?, || format!("no issue #{nr}"))?;
-            render(query.target.json, &answer, || detail(&answer.result))
-        }
-        Verb::Tree { nr, query } => {
-            let answer = found(of(&query)?.tree(nr)?, || format!("no issue #{nr}"))?;
-            render(query.target.json, &answer, || {
-                let mut text = String::new();
-                node(&mut text, &answer.result, 0);
-                text
-            })
-        }
+        Verb::Show { nr, query } => show(&query, nr),
+        Verb::Tree { nr, query } => tree(&query, nr),
         Verb::Milestone {
             title,
             scope,
@@ -1135,10 +1200,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             let done = Refreshed::from(done);
             render(target.json, &done, || done.summary() + "\n")
         }
-        Verb::Status(target) => {
-            let status = open(target.repo.as_ref())?.status()?;
-            render(target.json, &status, || status_table(&status))
-        }
+        Verb::Status(target) => status_command(&target),
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
@@ -1278,9 +1340,26 @@ fn closing(pull_requests: &[pinax::ClosingPullRequest]) -> String {
 fn listed(issues: &[ListedIssue]) -> String {
     let mut text = String::new();
     for issue in issues {
-        summary(&mut text, issue.number, issue.state, &issue.title);
+        let mut title = issue.title.clone();
+        if !issue.project_items.is_empty() {
+            // Writing to a String cannot fail.
+            let _ = write!(title, "  ({})", statuses(&issue.project_items));
+        }
+        summary(&mut text, issue.number, issue.state, &title);
     }
     text
+}
+
+/// `owner/17: Todo, owner/18: -`, `-` for an item without a Status.
+fn statuses(items: &[pinax::ProjectItem]) -> String {
+    let names: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let status = item.status.as_deref().unwrap_or("-");
+            format!("{}/{}: {status}", item.owner, item.number)
+        })
+        .collect();
+    names.join(", ")
 }
 
 /// The line of one issue in a list.
@@ -1359,10 +1438,14 @@ fn detail(detail: &IssueDetail) -> String {
                     .collect::<Vec<_>>()
             )
         ),
-        String::new(),
     ] {
         line(&mut text, &row);
     }
+    if !issue.project_items.is_empty() {
+        let row = format!("project status: {}", statuses(&issue.project_items));
+        line(&mut text, &row);
+    }
+    line(&mut text, "");
     for row in issue.body.lines() {
         line(&mut text, row);
     }
@@ -1382,6 +1465,29 @@ fn detail(detail: &IssueDetail) -> String {
     }
     text
 }
+
+fn status_command(target: &Target) -> Result<String, Failure> {
+    let mut mirror = open(target.repo.as_ref())?;
+    let status = mirror.status()?;
+    // Only the text says it, so only the text counts as having said it.
+    let scope_notice = !target.json
+        && status.project_scope_missing
+        && configured_project_status(&Process)
+            .map_err(|error| Failure::Error(error.to_string()))?
+        && mirror.take_project_scope_notice()?;
+    render(target.json, &status, || {
+        let mut text = status_table(&status);
+        if scope_notice {
+            line(&mut text, SCOPE_NOTICE);
+        }
+        text
+    })
+}
+
+/// What `pinax status` says once when the refreshes lack the scope.
+const SCOPE_NOTICE: &str = "project status: not read, the token lacks the scope read:project; \
+    add it with `gh auth refresh -s read:project`, or turn the project status off with \
+    `pinax config set project-status false`";
 
 fn status_table(status: &Status) -> String {
     let never = || "never".to_owned();

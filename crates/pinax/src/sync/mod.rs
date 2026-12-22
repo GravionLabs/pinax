@@ -2,7 +2,8 @@
 //!
 //! A refresh asks for the issues and the comments changed since their watermarks
 //! and for the issue events, each with its `ETag`: a `304` costs no quota. The
-//! events name the changes that do not bump `updatedAt` (sub-issues, blockers).
+//! events name the changes that do not bump `updatedAt` (sub-issues, blockers,
+//! the Status in a Project).
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
 //!
@@ -11,6 +12,10 @@
 //!
 //! The pull requests these requests list are read too, with GraphQL queries of
 //! their own; their comments are not.
+//!
+//! The Projects of an issue are read with it (ADR 0002). A token without the
+//! scope for them gets the issues all the same, and the store keeps that it was
+//! missing.
 //!
 //! An event of a blocker is one of its own repository, so every refresh asks for
 //! the state of each blocker an open issue has in another repository.
@@ -31,9 +36,10 @@ pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
+use crate::config::{self, Key, Setting};
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, RefreshState, Stale, State,
-    SyncState, Update,
+    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, RefreshState,
+    Stale, State, SyncState, Update,
 };
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
@@ -64,6 +70,15 @@ impl Default for RefreshOptions {
             min_age: DEFAULT_MIN_AGE,
         }
     }
+}
+
+/// Who a query was asked through, for [`Mirror::log_query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interface {
+    /// The command line.
+    Cli,
+    /// A tool of the MCP server.
+    Mcp,
 }
 
 /// The quota a refresh used.
@@ -180,23 +195,39 @@ pub const DEFAULT_MAX_AGE: u64 = 30;
 ///
 /// Fails when the file cannot be read or holds no number of seconds.
 pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> {
+    Ok(match configured(environment, &Key::MaxAge)? {
+        Some(Setting::Seconds(seconds)) => Some(seconds),
+        _ => None,
+    })
+}
+
+/// `project-status` of the configuration file of `environment`: whether a
+/// refresh reads the Project Status of issues. True without a file or without
+/// the setting.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or holds neither `true` nor `false`.
+pub fn configured_project_status(environment: &dyn Environment) -> Result<bool> {
+    Ok(match configured(environment, &Key::ProjectStatus)? {
+        Some(Setting::Switch(on)) => on,
+        _ => true,
+    })
+}
+
+fn configured(environment: &dyn Environment, key: &Key) -> Result<Option<Setting>> {
     let Some(path) = environment.config_file() else {
         return Ok(None);
     };
-    let invalid = |error: crate::config::Error| Error::Config {
-        path: path.clone(),
-        reason: match error {
-            crate::config::Error::File { reason, .. } => reason,
-            other => other.to_string(),
-        },
-    };
-    let setting = crate::config::Config::load(&path)
-        .and_then(|config| config.get(&crate::config::Key::MaxAge))
-        .map_err(invalid)?;
-    Ok(match setting {
-        Some(crate::config::Setting::Seconds(seconds)) => Some(seconds),
-        _ => None,
-    })
+    config::Config::load(&path)
+        .and_then(|config| config.get(key))
+        .map_err(|error| Error::Config {
+            path,
+            reason: match error {
+                config::Error::File { reason, .. } => reason,
+                other => other.to_string(),
+            },
+        })
 }
 
 impl Mirror {
@@ -230,6 +261,10 @@ impl Mirror {
     /// Brings the store up to date with GitHub and appends the cost to
     /// `refresh/<UTC day>.tsv` in the state directory.
     ///
+    /// One refresh of a store asks GitHub at a time. Another one waits for it,
+    /// up to [`Environment::refresh_wait`], and is [`Outcome::Skipped`] when the
+    /// store is then recent enough.
+    ///
     /// # Errors
     ///
     /// Fails without a token, when GitHub cannot be reached or refuses a
@@ -249,25 +284,28 @@ impl Mirror {
         environment: &dyn Environment,
         options: &RefreshOptions,
     ) -> Result<Refresh> {
-        let now = environment.now();
-        let refresh = self.refresh_state()?;
-        // Read before the requests: a mark set while they run stays.
-        let stale = self.stale()?;
-        if !options.force
-            && !options.full
-            && stale.is_empty()
-            && is_recent(&refresh, now, options.min_age)
-        {
-            return Ok(Refresh {
-                outcome: Outcome::Skipped,
-                cost: Cost::default(),
-            });
+        let skipped = Refresh {
+            outcome: Outcome::Skipped,
+            cost: Cost::default(),
+        };
+        if self.due(options, environment.now())?.is_none() {
+            return Ok(skipped);
         }
+        // Held until this function returns. Without it the refresh runs all the
+        // same: it may then repeat the requests of another one.
+        let _lock = self.lock_refresh(environment.refresh_wait());
+        // Another refresh may have done the work meanwhile. The time is read
+        // again too, else a refresh that began during the wait is in the future.
+        let now = environment.now();
+        let Some(stale) = self.due(options, now)? else {
+            return Ok(skipped);
+        };
 
         let (host, owner, repo) = self.names();
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
+        let project_status = configured_project_status(environment)?;
         let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
-        let mut client = Client::new(environment.api(&host), token, &owner, &repo);
+        let mut client = Client::new(environment.api(&host), token, &owner, &repo, project_status);
         let fetched =
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
@@ -286,11 +324,29 @@ impl Mirror {
 
         update.refresh.last_refresh = Some(unix_seconds(now));
         update.refresh.poll_interval = client.poll_interval;
+        if !project_status {
+            update.refresh.project_scope = ProjectScope::Present;
+        } else if let Some(missing) = client.project_scope_missing {
+            update.refresh.project_scope = update.refresh.project_scope.after(missing);
+        }
         self.apply(&update)?;
         Ok(Refresh {
             outcome,
             cost: client.cost,
         })
+    }
+
+    /// The marks a refresh at `now` has to answer, maybe none; `None` when the
+    /// store needs no refresh.
+    fn due(&self, options: &RefreshOptions, now: SystemTime) -> Result<Option<Stale>> {
+        let refresh = self.refresh_state()?;
+        // Read before the requests: a mark set while they run stays.
+        let stale = self.stale()?;
+        let due = options.force
+            || options.full
+            || !stale.is_empty()
+            || !is_recent(&refresh, now, options.min_age);
+        Ok(due.then_some(stale))
     }
 
     /// Reads what changed; writes nothing.
@@ -311,19 +367,20 @@ impl Mirror {
         refresh.last_event_id = events.last_id;
 
         if full || !events.complete {
-            let (issues, newest) = client.all_issues()?;
+            let all = client.all_issues()?;
             let pull_requests = client.all_pull_requests()?;
             let (comments, comments_since) = all_comments(client)?;
             refresh.comments_since = comments_since;
             let update = Update {
-                issues,
+                issues: all.issues,
                 comments,
                 pull_requests,
                 milestones: None,
+                repository: all.repository,
                 blockers: BTreeMap::new(),
                 replace_all: true,
                 state: SyncState {
-                    since: newest,
+                    since: all.newest,
                     etags,
                     last_full_resync: Some(rfc3339(now)),
                 },
@@ -335,8 +392,17 @@ impl Mirror {
 
         let mut changed = events.changed;
         let since = self.read_changed(client, &state, &mut changed, &mut etags)?;
-        // A marked issue is read even when neither request names it.
-        changed.issues.extend(&marks.numbers);
+        // A marked number is read even when neither request names it. One the
+        // store does not know may be a new issue or a new pull request.
+        for &number in &marks.numbers {
+            let pull_request = self.pull_request_updated_at(number)?.is_some();
+            if !pull_request {
+                changed.issues.insert(number);
+            }
+            if pull_request || self.updated_at(number)?.is_none() {
+                changed.pull_requests.insert(number);
+            }
+        }
         let numbers: Vec<u64> = changed.issues.into_iter().collect();
         let issues = client.issues(&numbers)?;
         let numbers: Vec<u64> = changed.pull_requests.into_iter().collect();
@@ -347,6 +413,7 @@ impl Mirror {
             comments,
             pull_requests,
             milestones: None,
+            repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
             state: SyncState {
@@ -494,18 +561,34 @@ impl Mirror {
         Ok(since)
     }
 
+    /// Appends the query `name`, answered through `interface`, to
+    /// `query/<UTC day>.tsv` in the state directory. No argument of the query is
+    /// logged, and a log that cannot be written is skipped.
+    pub fn log_query(&self, interface: Interface, name: &str) {
+        let interface = match interface {
+            Interface::Cli => "cli",
+            Interface::Mcp => "mcp",
+        };
+        // The query has its answer: a log that fails must not take it away.
+        let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
+    }
+
     fn log_cost(&self, cost: Cost, now: SystemTime) -> io::Result<()> {
         if cost == Cost::default() {
             return Ok(());
         }
+        let columns = format!("{}\t{}", cost.rest_calls, cost.graphql_points);
+        self.append_log("refresh", now, &columns)
+    }
+
+    /// Appends the time, the repository and `columns` to `<log>/<UTC day>.tsv`
+    /// in the state directory, in one write, so that parallel lines do not mix.
+    fn append_log(&self, log: &str, now: SystemTime, columns: &str) -> io::Result<()> {
         let (host, owner, repo) = self.names();
-        let directory = self.root().join("refresh");
+        let directory = self.root().join(log);
         fs::create_dir_all(&directory)?;
         let time = rfc3339(now);
-        let line = format!(
-            "{time}\t{host}/{owner}/{repo}\t{}\t{}\n",
-            cost.rest_calls, cost.graphql_points
-        );
+        let line = format!("{time}\t{host}/{owner}/{repo}\t{columns}\n");
         OpenOptions::new()
             .append(true)
             .create(true)

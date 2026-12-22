@@ -28,7 +28,7 @@ trim = true
 [git]
 conventional_commits = true
 filter_unconventional = true
-split_commits = true
+split_commits = false
 # A squash merge lists the commits of the pull request as "* type: message" lines in its body.
 # Strip the bullet so each one is read as its own conventional commit.
 commit_preprocessors = [

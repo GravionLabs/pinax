@@ -1,9 +1,9 @@
 ---
 title: gh wrapper
-description: An optional gh wrapper that answers issue and pull request reads from the mirror, with an ETag cache and a call log.
+description: An optional gh wrapper that answers issue, pull request and repository reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), and [`gh repo view --json`](#repository-view-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
 
 ## Set up
 
@@ -63,6 +63,17 @@ The output is an array as `gh` prints it: the issues ordered by creation, the ne
 
 The copy is as young as `max-age`. A change that no `gh pr` write of the wrapper made (a close on the web, a review, a push) is seen after the next refresh; `GITHUB_QUOTA_CACHE=off` reads live. The log line of an answered call has the cache result `mirror`.
 
+## Repository view from the mirror
+
+`gh repo view [<owner>/<repo>] --json <fields>` is answered from the copy under the conditions of `issue view` (a copy, no terminal, `GITHUB_QUOTA_CACHE` not `off`, refreshed by `max-age` first). The fields are `id`, `name`, `nameWithOwner`, `url`, `owner` and `defaultBranchRef`; the output is that of `gh` byte for byte, with the names in the case GitHub writes them.
+
+- The repository is the one named, `<owner>/<repo>` or `<host>/<owner>/<repo>`, else the git remote `gh` takes. As in `gh`, this command does not read `GH_REPO` and has no `-R`.
+- The only other flag is `--jq` (`jq` must be on `PATH`). Any other field (`description`, `isPrivate`, …) or flag (`--web`, `--branch`, `--template`), a URL and a name without its owner run `gh`.
+- The copy reads the repository with each [full resync](/refresh#full-resync), so a renamed repository or default branch is seen after the next one; `GITHUB_QUOTA_CACHE=off` reads live. A copy of an older pinax runs `gh` until its next refresh.
+- `defaultBranchRef` runs `gh` when the copy has no default branch: the repository has no branch, or the token of the refresh could not read it (a private repository and a token without `Contents: read`).
+
+The log line of an answered call has the cache result `mirror`.
+
 ## Cache
 
 A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and any error of the cache, runs the real `gh`.
@@ -71,23 +82,50 @@ A call is cached when it is `gh api <route>` with `GET`, with at most the flags 
 
 The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token. An entry goes on a later store when it was unused for 7 days or the cache is larger than 64 MiB.
 
+## Conditional reads of the caller
+
+A caller with its own `ETag` cache sends `gh api <route> -i -H 'If-None-Match: …'` (or `If-Modified-Since`). The wrapper does not cache such a GET: it runs the real `gh` as a child, passes its output on as it comes and reads the status line. The log line, written after the call, has the cache result `revalidated` for a `304` and `pass` otherwise; the exit code is that of `gh`. On a terminal the call runs unchanged and is logged as `pass`.
+
 ## Log
 
-The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass` or `mirror`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
+The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass`, `mirror` or `revalidated`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
+
+A `gh issue view`, `issue list`, `pr view` or `pr list` call that the mirror does not answer has an 11th column with one reason:
+
+| Reason | The call reached `gh` because |
+|---|---|
+| `off` | `GITHUB_QUOTA_CACHE=off` |
+| `tty` | the output goes to a terminal |
+| `no-json` | it has no `--json` |
+| `no-store:<owner>/<repo>` | the repository has no copy |
+| `field:<name>` | the copy does not serve this field, the first such one |
+| `flag:<name>` | this flag, or its value, is not supported, the first such one |
+| `missing` | the issue or pull request is not in the copy |
+| `detail` | the copy lacks a detail `gh` prints |
+| `refresh` | the refresh of the copy failed |
+| `other` | anything else |
+
+A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. No value of a flag is logged. Every other call has 10 columns.
+
+A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns.
 
 ## Writes mark the mirror stale
 
-When a call that writes issues succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
+When a call that writes issues or pull requests succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
 
 - the writing `gh issue` subcommands: `create`, `edit`, `close`, `reopen`, `comment`, `delete`, `lock`, `unlock`, `pin`, `unpin`, `transfer` (also the destination repository), `develop` (not with `--list`) and `artifact create`, `edit` and `delete`
-- the writing `gh pr` subcommands: `merge`, `create`, `edit`, `close`, `reopen`, `ready` and `comment` (the whole repository)
+- `gh pr merge`: the pull request and the issues it closes, also those of another repository with a copy
+- `gh pr create`: the pull request whose URL it prints
+- `gh pr edit`, `close`, `reopen`, `ready` and `comment`: the pull request
 - `gh api` with `POST`, `PATCH`, `PUT` or `DELETE` on a route below `repos/<owner>/<repo>/issues`
-- `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`
+- `gh api -X PUT` on `repos/<owner>/<repo>/pulls/<n>/merge`: as `gh pr merge`
 - a GraphQL mutation through `gh api graphql`, from a field, a file or stdin
+
+A `gh pr` call names its pull request by number, URL or branch, or means the branch that is checked out. A branch is looked up among the open pull requests of the copy before `gh` runs, and the issues a merge closes are those the copy knows at that time. An issue the copy does not list there is read when a later refresh finds it in the issue events.
 
 A GraphQL mutation names its targets by ID, so it marks the whole repository: the one of the variables `owner` and `name` (or `repo`), else `GH_REPO` or the git remote, when it is on the host of the call. A GraphQL query marks nothing. A query or body that can only be read once, such as a process substitution, counts as a mutation.
 
-A call whose issues the wrapper cannot name, such as a merge, marks the whole repository. A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
+A call whose targets the wrapper cannot name marks the whole repository, and the next refresh is a [full resync](/refresh#full-resync). For `gh pr` that is a merge of a pull request the copy does not have, a branch without exactly one open pull request in the copy or while a new pull request is still unread, `<owner>:<branch>`, a flag the wrapper does not know, and `gh pr create` that prints no URL (on a terminal or with `--web`). A repository without a local copy is left alone. A mark that fails does not change the call; it is noted in `gh-calls/errors.log`.
 
 ## Exit code
 

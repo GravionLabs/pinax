@@ -127,6 +127,7 @@ impl Sandbox {
             "PINAX_GH_SKIP",
             "GH_REPO",
             "FAKE_GH_FAIL",
+            "FAKE_GH_PULL",
         ] {
             command.env_remove(name);
         }
@@ -180,10 +181,11 @@ impl Sandbox {
             .collect()
     }
 
+    /// The `cache` column of the last line.
     fn outcome(&self) -> String {
         self.log()
             .pop()
-            .and_then(|mut line| line.pop())
+            .and_then(|line| line.get(9).cloned())
             .unwrap_or_default()
     }
 
@@ -231,6 +233,34 @@ fn a_304_prints_the_stored_answer_and_logs_hit() -> Outcome {
         ]
     );
     assert_eq!(sandbox.log().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_conditional_read_passes_through_and_logs_its_status() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    // What the fake `gh` prints when nobody is between.
+    let direct = |args: &[&str]| {
+        sandbox
+            .command(sandbox.root.join("fake").join(GH))
+            .args(args)
+            .output()
+    };
+    for (condition, outcome, code) in [
+        ("If-None-Match: W/\"e1\"", "revalidated", 1),
+        ("If-None-Match: W/\"old\"", "pass", 0),
+    ] {
+        let args = ["api", "repos/o/r/milestones", "-i", "-H", condition];
+        let expected = direct(&args)?;
+        let output = sandbox.gh(&args, &[])?;
+        assert_eq!(output.stdout, expected.stdout, "{outcome}");
+        assert_eq!(output.stderr, expected.stderr, "{outcome}");
+        assert_eq!(output.status.code(), Some(code), "{outcome}");
+        assert_eq!(expected.status.code(), Some(code), "{outcome}");
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    assert_eq!(sandbox.log().len(), 2);
+    assert!(sandbox.cache_files().is_empty());
     Ok(())
 }
 
@@ -560,11 +590,32 @@ fn each_write_marks_the_issues_it_names() -> Outcome {
         (&["issue", "close", "a-branch", "-R", "o/r"], None),
         (&["pr", "merge", "12", "-sd", "-R", "github.com/o/r"], None),
         (&["pr", "create", "--fill", "-R", "o/r"], None),
-        (&["pr", "edit", "12", "--add-label", "x", "-R", "o/r"], None),
-        (&["pr", "close", "12", "-R", "o/r"], None),
-        (&["pr", "reopen", "12", "-R", "o/r"], None),
-        (&["pr", "ready", "12", "-R", "o/r"], None),
-        (&["pr", "comment", "12", "-b", "x", "-R", "o/r"], None),
+        (
+            &["pr", "edit", "5", "--add-label", "x", "-R", "o/r"],
+            Some(vec![5]),
+        ),
+        (&["pr", "edit", "-m", "3", "5", "-R", "o/r"], Some(vec![5])),
+        (&["pr", "close", "5", "-R", "o/r"], Some(vec![5])),
+        (
+            &["pr", "close", "-dc", "3", "#5", "-R", "o/r"],
+            Some(vec![5]),
+        ),
+        (&["pr", "reopen", "5", "-R", "o/r"], Some(vec![5])),
+        (&["pr", "ready", "5", "-R", "o/r"], Some(vec![5])),
+        (&["pr", "ready", "--undo", "5", "-R", "o/r"], Some(vec![5])),
+        (
+            &["pr", "comment", "5", "-b", "x", "-R", "o/r"],
+            Some(vec![5]),
+        ),
+        (
+            &["pr", "comment", "https://github.com/o/r/pull/5", "-bx"],
+            Some(vec![5]),
+        ),
+        // An unknown flag: 5 may be its value or the pull request.
+        (&["pr", "edit", "--new", "5", "6", "-R", "o/r"], None),
+        (&["pr", "edit", "a-branch", "-R", "o/r"], None),
+        (&["pr", "close", "me:a-branch", "-R", "o/r"], None),
+        (&["pr", "comment", "-b", "x", "-R", "o/r"], None),
         (&["pr", "merge", "https://github.com/O/R/pull/12"], None),
         (
             &["pr", "merge", "--squash", "https://github.com/o/r/pull/12"],
@@ -944,6 +995,7 @@ mod issue_view {
                 name: None,
                 is_bot: false,
             }],
+            project_items: Vec::new(),
         }
     }
 
@@ -954,9 +1006,18 @@ mod issue_view {
 
         /// With `no_closes` no pull request of the fake GitHub closes an issue.
         fn started(no_closes: bool) -> Result<Self, Box<dyn Error>> {
+            let files: &[_] = if no_closes { &[("no-closes", "")] } else { &[] };
+            let mirrored = Self::with_files(files)?;
+            mirrored.mirror()?.write_issue(&seven())?;
+            Ok(mirrored)
+        }
+
+        /// The copy as the first refresh makes it, with `files` in the root of
+        /// the fixture.
+        fn with_files(files: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
             let fixture = Fixture::new()?;
-            if no_closes {
-                fs::write(fixture.root.join("no-closes"), "")?;
+            for (name, text) in files {
+                fs::write(fixture.root.join(name), text)?;
             }
             let fake = fixture.root.join("fake");
             fs::create_dir_all(&fake)?;
@@ -980,13 +1041,31 @@ mod issue_view {
                 .args(["refresh", "--repo", "o/r"])
                 .output()?;
             assert_eq!(refresh.status.code(), Some(0), "{:?}", printed(&refresh));
-            let root = fixture.root.join("pinax");
-            Mirror::open_in(&root, "github.com", "o", "r")?.write_issue(&seven())?;
             Ok(Self {
                 fixture,
                 path,
                 without_jq,
             })
+        }
+
+        fn mirror(&self) -> pinax::Result<Mirror> {
+            Mirror::open_in(&self.fixture.root.join("pinax"), "github.com", "o", "r")
+        }
+
+        fn git(&self, args: &[&str]) -> Outcome {
+            let output = self.fixture.command("git").args(args).output()?;
+            let code = output.status.code();
+            assert_eq!(code, Some(0), "{args:?} {:?}", printed(&output));
+            Ok(())
+        }
+
+        /// The outcome `pinax refresh` prints.
+        fn refresh(&self) -> Result<String, Box<dyn Error>> {
+            let mut command = self.fixture.command(PINAX);
+            let output = command.args(["refresh", "--repo", "o/r"]).output()?;
+            let (stdout, ..) = printed(&output);
+            let (outcome, _) = stdout.split_once(':').ok_or("no outcome")?;
+            Ok(outcome.to_owned())
         }
 
         fn gh(&self, args: &[&str], variables: &[(&str, &str)]) -> std::io::Result<Output> {
@@ -1018,18 +1097,148 @@ mod issue_view {
                 .count()
         }
 
-        fn outcome(&self) -> String {
+        fn log(&self) -> String {
             let day = fs::read_dir(self.fixture.root.join("gh-calls"))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .find(|day| day.path().extension().is_some_and(|kind| kind == "tsv"));
-            let text = day
-                .map(|day| fs::read_to_string(day.path()).unwrap_or_default())
-                .unwrap_or_default();
-            let last = text.lines().last().unwrap_or_default();
-            last.rsplit('\t').next().unwrap_or_default().to_owned()
+            day.map(|day| fs::read_to_string(day.path()).unwrap_or_default())
+                .unwrap_or_default()
         }
+
+        /// The columns of the last line from `cache` on.
+        fn tail(&self) -> Vec<String> {
+            let log = self.log();
+            let last = log.lines().last().unwrap_or_default();
+            last.split('\t').skip(9).map(str::to_owned).collect()
+        }
+
+        fn outcome(&self) -> String {
+            self.tail().into_iter().next().unwrap_or_default()
+        }
+
+        /// The arguments of the last call the fake `gh` got.
+        fn last_call(&self) -> Vec<String> {
+            let calls = fs::read_to_string(self.fixture.root.join("calls")).unwrap_or_default();
+            serde_json::from_str(calls.lines().last().unwrap_or_default()).unwrap_or_default()
+        }
+
+        /// The call reaches `gh` unchanged and its line ends with `reason`.
+        fn passes_for(&self, args: &[&str], variables: &[(&str, &str)], reason: &str) -> Outcome {
+            let before = self.calls();
+            let output = self.gh(args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(self.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(self.last_call(), args, "{variables:?}");
+            assert_eq!(self.tail(), ["pass", reason], "{args:?} {variables:?}");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_the_mirror_does_not_answer_logs_why() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let view = ["issue", "view", "7", "--json", "title", "-R", "o/r"];
+        mirrored.passes_for(&view, &[("GITHUB_QUOTA_CACHE", "off")], "off")?;
+        mirrored.passes_for(&view, &[("GH_FORCE_TTY", "1")], "tty")?;
+        for (args, reason) in [
+            (&["issue", "view", "7", "-R", "o/r"][..], "no-json"),
+            (&["pr", "list", "-R", "o/r"], "no-json"),
+            (
+                &["issue", "list", "--json", "title", "-R", "o/other"],
+                "no-store:o/other",
+            ),
+            (
+                &["pr", "view", "10", "--json", "number,files", "-R", "o/r"],
+                "field:files",
+            ),
+            (&["issue", "view", "7", "--web", "-R", "o/r"], "flag:--web"),
+            (
+                &["issue", "view", "99", "--json", "title", "-R", "o/r"],
+                "missing",
+            ),
+            (
+                &["pr", "view", "99", "--json", "title", "-R", "o/r"],
+                "missing",
+            ),
+            (
+                &["pr", "view", "feat/99-x", "--json", "title", "-R", "o/r"],
+                "missing",
+            ),
+            (
+                &["issue", "list", "--json", "author", "-R", "o/r"],
+                "detail",
+            ),
+            (
+                &[
+                    "pr",
+                    "view",
+                    "10",
+                    "--json",
+                    "closingIssuesReferences",
+                    "-R",
+                    "o/r",
+                ],
+                "detail",
+            ),
+        ] {
+            mirrored.passes_for(args, &[], reason)?;
+        }
+
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        fs::write(mirrored.fixture.root.join("broken"), "r\n")?;
+        mirrored.passes_for(&view, &[], "refresh")
+    }
+
+    #[test]
+    fn the_reason_holds_no_value_of_the_call() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let token = [("GH_TOKEN", "ghp_hidden")];
+        for (flags, reason) in [
+            (&["--json", "hidden\tone"][..], "field"),
+            (&["--json", "hidden two"], "field"),
+            (&["--json", "title,hidden_three"], "field"),
+            (
+                &["--json", "title", "--search", "hidden four"],
+                "flag:--search",
+            ),
+            (
+                &["--json", "title", "--search=hidden-five"],
+                "flag:--search",
+            ),
+            (&["--json", "title", "-Shidden-six"], "flag:-S"),
+            (&["--json", "title", "--hidden_seven"], "flag"),
+            (
+                &["--json", "title", "--state", "hidden-eight"],
+                "flag:--state",
+            ),
+        ] {
+            let args = [&["issue", "list", "-R", "o/r"], flags].concat();
+            mirrored.passes_for(&args, &token, reason)?;
+        }
+        let log = mirrored.log();
+        assert!(!log.contains("hidden"), "{log}");
+        assert_eq!(log.lines().count(), 8, "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_read_that_is_not_answered_has_an_11th_column() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        mirrored.gh(&["issue", "view", "7", "--json", "title", "-R", "o/r"], &[])?;
+        assert_eq!(mirrored.tail(), ["mirror"]);
+        for args in [
+            &["issue", "status"][..],
+            &["pr", "checks", "10", "-R", "o/r"],
+            &["repo", "view", "o/other", "--json", "name"],
+            &["issue", "edit", "7", "-R", "o/r"],
+        ] {
+            mirrored.gh(args, &[])?;
+            assert_eq!(mirrored.tail(), ["pass"], "{args:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1435,16 +1644,7 @@ mod issue_view {
     fn a_pull_request_without_a_number_is_the_one_of_the_current_branch() -> Outcome {
         let mirrored = Mirrored::started(true)?;
         let work = mirrored.fixture.root.join("work");
-        let git = |args: &[&str]| -> Result<(), Box<dyn Error>> {
-            let output = mirrored.fixture.command("git").args(args).output()?;
-            assert_eq!(
-                output.status.code(),
-                Some(0),
-                "{args:?} {:?}",
-                printed(&output)
-            );
-            Ok(())
-        };
+        let git = |args: &[&str]| mirrored.git(args);
         let view = ["pr", "view", "--json", "number,headRefName"];
         let env = [("GH_REPO", "o/r")];
 
@@ -1713,6 +1913,235 @@ mod issue_view {
         assert_eq!(printed(&output), ok("write ok\n"));
         assert_eq!(mirrored.calls(), 1);
         assert_eq!(mirrored.outcome(), "pass");
+        Ok(())
+    }
+
+    #[test]
+    fn a_repository_view_is_answered_as_gh_prints_it() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        mirrored.git(&["init", "-q"])?;
+        mirrored.git(&["remote", "add", "origin", "git@github.com:o/r.git"])?;
+        let three = concat!(
+            r#"{"defaultBranchRef":{"name":"main"},"nameWithOwner":"O/R","#,
+            r#""owner":{"id":"MDQ6VXNlcjE=","login":"O"}}"#,
+            "\n"
+        );
+        let all = concat!(
+            r#"{"defaultBranchRef":{"name":"main"},"id":"R_kgDOWab3Tw","name":"R","#,
+            r#""nameWithOwner":"O/R","owner":{"id":"MDQ6VXNlcjE=","login":"O"},"#,
+            r#""url":"https://github.com/O/R"}"#,
+            "\n"
+        );
+        let three_fields = "nameWithOwner,owner,defaultBranchRef";
+        let all_fields = "id,name,nameWithOwner,url,owner,defaultBranchRef";
+        for (args, variables, expected) in [
+            (&["--json", three_fields][..], &[][..], three),
+            // `gh repo view` does not read `GH_REPO`.
+            (
+                &["--json", three_fields],
+                &[("GH_REPO", "o/other")][..],
+                three,
+            ),
+            (&["o/r", "--json", all_fields], &[], all),
+            (&["--json", all_fields, "github.com/O/r"], &[], all),
+        ] {
+            let args = [&["repo", "view"], args].concat();
+            let output = mirrored.gh(&args, variables)?;
+            assert_eq!(printed(&output), ok(expected), "{args:?}");
+            assert_eq!(mirrored.outcome(), "mirror", "{args:?}");
+        }
+        assert_eq!(mirrored.calls(), 0);
+        assert_eq!(mirrored.fixture.writes(), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn jq_is_applied_to_a_repository_view() -> Outcome {
+        if which(if cfg!(windows) { "jq.exe" } else { "jq" }).is_none() {
+            eprintln!("skipped: no jq");
+            return Ok(());
+        }
+        let mirrored = Mirrored::new()?;
+        for (fields, filter, expected) in [
+            ("nameWithOwner", ".nameWithOwner", "O/R\n"),
+            ("defaultBranchRef", ".defaultBranchRef.name", "main\n"),
+        ] {
+            let args = ["repo", "view", "o/r", "--json", fields, "--jq", filter];
+            let output = mirrored.gh(&args, &[])?;
+            assert_eq!(printed(&output), ok(expected), "{filter}");
+            assert_eq!(mirrored.outcome(), "mirror", "{filter}");
+        }
+        assert_eq!(mirrored.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_repository_view_cannot_answer_goes_to_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let passes = |args: &[&str], variables: &[(&str, &str)]| -> Outcome {
+            let before = mirrored.calls();
+            let output = mirrored.gh(args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(mirrored.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(mirrored.outcome(), "pass", "{args:?} {variables:?}");
+            Ok(())
+        };
+        let name = ["repo", "view", "o/r", "--json", "name"];
+        passes(&["repo", "view", "o/r", "--json", "description"], &[])?;
+        passes(&["repo", "view", "o/r", "--json", "name,isPrivate"], &[])?;
+        passes(&["repo", "view", "o/r", "--web"], &[])?;
+        passes(&["repo", "view", "o/r"], &[])?;
+        passes(&["repo", "view", "o/other", "--json", "name"], &[])?;
+        // No git remote, and `GH_REPO` names none for this command.
+        passes(&["repo", "view", "--json", "name"], &[("GH_REPO", "o/r")])?;
+        passes(&name, &[("GH_FORCE_TTY", "1")])?;
+        passes(&name, &[("GITHUB_QUOTA_CACHE", "off")])
+    }
+
+    #[test]
+    fn a_copy_without_the_repository_record_leaves_the_view_to_gh() -> Outcome {
+        let mirrored = Mirrored::with_files(&[("no-repository", "")])?;
+        let output = mirrored.gh(&["repo", "view", "o/r", "--json", "name"], &[])?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "pass");
+        Ok(())
+    }
+
+    #[test]
+    fn a_default_branch_the_token_cannot_read_is_left_to_gh() -> Outcome {
+        let mirrored = Mirrored::with_files(&[("no-contents", "")])?;
+        let view = |fields| mirrored.gh(&["repo", "view", "o/r", "--json", fields], &[]);
+
+        let output = view("nameWithOwner,defaultBranchRef")?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "pass");
+
+        // The other fields are known.
+        let output = view("nameWithOwner")?;
+        assert_eq!(printed(&output), ok("{\"nameWithOwner\":\"O/R\"}\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "mirror");
+        Ok(())
+    }
+
+    /// Pull request 5 of the branch `feat/x` closes issue 2.
+    const OPEN_5: &str = r#"{"5": {"head": "feat/x", "state": "OPEN", "closes": [2]}}"#;
+    const MERGED_5: &str = r#"{"5": {"head": "feat/x", "state": "MERGED", "closes": [2]}}"#;
+
+    #[test]
+    fn a_merge_marks_its_pull_request_and_the_issues_it_closes() -> Outcome {
+        for args in [
+            &["pr", "merge", "5"][..],
+            &["pr", "merge", "5", "--squash", "-R", "o/r"],
+            &["pr", "merge", "-s", "https://github.com/o/r/pull/5"],
+            &["pr", "merge", "feat/x"],
+            &["pr", "merge"],
+            &["pr", "merge", "--squash", "--delete-branch"],
+            &["api", "-X", "PUT", "repos/{owner}/{repo}/pulls/5/merge"],
+        ] {
+            let mirrored = Mirrored::with_files(&[("pulls.json", OPEN_5)])?;
+            mirrored.git(&["init", "-q", "-b", "feat/x"])?;
+
+            let output = mirrored.gh(args, &[("GH_REPO", "o/r")])?;
+
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
+            let mirror = mirrored.mirror()?;
+            assert_eq!(marked(&mirror)?, Some(vec![2, 5]), "{args:?}");
+            let root = &mirrored.fixture.root;
+            fs::write(root.join("pulls.json"), MERGED_5)?;
+            fs::write(root.join("edits.json"), r#"{"2": "closed by 5"}"#)?;
+            assert_eq!(mirrored.refresh()?, "incremental", "{args:?}");
+            let pull = mirror.pull_request(5)?.result.ok_or("no 5")?;
+            assert_eq!(pull.state, pinax::PullRequestState::Merged, "{args:?}");
+            assert_eq!(mirror.issue(2)?.ok_or("no 2")?.body, "closed by 5");
+            assert!(mirror.stale()?.is_empty(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_marks_the_closed_issue_of_another_repository_too() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let root = mirrored.fixture.root.join("pinax");
+        let other = Mirror::open_in(&root, "github.com", "o", "other")?;
+
+        mirrored.gh(&["pr", "merge", "11", "-R", "o/r"], &[])?;
+
+        assert_eq!(marked(&mirrored.mirror()?)?, Some(vec![2, 11]));
+        assert_eq!(marked(&other)?, Some(vec![4]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pull_request_the_mirror_cannot_tell_marks_the_repository() -> Outcome {
+        let twice = r#"{"5": {"head": "feat/x", "state": "OPEN", "closes": [2]},
+                        "6": {"head": "feat/x", "state": "OPEN", "closes": []}}"#;
+        for (pulls, args) in [
+            // Not in the copy.
+            (OPEN_5, &["pr", "merge", "99"][..]),
+            (OPEN_5, &["pr", "merge", "feat/y"]),
+            (OPEN_5, &["api", "-X", "PUT", "repos/o/r/pulls/99/merge"]),
+            // A branch of a merged one, of two and in another case.
+            (MERGED_5, &["pr", "merge", "feat/x"]),
+            (twice, &["pr", "merge", "feat/x"]),
+            (twice, &["pr", "edit"]),
+            (OPEN_5, &["pr", "merge", "FEAT/X"]),
+        ] {
+            let mirrored = Mirrored::with_files(&[("pulls.json", pulls)])?;
+            mirrored.git(&["init", "-q", "-b", "feat/x"])?;
+            let output = mirrored.gh(args, &[("GH_REPO", "o/r")])?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
+            assert_eq!(marked(&mirrored.mirror()?)?, None, "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_pull_request_is_read_by_the_next_refresh() -> Outcome {
+        let mirrored = Mirrored::with_files(&[("pulls.json", OPEN_5)])?;
+        let url = "https://github.com/o/r/pull/7";
+        let create = ["pr", "create", "--fill", "-R", "o/r"];
+
+        let output = mirrored.gh(&create, &[("FAKE_GH_PULL", url)])?;
+
+        assert_eq!(printed(&output), ok(&format!("{url}\n")));
+        let mirror = mirrored.mirror()?;
+        assert_eq!(marked(&mirror)?, Some(vec![7]));
+        let created = r#"{"7": {"head": "feat/x", "state": "OPEN", "closes": [3]}}"#;
+        fs::write(mirrored.fixture.root.join("pulls.json"), created)?;
+        assert_eq!(mirrored.refresh()?, "incremental");
+        let pull = mirror.pull_request(7)?.result.ok_or("no 7")?;
+        assert_eq!(pull.head_ref_name, "feat/x");
+
+        // Without a URL.
+        mirrored.gh(&create, &[])?;
+        assert_eq!(marked(&mirror)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_branch_is_not_looked_up_while_a_new_pull_request_is_unread() -> Outcome {
+        // 5 was merged elsewhere, and 7 is new for the same branch.
+        let mirrored = Mirrored::with_files(&[("pulls.json", OPEN_5)])?;
+        let url = "https://github.com/o/r/pull/7";
+        mirrored.gh(&["pr", "create", "-R", "o/r"], &[("FAKE_GH_PULL", url)])?;
+
+        mirrored.gh(&["pr", "merge", "feat/x", "-R", "o/r"], &[])?;
+
+        assert_eq!(marked(&mirrored.mirror()?)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_of_the_current_branch_marks_its_pull_request_alone() -> Outcome {
+        for command in ["edit", "close", "reopen", "ready", "comment"] {
+            let mirrored = Mirrored::with_files(&[("pulls.json", OPEN_5)])?;
+            mirrored.git(&["init", "-q", "-b", "feat/x"])?;
+            mirrored.gh(&["pr", command], &[("GH_REPO", "o/r")])?;
+            assert_eq!(marked(&mirrored.mirror()?)?, Some(vec![5]), "{command}");
+        }
         Ok(())
     }
 }

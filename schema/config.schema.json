@@ -18,11 +18,11 @@
         "properties": {
           "key": {
             "type": "string",
-            "description": "max-age, accounts.<host> or accounts.<host>/<owner>"
+            "description": "max-age, project-status, accounts.<host> or accounts.<host>/<owner>"
           },
           "value": {
-            "description": "Seconds for max-age, else an account name; null after `unset`.",
-            "type": ["integer", "string", "null"],
+            "description": "Seconds for max-age, true or false for project-status, else an account name; null after `unset`.",
+            "type": ["integer", "boolean", "string", "null"],
             "minimum": 0
           }
         }

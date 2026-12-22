@@ -41,6 +41,7 @@
         "milestone_details",
         "label_details",
         "assignee_details",
+        "project_items",
         "comments"
       ],
       "additionalProperties": false,
@@ -229,6 +230,13 @@
             "$ref": "#/$defs/actor"
           }
         },
+        "project_items": {
+          "type": "array",
+          "description": "The Projects the issue is in, with their Status, by owner and number; empty in none and while the token cannot read them.",
+          "items": {
+            "$ref": "#/$defs/project_item"
+          }
+        },
         "comments": {
           "type": "array",
           "description": "Oldest first.",
@@ -285,6 +293,34 @@
     }
   },
   "$defs": {
+    "project_item": {
+      "type": "object",
+      "description": "The issue as an item of a GitHub Project.",
+      "required": [
+        "owner",
+        "number",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "The user or organization of the Project."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The number of the Project."
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The option of the field Status; `null` when none is set."
+        }
+      }
+    },
     "actor": {
       "type": "object",
       "description": "A user or bot.",

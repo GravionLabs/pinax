@@ -1,7 +1,7 @@
 //! The SQLite store of one repository, shared by all checkouts and worktrees.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
@@ -13,6 +13,9 @@ use serde::Serialize;
 
 const DATABASE_FILE: &str = "store.db";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Next to the database; a refresh that asks GitHub holds a lock on it.
+const REFRESH_LOCK_FILE: &str = "refresh.lock";
+const REFRESH_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// One entry per schema version: entry `n` migrates version `n` to `n + 1`.
 /// A released entry never changes; a schema change appends a new one.
@@ -203,6 +206,36 @@ const MIGRATIONS: &[&str] = &[
     -- The next refresh is a full resync, which reads the pull requests.
     UPDATE sync_state SET last_full_resync = NULL;
 ",
+    "
+    -- The repository itself, in the case GitHub writes its names.
+    CREATE TABLE repository (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        node_id         TEXT NOT NULL,
+        name            TEXT NOT NULL,
+        name_with_owner TEXT NOT NULL,
+        url             TEXT NOT NULL,
+        owner_id        TEXT NOT NULL,
+        owner_login     TEXT NOT NULL,
+        default_branch  TEXT
+    );
+    -- The next refresh is a full resync, which reads it.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
+    "
+    -- The Projects an issue is in; the status is NULL for an item without one.
+    CREATE TABLE project_items (
+        number  INTEGER NOT NULL REFERENCES issue ON DELETE CASCADE,
+        owner   TEXT NOT NULL,
+        project INTEGER NOT NULL,
+        status  TEXT,
+        PRIMARY KEY (number, owner, project)
+    );
+    -- Whether the token lacks the scope for them: 0 no, 1 yes, 2 yes and
+    -- `pinax status` has said so.
+    ALTER TABLE refresh_state ADD COLUMN project_scope INTEGER NOT NULL DEFAULT 0;
+    -- The next refresh is a full resync, which reads the items.
+    UPDATE sync_state SET last_full_resync = NULL;
+",
 ];
 
 /// Adds the stored issues to the search index, as the last migration does; a
@@ -328,6 +361,20 @@ pub struct Issue {
     /// The details of `assignees` by login; an assignee without them is left
     /// out, one not in `assignees` is not stored.
     pub assignee_details: Vec<Actor>,
+    /// The Projects it is in, by owner and number; empty when the token of the
+    /// refresh could not read them.
+    pub project_items: Vec<ProjectItem>,
+}
+
+/// An issue as an item of a GitHub Project.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ProjectItem {
+    /// The login of the user or organization the Project belongs to.
+    pub owner: String,
+    /// The number of the Project, unique per owner.
+    pub number: u64,
+    /// The option of the field `Status`; `None` when none is set.
+    pub status: Option<String>,
 }
 
 /// A label of an issue, as GitHub describes it.
@@ -429,6 +476,23 @@ pub struct MilestoneInfo {
     pub closed_issues: u64,
 }
 
+/// The repository, with its names in the case GitHub writes them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepositoryInfo {
+    /// The GraphQL node id.
+    pub id: String,
+    pub name: String,
+    /// `<owner>/<name>`.
+    pub name_with_owner: String,
+    pub url: String,
+    /// The GraphQL node id of the user or organization.
+    pub owner_id: String,
+    pub owner_login: String,
+    /// `None` for a repository without a branch, or when the token of the
+    /// refresh could not read it (it lacks `Contents: read`).
+    pub default_branch: Option<String>,
+}
+
 /// A comment of an issue. Timestamps are kept as GitHub sends them (RFC 3339).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Comment {
@@ -463,6 +527,47 @@ pub(crate) struct RefreshState {
     pub(crate) last_event_id: Option<u64>,
     /// The newest `updated_at` of the comments read.
     pub(crate) comments_since: Option<String>,
+    pub(crate) project_scope: ProjectScope,
+}
+
+/// Whether the token of the last refresh that read issues could read their
+/// Projects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ProjectScope {
+    /// It could, or nothing was asked yet.
+    #[default]
+    Present,
+    Missing,
+    /// Missing, and the user was told.
+    MissingAndTold,
+}
+
+impl ProjectScope {
+    fn from_sql(value: i64) -> Self {
+        match value {
+            0 => Self::Present,
+            1 => Self::Missing,
+            _ => Self::MissingAndTold,
+        }
+    }
+
+    fn to_sql(self) -> i64 {
+        match self {
+            Self::Present => 0,
+            Self::Missing => 1,
+            Self::MissingAndTold => 2,
+        }
+    }
+
+    /// What a refresh that found the scope `missing`, or not, makes of it: the
+    /// user is told again only after the scope was there in between.
+    pub(crate) fn after(self, missing: bool) -> Self {
+        match (missing, self) {
+            (false, _) => Self::Present,
+            (true, Self::Present) => Self::Missing,
+            (true, known) => known,
+        }
+    }
 }
 
 /// The issues marked as changed since they were last read.
@@ -501,6 +606,8 @@ pub(crate) struct Update {
     pub(crate) pull_requests: Vec<PullRequest>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
+    /// Read with `replace_all` only; `None` keeps the copy.
+    pub(crate) repository: Option<RepositoryInfo>,
     /// All there are: every other one is removed.
     pub(crate) blockers: BTreeMap<IssueRef, BlockerState>,
     /// `issues`, `comments` and `pull_requests` are all there are: every other
@@ -573,7 +680,7 @@ impl Mirror {
         let directory = root.join(&host).join(&owner).join(&repo);
         fs::create_dir_all(&directory)?;
         let path = directory.join(DATABASE_FILE);
-        create_private(&path)?;
+        drop(create_private(&path)?);
 
         let mut connection = Connection::open(&path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
@@ -650,7 +757,7 @@ impl Mirror {
     }
 
     /// Stores `issue`, replacing an earlier copy with its parent, labels, assignees,
-    /// sub-issues and blockers.
+    /// Project items, sub-issues and blockers.
     ///
     /// # Errors
     ///
@@ -758,6 +865,34 @@ impl Mirror {
         read_milestones(&self.connection)
     }
 
+    /// The repository as the last full resync read it; `None` before that.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn repository(&self) -> Result<Option<RepositoryInfo>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT node_id, name, name_with_owner, url, owner_id, owner_login,
+                     default_branch
+                 FROM repository WHERE id = 1",
+                [],
+                |row| {
+                    Ok(RepositoryInfo {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        name_with_owner: row.get(2)?,
+                        url: row.get(3)?,
+                        owner_id: row.get(4)?,
+                        owner_login: row.get(5)?,
+                        default_branch: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Replaces the sync state.
     ///
     /// # Errors
@@ -795,8 +930,8 @@ impl Mirror {
         })
     }
 
-    /// Marks the issues `numbers` as changed on GitHub: the next refresh reads
-    /// them again, however young the copy is.
+    /// Marks the issues and pull requests `numbers` as changed on GitHub: the
+    /// next refresh reads them again, however young the copy is.
     ///
     /// # Errors
     ///
@@ -849,6 +984,27 @@ impl Mirror {
         &self.root
     }
 
+    /// Waits up to `limit` for the lock that one refresh of this store holds at
+    /// a time, until the file is dropped or its process dies. `None` when
+    /// another one still holds it then, or when the file cannot be used.
+    pub(crate) fn lock_refresh(&self, limit: Duration) -> Option<File> {
+        let file = create_private(&self.path.with_file_name(REFRESH_LOCK_FILE)).ok()?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(TryLockError::WouldBlock) => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    thread::sleep(left.min(REFRESH_LOCK_POLL));
+                }
+                Err(TryLockError::Error(_)) => return None,
+            }
+        }
+    }
+
     /// To watch the statements a query runs.
     #[cfg(test)]
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
@@ -867,7 +1023,8 @@ impl Mirror {
         let state = self
             .connection
             .query_row(
-                "SELECT last_refresh, poll_interval, last_event_id, comments_since
+                "SELECT last_refresh, poll_interval, last_event_id, comments_since,
+                     project_scope
                  FROM refresh_state WHERE id = 1",
                 [],
                 |row| {
@@ -876,11 +1033,30 @@ impl Mirror {
                         poll_interval: number(row, 1)?,
                         last_event_id: number(row, 2)?,
                         comments_since: row.get(3)?,
+                        project_scope: ProjectScope::from_sql(row.get(4)?),
                     })
                 },
             )
             .optional()?;
         Ok(state.unwrap_or_default())
+    }
+
+    /// Whether to tell the user that the token lacks the scope for the Project
+    /// Status: true for the first call after a refresh found it missing, and
+    /// again only when it was there in between.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be written.
+    pub fn take_project_scope_notice(&mut self) -> Result<bool> {
+        let told = self.connection.execute(
+            "UPDATE refresh_state SET project_scope = ?1 WHERE project_scope = ?2",
+            [
+                ProjectScope::MissingAndTold.to_sql(),
+                ProjectScope::Missing.to_sql(),
+            ],
+        )?;
+        Ok(told > 0)
     }
 
     /// The `updated_at` of the stored copy of issue `number`.
@@ -963,6 +1139,9 @@ impl Mirror {
         if let Some(milestones) = &update.milestones {
             replace_milestones(&transaction, milestones)?;
         }
+        if let Some(repository) = &update.repository {
+            replace_repository(&transaction, repository)?;
+        }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
         }
@@ -992,13 +1171,15 @@ impl Mirror {
         let number = |value: Option<u64>| value.map(sql_number).transpose();
         transaction.execute(
             "INSERT OR REPLACE INTO refresh_state
-                 (id, last_refresh, poll_interval, last_event_id, comments_since)
-             VALUES (1, ?1, ?2, ?3, ?4)",
+                 (id, last_refresh, poll_interval, last_event_id, comments_since,
+                  project_scope)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
             params![
                 number(update.refresh.last_refresh)?,
                 number(update.refresh.poll_interval)?,
                 number(update.refresh.last_event_id)?,
                 update.refresh.comments_since,
+                update.refresh.project_scope.to_sql(),
             ],
         )?;
         transaction.execute("DELETE FROM stale WHERE id <= ?1", [update.stale.up_to])?;
@@ -1073,11 +1254,13 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
         milestone_details,
         label_details: Vec::new(),
         assignee_details: Vec::new(),
+        project_items: Vec::new(),
     })
 }
 
 const SELECT_LABELS: &str = "SELECT number, name, id, color, description FROM issue_label";
 const SELECT_ASSIGNEES: &str = "SELECT number, login, id, name, is_bot FROM issue_assignee";
+const SELECT_PROJECT_ITEMS: &str = "SELECT number, owner, project, status FROM project_items";
 
 /// Adds a row of [`SELECT_LABELS`] to `issue`.
 fn add_label(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
@@ -1109,6 +1292,16 @@ fn add_assignee(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Adds a row of [`SELECT_PROJECT_ITEMS`] to `issue`.
+fn add_project_item(issue: &mut Issue, row: &Row<'_>) -> rusqlite::Result<()> {
+    issue.project_items.push(ProjectItem {
+        owner: row.get(1)?,
+        number: row.get::<_, i64>(2)?.unsigned_abs(),
+        status: row.get(3)?,
+    });
+    Ok(())
+}
+
 /// Every stored issue of the repository `repo`, with one query per table.
 fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64, Issue>> {
     let mut issues: BTreeMap<u64, Issue> = transaction
@@ -1129,6 +1322,13 @@ fn read_issues(transaction: &Transaction<'_>, repo: &str) -> Result<BTreeMap<u64
         [],
         &mut issues,
         add_assignee,
+    )?;
+    for_each_of_issue(
+        transaction,
+        &format!("{SELECT_PROJECT_ITEMS} ORDER BY number, owner, project"),
+        [],
+        &mut issues,
+        add_project_item,
     )?;
     for_each_of_issue(
         transaction,
@@ -1205,6 +1405,10 @@ fn read_issue(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<
         (
             format!("{SELECT_ASSIGNEES} WHERE number = ?1 ORDER BY login"),
             add_assignee,
+        ),
+        (
+            format!("{SELECT_PROJECT_ITEMS} WHERE number = ?1 ORDER BY owner, project"),
+            add_project_item,
         ),
     ] {
         let mut statement = transaction.prepare(&query)?;
@@ -1518,6 +1722,24 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
     Ok(())
 }
 
+fn replace_repository(transaction: &Transaction<'_>, repository: &RepositoryInfo) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO repository
+             (id, node_id, name, name_with_owner, url, owner_id, owner_login, default_branch)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            repository.id,
+            repository.name,
+            repository.name_with_owner,
+            repository.url,
+            repository.owner_id,
+            repository.owner_login,
+            repository.default_branch,
+        ],
+    )?;
+    Ok(())
+}
+
 fn state_name(state: State) -> &'static str {
     match state {
         State::Open => "open",
@@ -1528,7 +1750,8 @@ fn state_name(state: State) -> &'static str {
 /// Stores `issue` of the repository `repo` in place of an earlier copy.
 fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Result<()> {
     let number = sql_number(issue.number)?;
-    // The cascade removes the labels and assignees of the earlier copy.
+    // The cascade removes the labels, assignees and Project items of the
+    // earlier copy.
     transaction.execute("DELETE FROM issue WHERE number = ?1", [number])?;
     let author = issue.author.as_ref().and(issue.author_details.as_ref());
     let milestone = issue
@@ -1603,6 +1826,13 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
                 assignee.and_then(|assignee| assignee.name.as_ref()),
                 assignee.map(|assignee| assignee.is_bot),
             ],
+        )?;
+    }
+    for item in &issue.project_items {
+        transaction.execute(
+            "INSERT OR IGNORE INTO project_items (number, owner, project, status)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![number, item.owner, sql_number(item.number)?, item.status],
         )?;
     }
     write_links(
@@ -1733,9 +1963,10 @@ pub(crate) fn state_directory() -> Result<PathBuf> {
         .ok_or(Error::NoStateDirectory)
 }
 
-/// Creates the database file for the owner only, before SQLite would create it
-/// with the default mode. SQLite gives the WAL files the mode of the database.
-fn create_private(path: &Path) -> Result<()> {
+/// Opens or creates a file for the owner only. The database is created this way
+/// before SQLite would do it with the default mode; SQLite gives the WAL files
+/// the mode of the database.
+fn create_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1749,8 +1980,7 @@ fn create_private(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    drop(file);
-    Ok(())
+    Ok(file)
 }
 
 /// The switch to WAL reports a busy database at once instead of waiting, so two
@@ -1823,6 +2053,7 @@ mod tests {
             milestone_details: None,
             label_details: Vec::new(),
             assignee_details: Vec::new(),
+            project_items: Vec::new(),
         }
     }
 
@@ -1844,6 +2075,7 @@ mod tests {
             comments,
             pull_requests: Vec::new(),
             milestones: None,
+            repository: None,
             blockers: BTreeMap::new(),
             replace_all,
             state: SyncState::default(),
