@@ -17,6 +17,7 @@ pub(crate) enum Action {
     },
     /// The value of one key
     Get {
+        /// The key of the setting
         key: String,
         /// Print one JSON object
         #[arg(long)]
@@ -25,6 +26,7 @@ pub(crate) enum Action {
     /// Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`,
     /// `accounts.<host>` or `accounts.<host>/<owner>`
     Set {
+        /// The key of the setting
         key: String,
         /// For `ready-kinds` and `hold-labels` names separated by commas, or an
         /// empty text for the empty list
@@ -35,6 +37,7 @@ pub(crate) enum Action {
     },
     /// Remove one key
     Unset {
+        /// The key of the setting
         key: String,
         /// Print one JSON object
         #[arg(long)]

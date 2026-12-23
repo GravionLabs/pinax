@@ -3,18 +3,20 @@ import { describe, expect, it } from 'vitest';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-const main = read('../../crates/pinax-cli/src/main.rs');
-const usage = /const USAGE: &str = "([^"]*)";/.exec(main)?.[1] ?? '';
+// The help of every command; a Rust test keeps it equal to what pinax prints.
+const help = read('../../crates/pinax-cli/tests/help.txt');
 const commands = read('../src/content/docs/commands.md');
 
 describe('the command reference', () => {
-  it('names each command and option of the usage of pinax', () => {
-    const options = usage.match(/--[a-z-]+/g) ?? [];
-    const names = [...usage.matchAll(/pinax ([a-z<][^[\n]*)/g)]
-      .flatMap((line) => (line[1] ?? '').split('|'))
-      .map((part) => part.trim().split(' ')[0] ?? '');
+  it('names each command and option of the help of pinax', () => {
+    const options = help.match(/--[a-z][a-z-]*/g) ?? [];
+    // `$ pinax config get --help` names the command `config get`.
+    const names = [...help.matchAll(/^\$ pinax (.+) --help\r?$/gm)].map((line) => line[1] ?? '');
+    // `gh` has no help of its own.
+    names.push('gh');
     expect(names).toContain('ready');
     expect(names).toContain('wrapper-status');
+    expect(options).toContain('--max-age');
     for (const name of names) expect(commands).toContain(`pinax ${name}`);
     for (const option of options) expect(commands).toContain(option);
   });

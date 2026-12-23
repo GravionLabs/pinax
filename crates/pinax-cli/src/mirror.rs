@@ -1,42 +1,38 @@
-//! `refresh`, `status` and the queries on the command line.
+//! The command line: every command and its help, `gh` for the help only.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
     Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
     Milestone, MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState,
     PullRequestStateFilter, PullRequestsFilter, ReadyFilter, RefreshOptions, SearchFilter,
-    SearchHit, State, StateFilter, Status, TreeNode, query_of_words,
+    SearchHit, State, StateFilter, Status, TreeNode, query_of_words, report, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{config, init, mcp};
 
-const COMMANDS: [&str; 13] = [
-    "list",
-    "ready",
-    "blocked",
-    "show",
-    "tree",
-    "milestone",
-    "search",
-    "prs",
-    "refresh",
-    "status",
-    "mcp",
-    "init",
-    "config",
-];
-
+// clap is built without color, and without wrapping the help is the same text
+// on every system.
 #[derive(Parser)]
-#[command(name = "pinax", about = "Local read mirror of GitHub issues")]
+#[command(
+    name = "pinax",
+    about = "Local read mirror of GitHub issues",
+    override_usage = "pinax <COMMAND>\n       pinax --version",
+    term_width = 0,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Print the version
+    #[arg(short = 'V', long)]
+    version: bool,
     #[command(subcommand)]
-    command: Verb,
+    command: Option<Verb>,
 }
 
 #[derive(Subcommand)]
@@ -54,8 +50,10 @@ enum Verb {
         #[command(flatten)]
         query: Query,
     },
-    /// Open PBIs and Bugs that nothing holds back; `ready-kinds` and
-    /// `hold-labels` of the configuration file change what counts
+    /// Open PBIs and Bugs that nothing holds back
+    #[command(
+        after_help = "`ready-kinds` and `hold-labels` of the configuration file change what counts"
+    )]
     Ready {
         /// Only issues with the label `ready`
         #[arg(long)]
@@ -77,18 +75,21 @@ enum Verb {
     },
     /// One issue with body, links and comments
     Show {
+        /// The number of the issue
         nr: u64,
         #[command(flatten)]
         query: Query,
     },
     /// An issue and its sub-issues
     Tree {
+        /// The number of the issue
         nr: u64,
         #[command(flatten)]
         query: Query,
     },
     /// One milestone with its issues, or all milestones without a title
     Milestone {
+        /// The title, `M<n>` or the version of the milestone
         title: Option<String>,
         #[command(flatten)]
         scope: Scope,
@@ -165,6 +166,39 @@ enum Verb {
         #[command(subcommand)]
         action: config::Action,
     },
+    /// Run `gh` through the wrapper
+    #[command(disable_help_flag = true)]
+    Gh {
+        /// Everything after `pinax gh` goes to `gh` unchanged
+        #[arg(
+            value_name = "GH_ARGUMENT",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+    /// Who uses the quota on one UTC day
+    Report {
+        /// The day in UTC [default: today]
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        day: Option<String>,
+        /// Print one JSON object
+        #[arg(long, overrides_with = "json")]
+        json: bool,
+    },
+    /// Place a gh wrapper
+    SetupWrapper(WrapperDirectory),
+    /// Delete the wrapper
+    RemoveWrapper(WrapperDirectory),
+    /// Say whether the wrapper is in use
+    WrapperStatus(WrapperDirectory),
+}
+
+#[derive(Args)]
+struct WrapperDirectory {
+    /// The directory of the wrapper
+    #[arg(long, value_name = "DIR", allow_hyphen_values = true)]
+    dir: Option<OsString>,
 }
 
 /// Which issues `list` shows by their state, on the command line and over MCP.
@@ -439,11 +473,7 @@ fn test_api(url: &str) -> Option<Api> {
     })
 }
 
-pub(crate) fn is_command(argument: &OsStr) -> bool {
-    COMMANDS.iter().any(|command| argument == *command)
-}
-
-/// Runs one of [`COMMANDS`]; `args` are without the program name.
+/// Parses and runs a command line; `args` are without the program name.
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let program = OsString::from("pinax");
     let cli = match Cli::try_parse_from(std::iter::once(&program).chain(args)) {
@@ -454,7 +484,14 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
         }
     };
-    match answer(cli.command) {
+    if cli.version {
+        return crate::print(Ok(format!("pinax {}\n", env!("CARGO_PKG_VERSION"))));
+    }
+    let Some(command) = cli.command else {
+        eprint!("{}", Cli::command().render_help());
+        return ExitCode::from(2);
+    };
+    match answer(command) {
         Ok(text) => crate::print(Ok(text)),
         Err(Failure::Usage(reason)) => {
             eprintln!("pinax: {reason}");
@@ -1234,25 +1271,67 @@ fn answer(command: Verb) -> Result<String, Failure> {
             mcp,
             global,
             harness,
-        } => {
-            let options = init::Options {
-                repository: match target.repo {
-                    Some(repository) => repository,
-                    None => Repository::of_origin()
-                        .map_err(|reason| Failure::Usage(reason.to_owned()))?,
-                },
-                account: account.account,
-                wrapper,
-                mcp,
-                global,
-                harnesses: harness,
-                json: target.json,
-            };
-            let done = init::run(&options)?;
-            render(target.json, &done, || done.to_string())
-        }
+        } => init_command(target, |repository, json| init::Options {
+            repository,
+            account: account.account,
+            wrapper,
+            mcp,
+            global,
+            harnesses: harness,
+            json,
+        }),
         Verb::Config { action } => config::run(action),
+        Verb::Gh { args } => crate::run_gh(&args),
+        Verb::Report { day, json } => report_of(day.as_deref(), json),
+        Verb::SetupWrapper(at) => wrapper_of(at, wrapper::setup),
+        Verb::RemoveWrapper(at) => wrapper_of(at, wrapper::remove),
+        Verb::WrapperStatus(at) => wrapper_of(at, |directory| Ok(wrapper::status(directory))),
     }
+}
+
+/// `init`, for the repository of `--repo` or of `origin`.
+fn init_command(
+    target: Target,
+    options: impl FnOnce(Repository, bool) -> init::Options,
+) -> Result<String, Failure> {
+    let repository = match target.repo {
+        Some(repository) => repository,
+        None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned()))?,
+    };
+    let done = init::run(&options(repository, target.json))?;
+    render(target.json, &done, || done.to_string())
+}
+
+/// `report`; a day that is no date is a usage error.
+fn report_of(day: Option<&str>, json: bool) -> Result<String, Failure> {
+    let report = report::report(day).map_err(|error| match error {
+        report::Error::NotADate(_) => Failure::Usage(error.to_string()),
+        report::Error::Io(_) => Failure::Error(error.to_string()),
+    })?;
+    if json {
+        report
+            .to_json()
+            .map(|json| json + "\n")
+            .map_err(|error| Failure::Error(std::io::Error::from(error).to_string()))
+    } else {
+        Ok(report.to_string())
+    }
+}
+
+/// One of the wrapper commands, on the directory of `--dir` or the default one.
+fn wrapper_of<R: std::fmt::Display>(
+    at: WrapperDirectory,
+    action: impl FnOnce(&Path) -> Result<R, String>,
+) -> Result<String, Failure> {
+    let directory: Option<PathBuf> = match at.dir {
+        Some(directory) => std::path::absolute(directory).ok(),
+        None => wrapper::default_directory(),
+    };
+    let directory = directory.ok_or_else(|| {
+        Failure::Error("no directory for the wrapper: name one with --dir".to_owned())
+    })?;
+    let report = action(&directory).map_err(Failure::Error)?;
+    Ok(format!("{report}\n"))
 }
 
 /// What `refresh --json` prints.
