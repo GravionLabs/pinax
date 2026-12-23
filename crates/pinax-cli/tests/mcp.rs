@@ -362,8 +362,8 @@ fn search_answers_as_the_command_with_its_query_state_and_limit_arguments() -> T
             &["body", "--state", "all", "--limit", "3"],
         ),
         (
-            json!({ "query": "four OR fiv*", "state": "all" }),
-            &["four OR fiv*", "--state", "all"],
+            json!({ "query": "four OR fiv*", "state": "all", "fts": true }),
+            &["four OR fiv*", "--state", "all", "--fts"],
         ),
     ] {
         let result = server.call("search", &arguments)?;
@@ -386,8 +386,26 @@ fn search_answers_as_the_command_with_its_query_state_and_limit_arguments() -> T
         );
     }
 
+    assert_eq!(properties["fts"]["type"], "boolean");
+    // The same query: its words, then FTS5 query syntax.
+    for (fts, expected) in [(false, vec![]), (true, vec![4, 5])] {
+        let arguments = json!({ "query": "four OR five", "state": "all", "fts": fts });
+        let result = server.call("search", &arguments)?;
+        let numbers: Vec<u64> = result["structuredContent"]["result"]
+            .as_array()
+            .ok_or("no result")?
+            .iter()
+            .filter_map(|hit| hit["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, expected, "{arguments}");
+    }
+
     for (arguments, message) in [
-        (json!({ "query": "\"body" }), "invalid search query: "),
+        (
+            json!({ "query": "\"body", "fts": true }),
+            "invalid search query: ",
+        ),
+        (json!({ "query": "+++" }), "no word to search for"),
         (json!({}), "missing field `query`"),
         (json!({ "query": "x", "state": "x" }), "unknown variant"),
         (json!({ "query": "x", "limit": -1 }), "invalid value"),

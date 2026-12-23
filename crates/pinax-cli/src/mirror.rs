@@ -10,7 +10,7 @@ use pinax::{
     Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
     Milestone, MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState,
     PullRequestStateFilter, PullRequestsFilter, ReadyFilter, RefreshOptions, SearchFilter,
-    SearchHit, State, StateFilter, Status, TreeNode,
+    SearchHit, State, StateFilter, Status, TreeNode, query_of_words,
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,9 +96,12 @@ enum Verb {
     },
     /// Issues whose title, body or comments match the words, the best first
     Search {
-        /// FTS5 query syntax: words, "phrases", OR, NOT, prefixes word*
+        /// Plain words, all of which must occur
         #[arg(required = true, value_name = "TERMS")]
         terms: Vec<String>,
+        /// Read the terms as FTS5 query syntax: "phrases", OR, NOT, prefixes word*
+        #[arg(long)]
+        fts: bool,
         #[arg(long, value_enum, default_value_t)]
         state: ListState,
         /// At most this many, the best
@@ -630,10 +633,13 @@ fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<St
     })
 }
 
-/// The answer of `search` and of the MCP tool; an invalid query is a usage error.
+/// The answer of `search` and of the MCP tool: `terms` are plain words, or with
+/// `fts` a query in FTS5 syntax. An invalid query and one without a word are
+/// usage errors.
 pub(crate) fn search(
     mirror: &Mirror,
     terms: &str,
+    fts: bool,
     state: ListState,
     limit: usize,
 ) -> Result<Answer<Vec<SearchHit>>, Failure> {
@@ -641,7 +647,12 @@ pub(crate) fn search(
         state: state.into(),
         limit: Some(limit),
     };
-    mirror.search(terms, &filter).map_err(|error| match error {
+    let query = if fts {
+        terms.to_owned()
+    } else {
+        query_of_words(terms).ok_or_else(|| Failure::Usage("no word to search for".to_owned()))?
+    };
+    mirror.search(&query, &filter).map_err(|error| match error {
         pinax::Error::InvalidQuery(_) => Failure::Usage(error.to_string()),
         error => error.into(),
     })
@@ -651,11 +662,12 @@ pub(crate) fn search(
 fn search_command(
     query: &Query,
     terms: &[String],
+    fts: bool,
     state: ListState,
     limit: usize,
 ) -> Result<String, Failure> {
     let answer = asked(query, "search", |mirror| {
-        search(mirror, &terms.join(" "), state, limit)
+        search(mirror, &terms.join(" "), fts, state, limit)
     })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
@@ -1176,10 +1188,11 @@ fn answer(command: Verb) -> Result<String, Failure> {
         },
         Verb::Search {
             terms,
+            fts,
             state,
             limit,
             query,
-        } => search_command(&query, &terms, state, limit),
+        } => search_command(&query, &terms, fts, state, limit),
         Verb::Prs {
             state,
             limit,
