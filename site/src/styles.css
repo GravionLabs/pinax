@@ -28,3 +28,11 @@
   color: var(--vp-c-brand-1);
   user-select: none;
 }
+
+/* A table wider than a narrow screen scrolls in itself, not with the page. */
+@media (max-width: 50rem) {
+  .sl-markdown-content table:not(.not-content *) {
+    display: block;
+    overflow-x: auto;
+  }
+}

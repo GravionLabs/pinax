@@ -3,7 +3,24 @@ title: gh wrapper
 description: An optional gh wrapper that answers issue, pull request and repository reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), and [`gh repo view --json`](#repository-view-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. [`gh pr view <n>`](#pull-request-read-live) with fields the mirror does not hold, such as `headRefOid`, and a plain REST read are revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. A call is answered without the real `gh` only when the output is exactly the same; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+
+## What is answered
+
+| Call | Answered from the mirror or the cache | Goes to `gh` |
+| --- | --- | --- |
+| `gh issue view <n>` | [From the mirror](#issue-view-from-the-mirror) with `--json` and fields of the copy; [read live](#issue-comments-read-live) with `--comments` or the field `comments` | No `--json` and no `--comments`, `--web`, `--template`, other fields such as `parent` |
+| `gh issue list` | [From the mirror](#issue-list-from-the-mirror) with `--json`, `--state`, `--label`, `--milestone`, `--assignee`, `--author`, `--limit` | `--search`, `--app`, `--mention`, `@me`, no `--json` |
+| `gh pr view` | [From the mirror](#pull-requests-from-the-mirror) with `--json` and fields of the copy; a number with `headRefOid` or `body` is [read live](#pull-request-read-live) | `statusCheckRollup`, `mergeable`, `reviews`, `files`, `--comments`, no `--json` |
+| `gh pr list` | [From the mirror](#pull-requests-from-the-mirror) with `--json`, `--state`, `--head`, `--base`, `--label`, `--author`, `--draft`, `--limit` | `--search`, `@me`, fields the copy does not hold, no `--json` |
+| `gh repo view` | [From the mirror](#repository-view-from-the-mirror) with `--json` and `id`, `name`, `nameWithOwner`, `url`, `owner`, `defaultBranchRef` | Other fields, `--web`, `--branch`, `--template`, no `--json` |
+| `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate`, fields, `{placeholder}`; a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
+
+- **From the mirror**: the local copy answers, refreshed first when it is older than `max-age`. The log says `mirror`.
+- **Read live** and **from the cache**: GitHub is asked with an `ETag`, and an unchanged answer (`304`) costs no quota. The log says `hit` or `miss`.
+- For all of them, a terminal as output and `GITHUB_QUOTA_CACHE=off` run the real `gh`, and `--jq` needs `jq` on `PATH`.
+
+The exact conditions and the special cases are in the sections below.
 
 ## Set up
 
