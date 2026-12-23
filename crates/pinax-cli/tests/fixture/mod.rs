@@ -58,7 +58,9 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// is a PBI of milestone `M002 second` without the label `ready`. Issue 5 is
 /// closed, without a milestone, and was updated before the others. An edited
 /// issue has its new body and was updated at [`EDITED`]. A number of
-/// [`added_pull_requests`] is no issue.
+/// [`added_pull_requests`] is no issue. The file `changed.json` of the fixture
+/// root, `{"<number>": {"title": "<title>", "labels": ["<name>"]}}`, has other
+/// titles and labels.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -66,9 +68,19 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
         issues.retain(|issue| !added.contains_key(&issue["number"].to_string()));
     }
     let projects = projects(root);
+    let changed = changed(root);
     for issue in issues.as_array_mut().into_iter().flatten() {
         if let Some(nodes) = projects.get(&issue["number"].to_string()) {
             issue["projectItems"]["nodes"] = nodes.clone();
+        }
+        if let Some(changed) = changed.get(&issue["number"].to_string()) {
+            if changed["title"].is_string() {
+                issue["title"] = changed["title"].clone();
+            }
+            if let Some(labels) = changed["labels"].as_array() {
+                issue["labels"]["nodes"] =
+                    labels.iter().map(|name| json!({ "name": name })).collect();
+            }
         }
         if let Some(body) = issue["number"]
             .as_u64()
@@ -102,6 +114,14 @@ fn original_issues() -> Value {
         four,
         five,
     ])
+}
+
+/// The issues of the file `changed.json`, see [`issues`].
+fn changed(root: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(root.join("changed.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// The Project items of the file `projects.json` of the fixture root, when

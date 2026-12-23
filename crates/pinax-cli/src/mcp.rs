@@ -8,14 +8,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{io, process, thread};
 
-use pinax::{Interface, IssuesFilter, Mirror, ReadyFilter, RefreshOptions};
+use pinax::{Interface, IssuesFilter, Mirror, RefreshOptions};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
     Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current, found,
-    milestone_across, milestones_across, open, prs, ready_across, refresh, search,
+    milestone_across, milestones_across, open, prs, ready_across, ready_filter, refresh, search,
 };
 
 /// The protocol revisions this server speaks, the newest first.
@@ -43,7 +43,8 @@ struct Tool {
 const TOOLS: [Tool; 10] = [
     Tool {
         name: "ready",
-        description: "Open PBIs and Bugs that nothing holds back",
+        description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
+                      other kinds and hold labels",
         arguments: &[
             ("labeled_ready", "boolean", false),
             ("milestone", "string", false),
@@ -296,16 +297,13 @@ impl Server {
                             milestone.as_deref(),
                         )?);
                     }
+                    let filter = ready_filter(labeled_ready, milestone)?;
                     self.asked(name, |mirror| {
-                        if let Some(title) = &milestone {
+                        if let Some(title) = &filter.milestone {
                             found(mirror.milestone(title)?, || {
                                 format!("no milestone {title:?}")
                             })?;
                         }
-                        let filter = ReadyFilter {
-                            ready_label: labeled_ready,
-                            milestone,
-                        };
                         value(&mirror.ready(&filter)?)
                     })
                 },

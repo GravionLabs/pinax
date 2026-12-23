@@ -224,6 +224,39 @@ fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
 }
 
 #[test]
+fn ready_follows_the_settings_as_they_are_at_the_call() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let mut ready = |settings: &str, arguments: Value| -> Result<Value, Box<dyn Error>> {
+        std::fs::create_dir_all(fixture.root.join("pinax"))?;
+        std::fs::write(fixture.root.join("pinax/config.toml"), settings)?;
+        server.call("ready", &arguments)
+    };
+    let numbers = |result: &Value| -> Vec<u64> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect()
+    };
+
+    assert_eq!(numbers(&ready("", json!({}))?), [2, 4]);
+    let features = "ready-kinds = [\"feature\"]\n";
+    assert_eq!(numbers(&ready(features, json!({}))?), [1]);
+    assert_eq!(numbers(&ready(features, json!({ "owner": "o" }))?), [1]);
+    // Issue 4 alone lacks the label `ready`.
+    let held = "hold-labels = [\"READ*\"]\n";
+    assert_eq!(numbers(&ready(held, json!({}))?), [4]);
+
+    let wrong = ready("hold-labels = 5\n", json!({}))?;
+    assert_eq!(wrong["isError"], true);
+    let text = wrong["content"][0]["text"].as_str().ok_or("no text")?;
+    assert!(text.contains("hold-labels"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;

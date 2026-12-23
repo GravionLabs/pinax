@@ -22,10 +22,12 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Set one key: `max-age`, `project-status`, `accounts.<host>` or
-    /// `accounts.<host>/<owner>`
+    /// Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`,
+    /// `accounts.<host>` or `accounts.<host>/<owner>`
     Set {
         key: String,
+        /// For `ready-kinds` and `hold-labels` names separated by commas, or an
+        /// empty text for the empty list
         value: String,
         /// Print one JSON object
         #[arg(long)]

@@ -54,7 +54,8 @@ enum Verb {
         #[command(flatten)]
         query: Query,
     },
-    /// Open PBIs and Bugs that nothing holds back
+    /// Open PBIs and Bugs that nothing holds back; `ready-kinds` and
+    /// `hold-labels` of the configuration file change what counts
     Ready {
         /// Only issues with the label `ready`
         #[arg(long)]
@@ -517,18 +518,29 @@ fn asked<T>(
     Ok(answer)
 }
 
+/// What `ready` lists by the settings of the user, narrowed by its two options.
+pub(crate) fn ready_filter(
+    labeled_ready: bool,
+    milestone: Option<String>,
+) -> Result<ReadyFilter, Failure> {
+    let configured = pinax::sync::configured_ready_filter(&Process)
+        .map_err(|error| Failure::Error(error.to_string()))?;
+    Ok(ReadyFilter {
+        ready_label: labeled_ready,
+        milestone,
+        ..configured
+    })
+}
+
 /// `ready` with its two filters; an unknown milestone is an error.
 fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Result<String, Failure> {
+    let filter = ready_filter(labeled_ready, milestone)?;
     let answer = asked(query, "ready", |mirror| {
-        if let Some(title) = &milestone {
+        if let Some(title) = &filter.milestone {
             found(mirror.milestone(title)?, || {
                 format!("no milestone {title:?}")
             })?;
         }
-        let filter = ReadyFilter {
-            ready_label: labeled_ready,
-            milestone,
-        };
         Ok(mirror.ready(&filter)?)
     })?;
     render(query.target.json, &answer, || summaries(&answer.result))
@@ -841,10 +853,7 @@ pub(crate) fn ready_across(
     labeled_ready: bool,
     milestone: Option<&str>,
 ) -> Result<Across<Vec<InRepo<IssueSummary>>>, Failure> {
-    let filter = ReadyFilter {
-        ready_label: labeled_ready,
-        milestone: milestone.map(str::to_owned),
-    };
+    let filter = ready_filter(labeled_ready, milestone.map(str::to_owned))?;
     let gathered = gather(owner, account, max_age, (interface, "ready"), |mirror| {
         if let Some(title) = milestone
             && mirror.milestone(title)?.result.is_none()

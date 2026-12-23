@@ -69,7 +69,7 @@ pinax list --state all --limit 20
 
 ### ready
 
-The open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready).
+The open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). The settings [`ready-kinds` and `hold-labels`](/configuration#what-ready-lists) change the kinds and the labels.
 
 ```sh
 pinax ready --labeled-ready --milestone M3

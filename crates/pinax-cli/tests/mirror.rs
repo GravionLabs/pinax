@@ -274,6 +274,155 @@ fn config_takes_true_or_false_for_the_project_status() -> TestResult {
 }
 
 #[test]
+fn ready_lists_the_kinds_of_the_settings() -> TestResult {
+    let fixture = Fixture::new()?;
+    // 2 is a PBI below the Feature 1, 3 is blocked by 2.
+    fs::write(
+        fixture.root.join("changed.json"),
+        r#"{ "3": { "title": "[Task] three" }, "4": { "title": "four", "labels": ["Task"] } }"#,
+    )?;
+    let ready = || Ok::<_, Box<dyn Error>>(numbers(&fixture.json("ready", &["ready"])?));
+    assert_eq!(ready()?, [2], "without settings");
+
+    fixture.text(&["config", "set", "ready-kinds", "task"])?;
+    assert_eq!(ready()?, [4]);
+    fixture.text(&["config", "set", "ready-kinds", "PBI,task"])?;
+    assert_eq!(ready()?, [2, 4]);
+    fixture.text(&["config", "set", "ready-kinds", "feature"])?;
+    assert_eq!(
+        ready()?,
+        [1],
+        "a kind the user names has no rule for parents"
+    );
+
+    fixture.text(&["config", "set", "ready-kinds", ""])?;
+    assert_eq!(ready()?, [2, 4], "1 has open sub-issues");
+    fixture.text(&["config", "set", "hold-labels", "task"])?;
+    assert_eq!(ready()?, [2], "a hold label counts for every kind");
+    Ok(())
+}
+
+#[test]
+fn ready_leaves_out_the_hold_labels_of_the_settings() -> TestResult {
+    let fixture = Fixture::new()?;
+    let labels = |two: &str, four: &str| {
+        let changed = json!({ "2": { "labels": [two] }, "4": { "labels": [four] } });
+        fs::write(fixture.root.join("changed.json"), changed.to_string())
+    };
+    let ready = || -> Result<Vec<u64>, Box<dyn Error>> {
+        fixture.text(&["refresh", "--full", "--repo", "o/r"])?;
+        Ok(numbers(&fixture.json("ready", &["ready"])?))
+    };
+    labels("Interactive", "blocked:legal")?;
+    assert_eq!(ready()?, [4], "without settings");
+
+    fixture.text(&["config", "set", "hold-labels", "wip,blocked:*"])?;
+    assert_eq!(ready()?, [2]);
+    labels("WIP", "blocked")?;
+    assert_eq!(ready()?, [4]);
+    fixture.text(&["config", "set", "hold-labels", ""])?;
+    assert_eq!(ready()?, [2, 4]);
+    Ok(())
+}
+
+#[test]
+fn ready_over_an_owner_follows_the_settings() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["config", "set", "ready-kinds", "feature"])?;
+    let ready = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
+    let features = [("o/r".to_owned(), 1), ("o/r2".to_owned(), 1)];
+    assert_eq!(pairs(&ready), features);
+
+    fixture.text(&["config", "set", "hold-labels", "ready"])?;
+    let ready = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
+    assert_eq!(pairs(&ready), []);
+    Ok(())
+}
+
+#[test]
+fn config_keeps_the_rest_of_the_file_around_the_lists_of_ready() -> TestResult {
+    let fixture = Fixture::new()?;
+    let file = fixture.root.join("pinax/config.toml");
+    let kept = "# mine\nmax-age = 60 # short\n\n[accounts]\n\"github.com/o\" = \"jdoe\" # work\n";
+    fs::create_dir_all(fixture.root.join("pinax"))?;
+    fs::write(&file, kept)?;
+    let config = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let text = fixture.text(&[&["config"], args, &["--json"]].concat())?;
+        let answer: Value = serde_json::from_str(&text)?;
+        let schema = include_str!("../../../schema/config.schema.json");
+        check(&answer, &serde_json::from_str(schema)?)?;
+        Ok(answer["settings"].clone())
+    };
+
+    assert_eq!(
+        config(&["set", "ready-kinds", "bug,task"])?,
+        json!([{ "key": "ready-kinds", "value": ["bug", "task"] }])
+    );
+    config(&["set", "hold-labels", ""])?;
+    let text = fs::read_to_string(&file)?;
+    for line in kept
+        .lines()
+        .chain(["ready-kinds = [\"bug\", \"task\"]", "hold-labels = []"])
+    {
+        assert!(text.lines().any(|kept| kept == line), "{line}: {text}");
+    }
+
+    assert_eq!(
+        config(&["list"])?,
+        json!([
+            { "key": "max-age", "value": 60 },
+            { "key": "ready-kinds", "value": ["bug", "task"] },
+            { "key": "hold-labels", "value": [] },
+            { "key": "accounts.github.com/o", "value": "jdoe" },
+        ])
+    );
+    assert_eq!(
+        config(&["get", "hold-labels"])?,
+        json!([{ "key": "hold-labels", "value": [] }])
+    );
+    assert_eq!(
+        fixture.text(&["config", "get", "ready-kinds"])?,
+        "bug,task\n"
+    );
+
+    for key in ["ready-kinds", "hold-labels"] {
+        assert_eq!(
+            config(&["unset", key])?,
+            json!([{ "key": key, "value": null }])
+        );
+    }
+    assert_eq!(fs::read_to_string(&file)?, kept);
+    Ok(())
+}
+
+#[test]
+fn a_list_of_ready_of_the_wrong_type_exits_1_and_names_the_key() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::create_dir_all(fixture.root.join("pinax"))?;
+    for key in ["ready-kinds", "hold-labels"] {
+        fs::write(
+            fixture.root.join("pinax/config.toml"),
+            format!("{key} = 5\n"),
+        )?;
+        for args in [
+            &["ready", "--repo", "o/r"][..],
+            &["ready", "--owner", "o"],
+            &["config", "get", key],
+            &["config", "list"],
+        ] {
+            let out = fixture.pinax(args)?;
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains(key), "{args:?}: {said}");
+        }
+        // The other queries do not need it.
+        fixture.text(&["blocked", "--repo", "o/r"])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_query_refreshes_only_a_copy_older_than_max_age() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.json("ready", &["ready"])?;
