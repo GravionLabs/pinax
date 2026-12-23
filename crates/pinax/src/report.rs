@@ -518,6 +518,9 @@ impl Calls {
                 continue;
             }
             match Class::of(entry.call) {
+                // Only a REST read of the `ETag` cache is a miss, also for a
+                // call of `gh` that asks GraphQL without the wrapper.
+                Class::Graphql if entry.cache == "miss" => calls.quota.rest_requests += 1,
                 Class::Graphql => calls.quota.graphql_points += 1,
                 Class::Rest => calls.quota.rest_requests += 1,
                 Class::Other => {}

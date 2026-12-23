@@ -1,7 +1,7 @@
 //! The `gh` wrapper: `pinax gh …` logs one line per call, answers
 //! `gh issue view --json` from the mirror when it can do so exactly, revalidates
-//! plain REST reads with an `ETag` cache (a `304` costs no quota) and runs every
-//! other call of the real `gh` unchanged. Of a read the caller revalidates
+//! plain REST reads and `gh pr view <n> --json` with an `ETag` cache (a `304`
+//! costs no quota) and runs every other call of the real `gh` unchanged. Of a read the caller revalidates
 //! itself (`-i` with an `If-*` header) it reads the status on the way through.
 //!
 //! It never chooses an account and never sends a token itself: `gh` does both,
@@ -11,6 +11,7 @@
 mod cache;
 mod log;
 mod mirror;
+mod pull;
 mod setup;
 mod stale;
 
@@ -104,7 +105,7 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         }
         Err(reason) => mirror::is_read(args).then(|| reason.to_string()),
     };
-    if let Some(answer) = cache::answer(&gh, args) {
+    if let Some(answer) = pull::answer(&gh, args).or_else(|| cache::answer(&gh, args)) {
         if let Some(line) = &line {
             log::append(line, if answer.hit { "hit" } else { "miss" }, None);
         }

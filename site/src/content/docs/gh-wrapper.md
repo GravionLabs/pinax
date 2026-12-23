@@ -3,7 +3,7 @@ title: gh wrapper
 description: An optional gh wrapper that answers issue, pull request and repository reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), and [`gh repo view --json`](#repository-view-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. A plain REST read is revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. `gh issue view --json` and [`gh issue list --json`](#issue-list-from-the-mirror), and [`gh pr view --json` and `gh pr list --json`](#pull-requests-from-the-mirror), and [`gh repo view --json`](#repository-view-from-the-mirror), are answered from the [mirror](#issue-view-from-the-mirror) when they can be answered exactly. [`gh pr view <n>`](#pull-request-read-live) with fields the mirror does not hold, such as `headRefOid`, and a plain REST read are revalidated with an `ETag` cache, so an unchanged answer (`304`) costs no quota; every other call runs unchanged (a [conditional read](#conditional-reads-of-the-caller) is also logged with its status). `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
 
 ## Set up
 
@@ -56,12 +56,23 @@ The output is an array as `gh` prints it: the issues ordered by creation, the ne
 
 - `pr view` takes a number, `#<n>` or a branch name. Without one it takes the branch that `git branch --show-current` names, and looks it up by `headRefName`. A branch is answered when exactly one pull request has it as head; with two, `gh` decides (it prefers an open one). A detached HEAD, a branch whose `branch.<name>.merge` is another branch, a URL and `<owner>:<branch>` run `gh`.
 - `pr list` takes `--state open|closed|merged|all` (default `open`; `closed` lists the merged ones too, as `gh` does), `--head`, `--base`, `--label` (as often as wanted, every label must match), `--author`, `--draft` and `--limit` (default 30), each once, beside `--jq` and `-R`. The output is an array ordered by creation, the newest first.
-- A name that differs from one of the copy in case only, a bot as author, `@me`, `app/<bot>`, `--search`, `--web`, `--template` and any other flag run `gh`. So does any other field (`statusCheckRollup`, `reviews`, `files`, `body`, …).
+- A name that differs from one of the copy in case only, a bot as author, `@me`, `app/<bot>`, `--search`, `--web`, `--template` and any other flag run `gh`. So does any other field (`statusCheckRollup`, `reviews`, `files`, …), except those [read live](#pull-request-read-live).
 - `closingIssuesReferences` is answered when the pull request closes no issue. `gh` prints the ids of the repository and its owner for each issue, which the copy does not keep, so a pull request that closes one runs `gh`.
 - The copy keeps no repository of a head branch, so a pull request from a fork that shares its branch name with another is not told apart: with two pull requests of one head, `gh` answers.
 - A copy that has not had a full resync since pull requests were mirrored (it is migrated, not yet read again) may lack them all: it runs `gh` until the next refresh.
 
 The copy is as young as `max-age`. A change that no `gh pr` write of the wrapper made (a close on the web, a review, a push) is seen after the next refresh; `GITHUB_QUOTA_CACHE=off` reads live. The log line of an answered call has the cache result `mirror`.
+
+## Pull request read live
+
+`gh pr view <n> --json <fields>` that the mirror does not answer is read with `gh api repos/<owner>/<repo>/pulls/<n>` through the [`ETag` cache](#cache). GitHub confirms every answer, so it does not depend on `max-age`. GitHub itself needs a second or two to show a pushed commit, for this read as for `gh`. An unchanged pull request (`304`) costs no quota, a changed or new one costs one REST request instead of a GraphQL point.
+
+- The fields are `number`, `title`, `state`, `isDraft`, `headRefName`, `headRefOid`, `baseRefName`, `url`, `body`, `createdAt`, `updatedAt`, `closedAt`, `mergedAt` and `id`; the output is that of `gh` byte for byte.
+- The pull request is a number or `#<n>`. A branch, a URL and a call without one run `gh`.
+- The only other flags are `--jq` (`jq` must be on `PATH`) and `-R`, each once. The repository is found as for the mirror and needs no copy.
+- `mergeable`, `mergeStateStatus` and any other field run `gh`. So do a terminal, `GITHUB_QUOTA_CACHE=off` and a failed read, such as a `404`.
+
+The log line of an answered call has the cache result `hit` (`304`) or `miss`.
 
 ## Repository view from the mirror
 
@@ -90,7 +101,7 @@ A caller with its own `ETag` cache sends `gh api <route> -i -H 'If-None-Match: �
 
 The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass`, `mirror` or `revalidated`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days.
 
-A `gh issue view`, `issue list`, `pr view` or `pr list` call that the mirror does not answer has an 11th column with one reason:
+A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` has an 11th column with one reason:
 
 | Reason | The call reached `gh` because |
 |---|---|
@@ -98,7 +109,7 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that the mirror doe
 | `tty` | the output goes to a terminal |
 | `no-json` | it has no `--json` |
 | `no-store:<owner>/<repo>` | the repository has no copy |
-| `field:<name>` | the copy does not serve this field, the first such one |
+| `field:<name>` | the copy does not serve this field, the first such one, and the call was not [read live](#pull-request-read-live) |
 | `flag:<name>` | this flag, or its value, is not supported, the first such one |
 | `missing` | the issue or pull request is not in the copy |
 | `detail` | the copy lacks a detail `gh` prints |
