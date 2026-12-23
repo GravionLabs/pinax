@@ -56,7 +56,7 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 | Tool | Arguments | Answer |
 | --- | --- | --- |
 | `list` | `state` (`open`, `closed` or `all`; default `open`), `limit`, `labels` (array), `milestone`, `assignee`, `parent`, `updated_since` (all optional) | as the command with `--json` and the same options; `labels` is `--label` once per name |
-| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional) | as the command with `--json` and the same options |
+| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional), `sort` (`number` or `unblocks`, optional) | as the command with `--json` and the same options |
 | `blocked` | `owner` (optional) | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
 | `milestone` | `title` (optional), `owner` (optional) | as the command with `--json`; all milestones without `title` |

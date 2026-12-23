@@ -60,8 +60,9 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// issue has its new body and was updated at [`EDITED`]. A number of
 /// [`added_pull_requests`] is no issue. The file `changed.json` of the fixture
 /// root, `{"<number>": {"title": "<title>", "labels": ["<name>"],
-/// "assignees": ["<login>"], "updatedAt": "<time>"}}`, has other titles, labels,
-/// assignees and times of the last change.
+/// "assignees": ["<login>"], "updatedAt": "<time>", "blockedBy": [<n>]}}`, has
+/// other titles, labels, assignees, times of the last change and blockers in
+/// `r`.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -90,6 +91,15 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
             }
             if changed["updatedAt"].is_string() {
                 issue["updatedAt"] = changed["updatedAt"].clone();
+            }
+            if let Some(numbers) = changed["blockedBy"].as_array() {
+                issue["blockedBy"]["nodes"] = numbers
+                    .iter()
+                    .map(|number| {
+                        json!({ "number": number,
+                                "repository": { "name": "r", "owner": { "login": "o" } } })
+                    })
+                    .collect();
             }
         }
         if let Some(body) = issue["number"]
@@ -412,9 +422,12 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
             "data": { "rateLimit": { "cost": 1 }, "repository": repository },
             "errors": errors,
         })
-    } else if request.starts_with("GET /repos/o/r/issues/2") {
-        // The blocker of issue 3, read from the other repositories of the owner.
-        json!({ "number": 2, "state": "open", "state_reason": null, "updated_at": TIME })
+    } else if let Some(number) = request
+        .strip_prefix("GET /repos/o/r/issues/")
+        .and_then(|number| number.parse::<u64>().ok())
+    {
+        // A blocker, read from the other repositories of the owner.
+        json!({ "number": number, "state": "open", "state_reason": null, "updated_at": TIME })
     } else if request.contains("/issues?") {
         // The issues updated since the watermark: only edited ones are newer.
         let edited: Vec<Value> = edits

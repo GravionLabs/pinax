@@ -58,6 +58,7 @@ Usage: pinax ready [OPTIONS]
 Options:
       --labeled-ready             Only issues with the label `ready`
       --milestone <TITLE>         Only issues of this milestone, found as by `milestone`
+      --sort <SORT>               The order: by number, or what most open issues wait for first [default: number] [possible values: number, unblocks]
       --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object

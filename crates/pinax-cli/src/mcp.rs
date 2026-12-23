@@ -14,9 +14,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current, found,
-    issues, milestone_across, milestones_across, open, prs, ready_across, ready_filter, refresh,
-    search,
+    Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across, current,
+    found, issues, milestone_across, milestones_across, open, prs, ready_across, ready_filter,
+    refresh, search,
 };
 use crate::since;
 
@@ -46,11 +46,13 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
-                      other kinds and hold labels",
+                      other kinds and hold labels; by number, or with sort unblocks what most \
+                      open issues wait for first",
         arguments: &[
             ("labeled_ready", "boolean", false),
             ("milestone", "string", false),
             ("owner", "string", false),
+            ("sort", "string", false),
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
         other: None,
@@ -154,6 +156,9 @@ impl Tool {
             if kind == "array" {
                 property["items"] = json!({ "type": "string" });
             }
+            if name == "sort" {
+                property["enum"] = json!(["number", "unblocks"]);
+            }
             if name == "state" {
                 property["enum"] = if self.name == "prs" {
                     json!(["open", "closed", "merged", "all"])
@@ -219,6 +224,8 @@ struct ReadyArguments {
     labeled_ready: bool,
     milestone: Option<String>,
     owner: Option<String>,
+    #[serde(default)]
+    sort: ReadySort,
 }
 
 #[derive(Deserialize)]
@@ -322,18 +329,18 @@ impl Server {
                      labeled_ready,
                      milestone,
                      owner,
+                     sort,
                  }| {
+                    let filter = ready_filter(labeled_ready, milestone, sort)?;
                     if let Some(owner) = owner {
                         return value(&ready_across(
                             &self.owner(&owner)?,
                             self.account.as_deref(),
                             None,
                             Interface::Mcp,
-                            labeled_ready,
-                            milestone.as_deref(),
+                            &filter,
                         )?);
                     }
-                    let filter = ready_filter(labeled_ready, milestone)?;
                     self.asked(name, |mirror| {
                         if let Some(title) = &filter.milestone {
                             found(mirror.milestone(title)?, || {

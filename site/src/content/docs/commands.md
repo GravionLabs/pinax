@@ -86,8 +86,10 @@ pinax ready --labeled-ready --milestone M3
 | --- | --- |
 | `--labeled-ready` | Only the issues with the label `ready`. |
 | `--milestone <title>` | Only the issues of that milestone and those below its open Features. The milestone is found as by [`milestone`](#milestone); an unknown one exits 1. |
+| `--sort <number\|unblocks>` | The order, `number` by default. `unblocks` lists first the issues that the most open issues wait for, then by number. |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
+- With `--sort unblocks`, each issue has in `unblocks` the number of open issues of its repository that wait for it, directly or through other open issues, each counted once; a cycle of blockers ends the count. The text line ends with `(unblocks <n>)` when it is not 0. With `--owner` the order is over all repositories. `--milestone` narrows the list, not the count.
 - It checks neither the label `ready` nor `Requires:` lines.
 - `--labeled-ready` and `--milestone` together keep the issues that meet both.
 - An issue that an open pull request closes stays in the list and carries `pull_requests` as `show` does, so that nobody starts it twice.

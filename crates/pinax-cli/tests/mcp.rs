@@ -224,6 +224,57 @@ fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
 }
 
 #[test]
+fn ready_takes_its_sort_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Issue 4 blocks 3.
+    std::fs::write(
+        fixture.root.join("changed.json"),
+        json!({ "3": { "blockedBy": [4] } }).to_string(),
+    )?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let ready = tools
+        .iter()
+        .find(|tool| tool["name"] == "ready")
+        .ok_or("no ready")?;
+    assert_eq!(
+        ready["inputSchema"]["properties"]["sort"],
+        json!({ "type": "string", "enum": ["number", "unblocks"] })
+    );
+
+    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    let unblocks = |result: &Value| -> Vec<(Option<u64>, Option<u64>)> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|issue| (issue["number"].as_u64(), issue["unblocks"].as_u64()))
+            .collect()
+    };
+    for arguments in [
+        json!({ "sort": "unblocks" }),
+        json!({ "sort": "unblocks", "owner": "o" }),
+    ] {
+        let sorted = server.call("ready", &arguments)?;
+        assert_eq!(
+            unblocks(&sorted),
+            [(Some(4), Some(1)), (Some(2), Some(0))],
+            "{arguments}"
+        );
+        check(&sorted["structuredContent"], &schema)?;
+    }
+    assert_eq!(
+        unblocks(&server.call("ready", &json!({ "sort": "number" }))?),
+        [(Some(2), None), (Some(4), None)]
+    );
+
+    let unknown = server.call("ready", &json!({ "sort": "size" }))?;
+    assert_eq!(unknown["isError"], true);
+    Ok(())
+}
+
+#[test]
 fn ready_follows_the_settings_as_they_are_at_the_call() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;

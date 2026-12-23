@@ -14,6 +14,7 @@ mod pull_request;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +62,11 @@ pub struct IssueSummary {
     /// them, and the field is left out of the JSON when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<ClosingPullRequest>,
+    /// The open issues of the repository that wait for it, directly or through
+    /// other open issues; only [`Mirror::ready`] with [`ReadyOrder::Unblocks`]
+    /// counts them, and the field is left out of the JSON otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unblocks: Option<usize>,
 }
 
 impl From<&Issue> for IssueSummary {
@@ -73,8 +79,18 @@ impl From<&Issue> for IssueSummary {
             labels: issue.labels.clone(),
             milestone: issue.milestone.clone(),
             pull_requests: Vec::new(),
+            unblocks: None,
         }
     }
+}
+
+/// The order of [`Mirror::ready`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadyOrder {
+    #[default]
+    Number,
+    /// The issues that the most open issues wait for first, then by number.
+    Unblocks,
 }
 
 /// What [`Mirror::ready`] lists. The default is the rules of the deliver loop;
@@ -94,6 +110,7 @@ pub struct ReadyFilter {
     /// An issue with one of these labels, in any case, is left out; a `*` at
     /// the end matches any rest. Empty: no label holds an issue back.
     pub hold_labels: Vec<String>,
+    pub order: ReadyOrder,
 }
 
 impl Default for ReadyFilter {
@@ -103,6 +120,7 @@ impl Default for ReadyFilter {
             milestone: None,
             kinds: READY_KINDS.map(str::to_owned).into(),
             hold_labels: HOLD_LABELS.map(str::to_owned).into(),
+            order: ReadyOrder::Number,
         }
     }
 }
@@ -402,7 +420,8 @@ impl Mirror {
     }
 
     /// The open issues of the kinds of `filter` (PBIs and Bugs by default)
-    /// without a hold label and without a blocker that holds, by number. A
+    /// without a hold label and without a blocker that holds, in the order of
+    /// `filter`. A
     /// blocker holds until it is closed as completed: one closed as not planned
     /// or as a duplicate still holds, as in the deliver loop. The ready mark and
     /// `Requires:` lines are not checked.
@@ -452,6 +471,14 @@ impl Mirror {
             let mut summary = IssueSummary::from(issue);
             summary.pull_requests = closing.remove(&issue.number).unwrap_or_default();
             ready.push(summary);
+        }
+        if filter.order == ReadyOrder::Unblocks {
+            let waiting = stores.waiting();
+            for summary in &mut ready {
+                summary.unblocks = Some(count_waiting(&waiting, summary.number));
+            }
+            // Stable: issues with the same count stay by number.
+            ready.sort_by_key(|summary| Reverse(summary.unblocks));
         }
         Ok(stores.answer(ready))
     }
@@ -731,6 +758,27 @@ impl<'a> Stores<'a> {
         Ok(node)
     }
 
+    /// For each blocker of the repository, the open issues of the repository
+    /// that it blocks.
+    fn waiting(&self) -> BTreeMap<u64, Vec<u64>> {
+        let repo = self.mirror.names().2;
+        let mut waiting = BTreeMap::<u64, Vec<u64>>::new();
+        for issue in self.own.issues.values() {
+            if issue.state != State::Open {
+                continue;
+            }
+            for blocker in &issue.blocked_by {
+                if blocker.repo == repo {
+                    waiting
+                        .entry(blocker.number)
+                        .or_default()
+                        .push(issue.number);
+                }
+            }
+        }
+        waiting
+    }
+
     fn milestone_title(&self, name: &str) -> Option<&str> {
         let listed = self
             .own
@@ -788,6 +836,21 @@ impl<'a> Stores<'a> {
             result,
         }
     }
+}
+
+/// How many issues wait for `number`, directly or through others; each counts
+/// once, so a cycle ends.
+fn count_waiting(waiting: &BTreeMap<u64, Vec<u64>>, number: u64) -> usize {
+    let mut seen = BTreeSet::from([number]);
+    let mut next = vec![number];
+    while let Some(blocker) = next.pop() {
+        for &issue in waiting.get(&blocker).into_iter().flatten() {
+            if seen.insert(issue) {
+                next.push(issue);
+            }
+        }
+    }
+    seen.len() - 1
 }
 
 /// The issue `reference` in the loaded stores of other repositories.

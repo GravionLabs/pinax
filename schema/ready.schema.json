@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/ready.schema.json",
   "title": "pinax ready --json",
-  "description": "Open issues that nothing holds back, by number: PBIs and Bugs unless ready-kinds of the configuration file names other kinds.",
+  "description": "Open issues that nothing holds back, by number unless sorted by unblocks: PBIs and Bugs unless ready-kinds of the configuration file names other kinds.",
   "type": "object",
   "required": [
     "as_of",
@@ -99,6 +99,11 @@
         "repo": {
           "type": "string",
           "description": "owner/repo; only with --owner."
+        },
+        "unblocks": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The open issues of the same repository that wait for it, directly or through other open issues; only with --sort unblocks."
         }
       }
     },
