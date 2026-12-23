@@ -41,27 +41,26 @@ cat << EOF
 class Pinax < Formula
   desc "Local read mirror of GitHub issues for coding agents"
   homepage "https://gravionlabs.github.io/pinax/"
-  version "$version"
   license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do
     on_arm do
-      url "https://github.com/GravionLabs/pinax/releases/download/v#{version}/pinax-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/GravionLabs/pinax/releases/download/v$version/pinax-aarch64-apple-darwin.tar.gz"
       sha256 "$macos_arm"
     end
     on_intel do
-      url "https://github.com/GravionLabs/pinax/releases/download/v#{version}/pinax-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/GravionLabs/pinax/releases/download/v$version/pinax-x86_64-apple-darwin.tar.gz"
       sha256 "$macos_intel"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/GravionLabs/pinax/releases/download/v#{version}/pinax-aarch64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/GravionLabs/pinax/releases/download/v$version/pinax-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "$linux_arm"
     end
     on_intel do
-      url "https://github.com/GravionLabs/pinax/releases/download/v#{version}/pinax-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/GravionLabs/pinax/releases/download/v$version/pinax-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "$linux_intel"
     end
   end

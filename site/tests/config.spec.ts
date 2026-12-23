@@ -25,6 +25,7 @@ interface Config {
   build: { format: string };
   trailingSlash: string;
   integrations: {
+    name: string;
     options: {
       plugins: Theme[];
       editLink: { baseUrl: string };
@@ -66,6 +67,11 @@ describe('the Astro config', () => {
       '@gravionlabs/helix-starlight',
       'starlight-links-validator',
     ]);
+  });
+
+  it('writes the redirects after Starlight has built its search index', async () => {
+    const names = (await loadConfig()).integrations.map((i) => i.name);
+    expect(names).toEqual(['starlight', 'slash-redirects']);
   });
 });
 
