@@ -5,10 +5,27 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.19.0] — 2026-12-23
+
+### Documentation
+- **site**: Landing page with hero, feature cards and navigation (#117) (#141)
+- **site**: How pinax works, with a diagram and examples (#118) (#142)
+- **site**: Commands and gh wrapper pages that can be scanned (#119) (#143)
+
+
+### Features
+- **wrapper**: Gh pr view with headRefOid or body is a free conditional read (#136) (#137)
+- **wrapper**: Gh issue view with comments is a free conditional read (#139) (#140)
+
+
 ## [0.18.1] — 2026-12-22
 
 ### Bug Fixes
 - **wrapper**: A merge of a new pull request and a comment edit keep the refresh incremental (#133) (#134)
+
+
+### Documentation
+- Update CHANGELOG.md for v0.18.1 [skip ci]
 
 
 ## [0.18.0] — 2026-12-22
