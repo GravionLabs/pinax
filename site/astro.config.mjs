@@ -4,6 +4,7 @@ import helixStarlight from '@gravionlabs/helix-starlight';
 import { defineConfig } from 'astro/config';
 import starlightLinksValidator from 'starlight-links-validator';
 import { remarkBaseLinks } from './src/lib/base-links.mts';
+import { slashRedirects } from './src/lib/slash-redirects.mts';
 
 // `/<repository>/` on GitHub Pages; the workflow sets SITE_BASE.
 const base = process.env['SITE_BASE'] ?? '/';
@@ -57,5 +58,7 @@ export default defineConfig({
         starlightLinksValidator({ exclude: [base] }),
       ],
     }),
+    // After Starlight: `/install/` leads to `/install`.
+    slashRedirects({ base, site }),
   ],
 });
