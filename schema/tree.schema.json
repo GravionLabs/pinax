@@ -17,6 +17,10 @@
       ],
       "description": "When the oldest store the answer read was last refreshed, RFC 3339."
     },
+    "stale": {
+      "type": "boolean",
+      "description": "True when GitHub could not be reached or its quota was spent, so that the answer is from the copy as of the last refresh; left out otherwise."
+    },
     "result": {
       "$ref": "#/$defs/node"
     }

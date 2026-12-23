@@ -323,17 +323,21 @@ fn edits(root: &Path) -> BTreeMap<u64, String> {
         .unwrap_or_default()
 }
 
-/// Whether the request is for a repository named in the file `broken` of the
-/// fixture root, one name per line: GitHub answers it with an error.
-fn broken(root: &Path, request: &str, body: &[u8]) -> bool {
+/// How GitHub fails a request for a repository named in the file `broken` of the
+/// fixture root, one `<name> <failure>` per line. The failure is a status, with
+/// a header behind it or not (`403 x-ratelimit-remaining: 0`), or
+/// `RATE_LIMITED`, which fails the GraphQL queries alone.
+fn broken(root: &Path, request: &str, body: &[u8]) -> Option<String> {
     let body = String::from_utf8_lossy(body);
     fs::read_to_string(root.join("broken"))
         .unwrap_or_default()
         .lines()
-        .any(|name| {
-            request.contains(&format!("/repos/o/{name}/"))
-                || body.contains(&format!("\"repo\":\"{name}\""))
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, failure)| {
+            let queried = body.contains(&format!("\"repo\":\"{name}\""));
+            queried || *failure != "RATE_LIMITED" && request.contains(&format!("/repos/o/{name}/"))
         })
+        .map(|(_, failure)| failure.to_owned())
 }
 
 /// Whether the request asks for Projects and the token lacks `read:project`: the
@@ -383,7 +387,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         }
     }
     let edits = edits(root);
-    let broken = broken(root, request, &body);
+    if access && let Some(failure) = broken(root, request, &body) {
+        return fail(reader.get_mut(), &failure);
+    }
 
     let answer = if !access {
         json!({ "message": "Bad credentials" })
@@ -454,17 +460,40 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         json!([])
     };
     let status = match (write, access) {
-        _ if broken => 500,
-        (true, _) => 500,
-        (false, true) => 200,
-        (false, false) => 401,
+        (true, _) => "500",
+        (false, true) => "200",
+        (false, false) => "401",
     };
+    respond(reader.get_mut(), status, "", &answer)
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    header: &str,
+    answer: &Value,
+) -> std::io::Result<()> {
     let answer = answer.to_string();
     write!(
-        reader.get_mut(),
-        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        stream,
+        "HTTP/1.1 {status} X\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
         answer.len()
     )
+}
+
+/// Answers a request with a failure of [`broken`].
+fn fail(stream: &mut TcpStream, failure: &str) -> std::io::Result<()> {
+    if failure == "RATE_LIMITED" {
+        let error = json!({ "type": failure, "message": "API quota is spent" });
+        return respond(stream, "200", "", &json!({ "errors": [error] }));
+    }
+    let (status, header) = failure
+        .split_once(' ')
+        .map_or((failure, String::new()), |(status, header)| {
+            (status, format!("{header}\r\n"))
+        });
+    let answer = json!({ "message": "It\u{1b}[31m failed" });
+    respond(stream, status, &header, &answer)
 }
 
 /// Removed on drop.
@@ -497,6 +526,19 @@ impl Fixture {
         Ok(Self { root, url, log })
     }
 
+    /// The URL of the fake GitHub; with the file `unreachable` in the fixture
+    /// root one that refuses every connection.
+    fn api(&self) -> String {
+        if self.root.join("unreachable").exists() {
+            // The port is free again when the listener is dropped.
+            let address = TcpListener::bind("127.0.0.1:0").and_then(|free| free.local_addr());
+            if let Ok(address) = address {
+                return format!("http://{address}");
+            }
+        }
+        self.url.clone()
+    }
+
     /// `program` in the current directory of the fixture, without anything of
     /// the machine that could reach another store, account or repository.
     pub fn command(&self, program: &str) -> Command {
@@ -526,7 +568,7 @@ impl Fixture {
         command
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GH_TOKEN", TOKEN)
-            .env("PINAX_TEST_API", &self.url);
+            .env("PINAX_TEST_API", self.api());
         command
     }
 

@@ -67,4 +67,4 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 
 With `owner` (a name on the host of the server's repository), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`.
 
-The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.
+The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. When GitHub [cannot be reached](/refresh#when-github-cannot-be-reached) or the quota is spent, they answer from the copy with `"stale": true`, which is no error; `refresh` fails then. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.

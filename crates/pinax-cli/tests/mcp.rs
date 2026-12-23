@@ -687,6 +687,33 @@ fn a_refused_refresh_is_an_error_without_the_token() -> TestResult {
 }
 
 #[test]
+fn ready_answers_from_the_copy_with_stale_when_github_cannot_be_reached() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut online = Server::start(&fixture, &REPOSITORY, None)?;
+    let fresh = online.call("ready", &json!({}))?["structuredContent"].clone();
+    assert_eq!(fresh.get("stale"), None);
+
+    std::fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
+    std::fs::write(fixture.root.join("unreachable"), "")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    for arguments in [json!({}), json!({ "owner": "o" })] {
+        let result = server.call("ready", &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{result}");
+        let answer = &result["structuredContent"];
+        check(answer, &schema)?;
+        assert_eq!(answer["stale"], true, "{arguments}");
+        assert_eq!(answer["as_of"], fresh["as_of"], "{arguments}");
+        assert_eq!(answer["result"][0]["number"], 2, "{arguments}");
+        assert_eq!(answer["result"][1]["number"], 4, "{arguments}");
+    }
+
+    let refreshed = server.call("refresh", &json!({}))?;
+    assert_eq!(refreshed["isError"], true);
+    Ok(())
+}
+
+#[test]
 fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture
