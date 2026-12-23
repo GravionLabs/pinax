@@ -56,6 +56,81 @@ features:
     link: /refresh
 ---
 
+import { TabItem, Tabs } from '@astrojs/starlight/components';
+import HowItWorks from '../../components/HowItWorks.astro';
+
+## How it works
+
+<HowItWorks />
+
+An agent asks through the command line, the MCP server or `gh`, and pinax answers from a copy on your machine. When the copy is older than 30 seconds, pinax first asks GitHub what changed. Writes go straight to GitHub, never through the copy.
+
+## Pick your interface
+
+<Tabs>
+<TabItem label="CLI">
+
+```sh
+pinax ready
+```
+
+```text
+#107  open  [PBI] fix(search): plain words are searched, FTS5 syntax is an option
+#108  open  [PBI] feat(query): answer from the copy when GitHub cannot be reached
+#114  open  [PBI] feat(config): the kinds and hold labels of ready are settings
+…
+```
+
+Every query prints text, or one JSON object with `--json`. See [Commands](/commands).
+
+</TabItem>
+<TabItem label="MCP server">
+
+```sh
+claude mcp add pinax -- pinax mcp
+```
+
+The tool `blocked` answers:
+
+```json
+{"as_of":"2026-12-23T04:38:56Z","result":[{"blockers":[{"issue":"gravionlabs/pinax#107","state":"open"}],"issue":{"number":109, …}}, …]}
+```
+
+Setup for Codex, Copilot CLI and OpenCode: see [MCP server](/mcp).
+
+</TabItem>
+<TabItem label="gh wrapper">
+
+```sh
+pinax setup-wrapper
+gh issue view 118 --json number,title,state
+```
+
+```json
+{"number":118,"state":"OPEN","title":"[PBI] docs(site): how pinax works, with a diagram and examples"}
+```
+
+The output is that of `gh`, and this call did not reach GitHub. What the copy cannot answer exactly runs the real `gh`. See [gh wrapper](/gh-wrapper).
+
+</TabItem>
+<TabItem label="Report">
+
+```sh
+pinax report
+```
+
+```text
+2026-12-23 (UTC): 1932 calls: REST 719, GraphQL 1124, other 89; cache: hit 25, miss 218, pass 1496, mirror 94, revalidated 99
+estimated quota: REST core 595, GraphQL points 1030 (at least), search 0
+saved: 218 calls (cache hit 25, mirror 94, revalidated 99)
+…
+```
+
+It reads the log of the gh wrapper and asks GitHub nothing. See [Report](/report).
+
+</TabItem>
+</Tabs>
+
 ## Try it
 
 ```sh
