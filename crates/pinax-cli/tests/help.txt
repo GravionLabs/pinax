@@ -1,0 +1,309 @@
+$ pinax --help
+Local read mirror of GitHub issues
+
+Usage: pinax <COMMAND>
+       pinax --version
+
+Commands:
+  list            All issues, the most recently updated first
+  ready           Open PBIs and Bugs that nothing holds back
+  blocked         Open issues with an open or unknown blocker
+  show            One issue with body, links and comments
+  tree            An issue and its sub-issues
+  milestone       One milestone with its issues, or all milestones without a title
+  search          Issues whose title, body or comments match the words, the best first
+  prs             Pull requests, the most recently updated first
+  refresh         Bring the copy up to date now
+  status          Store path, age, last full resync and last quota cost
+  mcp             Serve the queries over MCP on stdio until stdin closes
+  init            Set up pinax for a repository: first sync, gh wrapper, MCP server
+  config          Read and change the configuration file
+  gh              Run `gh` through the wrapper
+  report          Who uses the quota on one UTC day
+  setup-wrapper   Place a gh wrapper
+  remove-wrapper  Delete the wrapper
+  wrapper-status  Say whether the wrapper is in use
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+  -V, --version  Print the version
+  -h, --help     Print help
+
+$ pinax list --help
+All issues, the most recently updated first
+
+Usage: pinax list [OPTIONS]
+
+Options:
+      --state <STATE>             [default: open] [possible values: open, closed, all]
+      --limit <N>                 At most this many, the most recently updated [default: all]
+      --status <NAME>             Only issues with this Project Status, in any case and any Project
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax ready --help
+Open PBIs and Bugs that nothing holds back
+
+Usage: pinax ready [OPTIONS]
+
+Options:
+      --labeled-ready             Only issues with the label `ready`
+      --milestone <TITLE>         Only issues of this milestone, found as by `milestone`
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+`ready-kinds` and `hold-labels` of the configuration file change what counts
+
+$ pinax blocked --help
+Open issues with an open or unknown blocker
+
+Usage: pinax blocked [OPTIONS]
+
+Options:
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax show --help
+One issue with body, links and comments
+
+Usage: pinax show [OPTIONS] <NR>
+
+Arguments:
+  <NR>  The number of the issue
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax tree --help
+An issue and its sub-issues
+
+Usage: pinax tree [OPTIONS] <NR>
+
+Arguments:
+  <NR>  The number of the issue
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax milestone --help
+One milestone with its issues, or all milestones without a title
+
+Usage: pinax milestone [OPTIONS] [TITLE]
+
+Arguments:
+  [TITLE]  The title, `M<n>` or the version of the milestone
+
+Options:
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax search --help
+Issues whose title, body or comments match the words, the best first
+
+Usage: pinax search [OPTIONS] <TERMS>...
+
+Arguments:
+  <TERMS>...  Plain words, all of which must occur
+
+Options:
+      --fts                       Read the terms as FTS5 query syntax: "phrases", OR, NOT, prefixes word*
+      --state <STATE>             [default: open] [possible values: open, closed, all]
+      --limit <N>                 At most this many, the best [default: 20]
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax prs --help
+Pull requests, the most recently updated first
+
+Usage: pinax prs [OPTIONS]
+
+Options:
+      --state <STATE>             [default: open] [possible values: open, closed, merged, all]
+      --limit <N>                 At most this many, the most recently updated [default: all]
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax refresh --help
+Bring the copy up to date now
+
+Usage: pinax refresh [OPTIONS]
+
+Options:
+      --full                      Read all issues again
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+  -h, --help                      Print help
+
+$ pinax status --help
+Store path, age, last full resync and last quota cost
+
+Usage: pinax status [OPTIONS]
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+  -h, --help                      Print help
+
+$ pinax mcp --help
+Serve the queries over MCP on stdio until stdin closes
+
+Usage: pinax mcp [OPTIONS]
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --account <NAME>            The `gh` account to use
+  -h, --help                      Print help
+
+$ pinax init --help
+Set up pinax for a repository: first sync, gh wrapper, MCP server
+
+Usage: pinax init [OPTIONS]
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --wrapper                   Install the gh wrapper without asking
+      --mcp                       Register the MCP server without asking
+  -g, --global                    Register the MCP server for the user, not for this project
+      --harness <NAME>            Register only with these harnesses [default: all found] [possible values: claude, codex, copilot, opencode]
+  -h, --help                      Print help
+
+$ pinax config --help
+Read and change the configuration file
+
+Usage: pinax config <COMMAND>
+
+Commands:
+  list   Every setting of the file
+  get    The value of one key
+  set    Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
+  unset  Remove one key
+  path   Where the file is
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+$ pinax config list --help
+Every setting of the file
+
+Usage: pinax config list [OPTIONS]
+
+Options:
+      --json  Print one JSON object
+  -h, --help  Print help
+
+$ pinax config get --help
+The value of one key
+
+Usage: pinax config get [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  The key of the setting
+
+Options:
+      --json  Print one JSON object
+  -h, --help  Print help
+
+$ pinax config set --help
+Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
+
+Usage: pinax config set [OPTIONS] <KEY> <VALUE>
+
+Arguments:
+  <KEY>    The key of the setting
+  <VALUE>  For `ready-kinds` and `hold-labels` names separated by commas, or an empty text for the empty list
+
+Options:
+      --json  Print one JSON object
+  -h, --help  Print help
+
+$ pinax config unset --help
+Remove one key
+
+Usage: pinax config unset [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  The key of the setting
+
+Options:
+      --json  Print one JSON object
+  -h, --help  Print help
+
+$ pinax config path --help
+Where the file is
+
+Usage: pinax config path [OPTIONS]
+
+Options:
+      --json  Print one JSON object
+  -h, --help  Print help
+
+$ pinax report --help
+Who uses the quota on one UTC day
+
+Usage: pinax report [OPTIONS]
+
+Options:
+      --day <YYYY-MM-DD>  The day in UTC [default: today]
+      --json              Print one JSON object
+  -h, --help              Print help
+
+$ pinax setup-wrapper --help
+Place a gh wrapper
+
+Usage: pinax setup-wrapper [OPTIONS]
+
+Options:
+      --dir <DIR>  The directory of the wrapper
+  -h, --help       Print help
+
+$ pinax remove-wrapper --help
+Delete the wrapper
+
+Usage: pinax remove-wrapper [OPTIONS]
+
+Options:
+      --dir <DIR>  The directory of the wrapper
+  -h, --help       Print help
+
+$ pinax wrapper-status --help
+Say whether the wrapper is in use
+
+Usage: pinax wrapper-status [OPTIONS]
+
+Options:
+      --dir <DIR>  The directory of the wrapper
+  -h, --help       Print help
+

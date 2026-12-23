@@ -210,6 +210,15 @@ fn ok(stdout: &str) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn help_arguments_of_gh_reach_gh() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.gh(&["--help"], &[])?;
+    sandbox.gh(&["help"], &[])?;
+    assert_eq!(sandbox.calls(), [["--help"], ["help"]]);
+    Ok(())
+}
+
+#[test]
 fn a_304_prints_the_stored_answer_and_logs_hit() -> Outcome {
     let sandbox = Sandbox::new()?;
     let args = ["api", "repos/o/r/milestones"];

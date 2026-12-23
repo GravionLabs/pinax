@@ -31,7 +31,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax report [--day <YYYY-MM-DD>]`](/report) | Who uses the quota on one UTC day (default: today) |
 | `pinax --version`, `-V` | `pinax <version>` |
 
-`pinax` without arguments prints the usage and exits 2. The mirror commands (`ready` to `config`) print their own help with `--help` or `-h`.
+`pinax --help`, `-h` and `help` list every command and exit 0. `pinax <command> --help` and `pinax help <command>` show the help of one command; everything after `pinax gh` goes to `gh` unchanged. `pinax` without arguments prints the list to stderr and exits 2, as do unknown commands and wrong arguments, with a hint.
 
 ## Common options
 
