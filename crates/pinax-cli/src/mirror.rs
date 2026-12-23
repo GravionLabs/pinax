@@ -1,5 +1,6 @@
 //! The command line: every command and its help, `gh` for the help only.
 
+use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
     Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
     Milestone, MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState,
-    PullRequestStateFilter, PullRequestsFilter, ReadyFilter, RefreshOptions, SearchFilter,
-    SearchHit, State, StateFilter, Status, TreeNode, query_of_words, report, wrapper,
+    PullRequestStateFilter, PullRequestsFilter, ReadyFilter, ReadyOrder, RefreshOptions,
+    SearchFilter, SearchHit, State, StateFilter, Status, TreeNode, query_of_words, report, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,12 +60,8 @@ enum Verb {
         after_help = "`ready-kinds` and `hold-labels` of the configuration file change what counts"
     )]
     Ready {
-        /// Only issues with the label `ready`
-        #[arg(long)]
-        labeled_ready: bool,
-        /// Only issues of this milestone, found as by `milestone`
-        #[arg(long, value_name = "TITLE")]
-        milestone: Option<String>,
+        #[command(flatten)]
+        options: ReadyOptions,
         #[command(flatten)]
         scope: Scope,
         #[command(flatten)]
@@ -203,6 +200,20 @@ enum Verb {
     },
 }
 
+/// What narrows and orders `ready`.
+#[derive(Args)]
+struct ReadyOptions {
+    /// Only issues with the label `ready`
+    #[arg(long)]
+    labeled_ready: bool,
+    /// Only issues of this milestone, found as by `milestone`
+    #[arg(long, value_name = "TITLE")]
+    milestone: Option<String>,
+    /// The order: by number, or what most open issues wait for first
+    #[arg(long, value_enum, default_value_t)]
+    sort: ReadySort,
+}
+
 /// The filters of `list` beside its state, Status and limit.
 #[derive(Args)]
 struct Narrow {
@@ -246,6 +257,24 @@ impl From<ListState> for StateFilter {
             ListState::Open => Self::Open,
             ListState::Closed => Self::Closed,
             ListState::All => Self::All,
+        }
+    }
+}
+
+/// The order of `ready`, on the command line and over MCP.
+#[derive(Clone, Copy, Default, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReadySort {
+    #[default]
+    Number,
+    Unblocks,
+}
+
+impl From<ReadySort> for ReadyOrder {
+    fn from(sort: ReadySort) -> Self {
+        match sort {
+            ReadySort::Number => Self::Number,
+            ReadySort::Unblocks => Self::Unblocks,
         }
     }
 }
@@ -584,30 +613,41 @@ fn asked<T>(
     Ok(answer)
 }
 
-/// What `ready` lists by the settings of the user, narrowed by its two options.
+/// What `ready` lists by the settings of the user, narrowed and ordered by its
+/// options.
 pub(crate) fn ready_filter(
     labeled_ready: bool,
     milestone: Option<String>,
+    sort: ReadySort,
 ) -> Result<ReadyFilter, Failure> {
     let configured = pinax::sync::configured_ready_filter(&Process)
         .map_err(|error| Failure::Error(error.to_string()))?;
     Ok(ReadyFilter {
         ready_label: labeled_ready,
         milestone,
+        order: sort.into(),
         ..configured
     })
 }
 
-/// `ready` with its two filters; an unknown milestone is an error.
-fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Result<String, Failure> {
-    let filter = ready_filter(labeled_ready, milestone)?;
+/// `ready` of one repository or of those of an owner.
+fn ready_command(query: &Query, scope: Scope, options: ReadyOptions) -> Result<String, Failure> {
+    let filter = ready_filter(options.labeled_ready, options.milestone, options.sort)?;
+    match scope.owner {
+        Some(owner) => ready_of(&owner, query, &filter),
+        None => ready(query, &filter),
+    }
+}
+
+/// `ready` with its filter; an unknown milestone is an error.
+fn ready(query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
     let answer = asked(query, "ready", |mirror| {
         if let Some(title) = &filter.milestone {
             found(mirror.milestone(title)?, || {
                 format!("no milestone {title:?}")
             })?;
         }
-        Ok(mirror.ready(&filter)?)
+        Ok(mirror.ready(filter)?)
     })?;
     render(query.target.json, &answer, || summaries(&answer.result))
 }
@@ -935,17 +975,16 @@ pub(crate) fn ready_across(
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
-    labeled_ready: bool,
-    milestone: Option<&str>,
+    filter: &ReadyFilter,
 ) -> Result<Across<Vec<InRepo<IssueSummary>>>, Failure> {
-    let filter = ready_filter(labeled_ready, milestone.map(str::to_owned))?;
+    let milestone = filter.milestone.as_deref();
     let gathered = gather(owner, account, max_age, (interface, "ready"), |mirror| {
         if let Some(title) = milestone
             && mirror.milestone(title)?.result.is_none()
         {
             return Ok(None);
         }
-        Ok(Some(mirror.ready(&filter)?))
+        Ok(Some(mirror.ready(filter)?))
     })?;
     if let Some(title) = milestone
         && gathered.parts.is_empty()
@@ -953,7 +992,14 @@ pub(crate) fn ready_across(
     {
         return Err(Failure::Error(format!("no milestone {title:?}")));
     }
-    Ok(gathered.into_answer(|parts| in_repo(parts, |repo, item| InRepo { repo, item })))
+    Ok(gathered.into_answer(|parts| {
+        let mut issues = in_repo(parts, |repo, item| InRepo { repo, item });
+        if filter.order == ReadyOrder::Unblocks {
+            // Stable: the same count and number stay by repository.
+            issues.sort_by_key(|issue| (Reverse(issue.item.unblocks), issue.item.number));
+        }
+        issues
+    }))
 }
 
 /// `blocked` over the repositories of an owner.
@@ -1094,10 +1140,11 @@ fn in_repo_summaries(issues: &[InRepo<IssueSummary>]) -> String {
         line(
             &mut text,
             &format!(
-                "{repo}#{}  {}  {}",
+                "{repo}#{}  {}  {}{}",
                 item.number,
                 state_name(Some(item.state)),
-                item.title
+                item.title,
+                unblocking(item.unblocks)
             ),
         );
         if !item.pull_requests.is_empty() {
@@ -1107,19 +1154,13 @@ fn in_repo_summaries(issues: &[InRepo<IssueSummary>]) -> String {
     text
 }
 
-fn ready_of(
-    owner: &Owner,
-    query: &Query,
-    labeled_ready: bool,
-    milestone: Option<&str>,
-) -> Result<String, Failure> {
+fn ready_of(owner: &Owner, query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
     let answer = ready_across(
         owner,
         query.account.account.as_deref(),
         query.max_age,
         Interface::Cli,
-        labeled_ready,
-        milestone,
+        filter,
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
@@ -1263,14 +1304,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
             },
         ),
         Verb::Ready {
-            labeled_ready,
-            milestone,
+            options,
             scope,
             query,
-        } => match scope.owner {
-            Some(owner) => ready_of(&owner, &query, labeled_ready, milestone.as_deref()),
-            None => ready(&query, labeled_ready, milestone),
-        },
+        } => ready_command(&query, scope, options),
         Verb::Blocked { scope, query } => match scope.owner {
             Some(owner) => blocked_of(&owner, &query),
             None => blocked(&query),
@@ -1476,12 +1513,21 @@ fn state_name(state: Option<State>) -> &'static str {
 fn summaries(issues: &[IssueSummary]) -> String {
     let mut text = String::new();
     for issue in issues {
-        summary(&mut text, issue.number, issue.state, &issue.title);
+        let title = format!("{}{}", issue.title, unblocking(issue.unblocks));
+        summary(&mut text, issue.number, issue.state, &title);
         if !issue.pull_requests.is_empty() {
             line(&mut text, &format!("    {}", closing(&issue.pull_requests)));
         }
     }
     text
+}
+
+/// The end of the line of an issue that others wait for.
+fn unblocking(count: Option<usize>) -> String {
+    match count {
+        Some(count) if count > 0 => format!("  (unblocks {count})"),
+        _ => String::new(),
+    }
 }
 
 /// `closed by: #12 (draft), #14`.

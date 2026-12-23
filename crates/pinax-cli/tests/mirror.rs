@@ -150,6 +150,132 @@ fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     Ok(())
 }
 
+/// Issue 4 blocks 3, which blocks 1; issue 2 blocks nothing.
+fn with_a_chain() -> Result<Fixture, Box<dyn Error>> {
+    with_blockers(&json!({
+        "1": { "blockedBy": [3] },
+        "3": { "blockedBy": [4] },
+    }))
+}
+
+fn with_blockers(changed: &Value) -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("changed.json"), changed.to_string())?;
+    Ok(fixture)
+}
+
+/// The number and `unblocks` of each issue of an answer.
+fn unblocks(answer: &Value) -> Vec<(u64, Option<u64>)> {
+    answer["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| Some((issue["number"].as_u64()?, issue["unblocks"].as_u64())))
+        .collect()
+}
+
+#[test]
+fn ready_sorted_by_unblocks_lists_first_what_most_issues_wait_for() -> TestResult {
+    let fixture = with_a_chain()?;
+
+    let sorted = fixture.json("ready", &["ready", "--sort", "unblocks"])?;
+    assert_eq!(unblocks(&sorted), [(4, Some(2)), (2, Some(0))]);
+    let text = fixture.text(&["ready", "--sort", "unblocks", "--repo", "o/r"])?;
+    assert_eq!(
+        text,
+        "#4  open  [PBI] four  (unblocks 2)\n#2  open  [PBI] two\n    closed by: #10, #11 (draft)\n"
+    );
+
+    for args in [&["ready"][..], &["ready", "--sort", "number"]] {
+        assert_eq!(
+            unblocks(&fixture.json("ready", args)?),
+            [(2, None), (4, None)],
+            "{args:?}"
+        );
+        assert_eq!(
+            fixture.text(&[args, &["--repo", "o/r"]].concat())?,
+            "#2  open  [PBI] two\n    closed by: #10, #11 (draft)\n#4  open  [PBI] four\n",
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unblocks_counts_each_open_issue_once_and_ends_at_a_cycle() -> TestResult {
+    for (changed, expected, case) in [
+        (
+            json!({ "1": { "blockedBy": [3, 4] }, "3": { "blockedBy": [4] } }),
+            2,
+            "two paths",
+        ),
+        (
+            json!({ "3": { "blockedBy": [4] }, "5": { "blockedBy": [4] },
+                    "1": { "blockedBy": [5] } }),
+            1,
+            "a closed issue neither counts nor leads on",
+        ),
+        (
+            json!({ "1": { "blockedBy": [3, 4] }, "3": { "blockedBy": [1] } }),
+            2,
+            "a cycle",
+        ),
+    ] {
+        let fixture = with_blockers(&changed)?;
+        let sorted = fixture.json("ready", &["ready", "--sort", "unblocks"])?;
+        assert_eq!(
+            unblocks(&sorted),
+            [(4, Some(expected)), (2, Some(0))],
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ready_sorted_by_unblocks_takes_the_label_milestone_and_owner() -> TestResult {
+    let fixture = with_a_chain()?;
+    let sorted = |args: &[&str]| {
+        let args = [&["ready", "--sort", "unblocks"][..], args].concat();
+        Ok::<_, Box<dyn Error>>(unblocks(&fixture.json("ready", &args)?))
+    };
+
+    assert_eq!(sorted(&["--labeled-ready"])?, [(2, Some(0))]);
+    assert_eq!(
+        sorted(&["--milestone", "M2"])?,
+        [(4, Some(2))],
+        "those that wait are of another milestone"
+    );
+
+    fixture.text(&["refresh", "--repo", "o/r2"])?;
+    let args = ["ready", "--owner", "o", "--sort", "unblocks"];
+    let across = owner_json(&fixture, "ready", &args)?;
+    // The issues of `r2` wait for those of `r`, which does not count for `r2`.
+    let expected: Vec<(String, u64)> = [("o/r", 4), ("o/r", 2), ("o/r2", 2), ("o/r2", 4)]
+        .map(|(repo, number)| (repo.to_owned(), number))
+        .into();
+    assert_eq!(pairs(&across), expected);
+    assert_eq!(
+        unblocks(&across),
+        [(4, Some(2)), (2, Some(0)), (2, Some(0)), (4, Some(0))]
+    );
+    let text = fixture.text(&args)?;
+    assert!(
+        text.starts_with("o/r#4  open  [PBI] four  (unblocks 2)\no/r#2  open  [PBI] two\n"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ready_with_an_unknown_order_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    let out = fixture.pinax(&["ready", "--sort", "size", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    Ok(())
+}
+
 #[test]
 fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     let fixture = Fixture::new()?;

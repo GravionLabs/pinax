@@ -12,8 +12,8 @@ pub mod wrapper;
 
 pub use query::{
     Answer, Blocked, Blocker, ClosingPullRequest, IssueDetail, IssueSummary, IssuesFilter,
-    ListedIssue, Milestone, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, SearchFilter,
-    SearchHit, StateFilter, TreeNode, query_of_words,
+    ListedIssue, Milestone, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, ReadyOrder,
+    SearchFilter, SearchHit, StateFilter, TreeNode, query_of_words,
 };
 pub use status::{LoggedCost, Status};
 pub use store::{
