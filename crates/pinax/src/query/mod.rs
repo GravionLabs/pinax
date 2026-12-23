@@ -26,15 +26,16 @@ use crate::store::{
 };
 use crate::sync::rfc3339;
 
-/// Labels that hold an issue back, as in the deliver loop.
-const HOLD_LABELS: [&str; 4] = [
+/// The kinds `ready` lists by default, as the deliver loop does.
+const READY_KINDS: [&str; 2] = ["pbi", "bug"];
+/// Labels that hold an issue back by default, as in the deliver loop.
+const HOLD_LABELS: [&str; 5] = [
     "needs-decision",
     "needs-refinement",
     "interactive",
     "release-test",
+    "decision:*",
 ];
-/// Any label `decision:<type>` holds an issue back, in any case.
-const DECISION_PREFIX: &str = "decision:";
 const READY_LABEL: &str = "ready";
 
 /// An answer and the age of the data it is based on.
@@ -76,14 +77,34 @@ impl From<&Issue> for IssueSummary {
     }
 }
 
-/// What narrows [`Mirror::ready`].
-#[derive(Debug, Clone, Default)]
+/// What [`Mirror::ready`] lists. The default is the rules of the deliver loop;
+/// [`crate::sync::configured_ready_filter`] has those of the user.
+#[derive(Debug, Clone)]
 pub struct ReadyFilter {
     /// Only issues with the label `ready`.
     pub ready_label: bool,
     /// Only issues of this milestone, and those below its open Features. The
     /// title is found as by [`Mirror::milestone`].
     pub milestone: Option<String>,
+    /// Only issues of these kinds: the title starts with `[<kind>]` or a label
+    /// has the name, in any case. Empty: every issue without an open sub-issue,
+    /// since a parent is done through its children; one of unknown state counts
+    /// as open.
+    pub kinds: Vec<String>,
+    /// An issue with one of these labels, in any case, is left out; a `*` at
+    /// the end matches any rest. Empty: no label holds an issue back.
+    pub hold_labels: Vec<String>,
+}
+
+impl Default for ReadyFilter {
+    fn default() -> Self {
+        Self {
+            ready_label: false,
+            milestone: None,
+            kinds: READY_KINDS.map(str::to_owned).into(),
+            hold_labels: HOLD_LABELS.map(str::to_owned).into(),
+        }
+    }
 }
 
 /// Which issues [`Mirror::issues`] lists by their state.
@@ -331,10 +352,11 @@ impl Mirror {
         Ok(stores.answer(detail))
     }
 
-    /// The open PBIs and Bugs without a hold label and without a blocker that
-    /// holds, by number. A blocker holds until it is closed as completed: one
-    /// closed as not planned or as a duplicate still holds, as in the deliver
-    /// loop. The ready mark and `Requires:` lines are not checked.
+    /// The open issues of the kinds of `filter` (PBIs and Bugs by default)
+    /// without a hold label and without a blocker that holds, by number. A
+    /// blocker holds until it is closed as completed: one closed as not planned
+    /// or as a duplicate still holds, as in the deliver loop. The ready mark and
+    /// `Requires:` lines are not checked.
     ///
     /// # Errors
     ///
@@ -348,8 +370,9 @@ impl Mirror {
             .values()
             .filter(|issue| {
                 issue.state == State::Open
-                    && (is_kind(issue, "pbi") || is_kind(issue, "bug"))
-                    && !is_held(issue)
+                    && (filter.kinds.is_empty()
+                        || filter.kinds.iter().any(|kind| is_kind(issue, kind)))
+                    && !is_held(issue, &filter.hold_labels)
                     && (!filter.ready_label || has_ready_label(issue))
                     && in_milestone
                         .as_ref()
@@ -359,6 +382,16 @@ impl Mirror {
             .collect();
         let mut ready = Vec::new();
         'candidates: for issue in &candidates {
+            if filter.kinds.is_empty() {
+                for child in &issue.sub_issues {
+                    if stores
+                        .state(child)?
+                        .is_none_or(|known| known.state == State::Open)
+                    {
+                        continue 'candidates;
+                    }
+                }
+            }
             for blocker in &issue.blocked_by {
                 if !stores
                     .state(blocker)?
@@ -731,19 +764,24 @@ fn has_status(issue: &Issue, lowercase: &str) -> bool {
 
 /// Whether the title or a label names the kind, as in the deliver loop.
 fn is_kind(issue: &Issue, kind: &str) -> bool {
+    let kind = kind.to_lowercase();
     issue
         .level()
-        .is_some_and(|level| level.eq_ignore_ascii_case(kind))
-        || issue
-            .labels
-            .iter()
-            .any(|label| label.eq_ignore_ascii_case(kind))
+        .into_iter()
+        .chain(issue.labels.iter().map(String::as_str))
+        .any(|name| name.to_lowercase() == kind)
 }
 
-fn is_held(issue: &Issue) -> bool {
+/// Whether a label of `issue` is one of `hold_labels`, where a `*` at the end
+/// matches any rest.
+fn is_held(issue: &Issue, hold_labels: &[String]) -> bool {
     issue.labels.iter().any(|label| {
-        HOLD_LABELS.contains(&label.as_str())
-            || label.to_ascii_lowercase().starts_with(DECISION_PREFIX)
+        let label = label.to_lowercase();
+        hold_labels.iter().any(|held| {
+            let held = held.to_lowercase();
+            held.strip_suffix('*')
+                .map_or(label == held, |prefix| label.starts_with(prefix))
+        })
     })
 }
 

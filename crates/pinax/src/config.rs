@@ -6,17 +6,19 @@ use std::str::FromStr;
 use std::{fmt, fs, io, process};
 
 use serde::Serialize;
-use toml_edit::{Document, DocumentMut, Item, Table, TableLike, value};
+use toml_edit::{Array, Document, DocumentMut, Item, Table, TableLike, value};
 
 const MAX_AGE: &str = "max-age";
 const PROJECT_STATUS: &str = "project-status";
+const READY_KINDS: &str = "ready-kinds";
+const HOLD_LABELS: &str = "hold-labels";
 const ACCOUNTS: &str = "accounts";
 
 /// Why the configuration cannot be read or changed.
 #[derive(Debug)]
 pub enum Error {
-    /// Not `max-age`, `project-status`, `accounts.<host>` or
-    /// `accounts.<host>/<owner>`.
+    /// Not `max-age`, `project-status`, `ready-kinds`, `hold-labels`,
+    /// `accounts.<host>` or `accounts.<host>/<owner>`.
     UnknownKey(String),
     /// A value the key cannot have.
     InvalidValue { key: String, reason: &'static str },
@@ -29,8 +31,8 @@ impl fmt::Display for Error {
         match self {
             Self::UnknownKey(key) => write!(
                 f,
-                "unknown key {key:?}: use max-age, project-status, accounts.<host> or \
-                 accounts.<host>/<owner>"
+                "unknown key {key:?}: use max-age, project-status, ready-kinds, hold-labels, \
+                 accounts.<host> or accounts.<host>/<owner>"
             ),
             Self::InvalidValue { key, reason } => write!(f, "invalid value for {key}: {reason}"),
             Self::File { path, reason } => {
@@ -49,6 +51,10 @@ pub enum Key {
     MaxAge,
     /// Whether a refresh reads the Project Status of issues.
     ProjectStatus,
+    /// The kinds of issues `ready` lists; every kind when empty.
+    ReadyKinds,
+    /// The labels that hold an issue back from `ready`.
+    HoldLabels,
     /// The `gh` account of a host, or of one owner on it.
     Account { host: String, owner: Option<String> },
 }
@@ -59,6 +65,8 @@ impl Key {
         match self {
             Self::MaxAge => MAX_AGE.to_owned(),
             Self::ProjectStatus => PROJECT_STATUS.to_owned(),
+            Self::ReadyKinds => READY_KINDS.to_owned(),
+            Self::HoldLabels => HOLD_LABELS.to_owned(),
             Self::Account { host, owner: None } => host.clone(),
             Self::Account {
                 host,
@@ -72,11 +80,12 @@ impl FromStr for Key {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Error> {
-        if text == MAX_AGE {
-            return Ok(Self::MaxAge);
-        }
-        if text == PROJECT_STATUS {
-            return Ok(Self::ProjectStatus);
+        match text {
+            MAX_AGE => return Ok(Self::MaxAge),
+            PROJECT_STATUS => return Ok(Self::ProjectStatus),
+            READY_KINDS => return Ok(Self::ReadyKinds),
+            HOLD_LABELS => return Ok(Self::HoldLabels),
+            _ => {}
         }
         let unknown = || Error::UnknownKey(text.to_owned());
         let name = text.strip_prefix("accounts.").ok_or_else(unknown)?;
@@ -103,9 +112,8 @@ impl FromStr for Key {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MaxAge => f.write_str(MAX_AGE),
-            Self::ProjectStatus => f.write_str(PROJECT_STATUS),
             Self::Account { .. } => write!(f, "{ACCOUNTS}.{}", self.entry()),
+            _ => f.write_str(&self.entry()),
         }
     }
 }
@@ -116,6 +124,7 @@ impl fmt::Display for Key {
 pub enum Setting {
     Seconds(u64),
     Switch(bool),
+    Names(Vec<String>),
     Account(String),
 }
 
@@ -141,6 +150,17 @@ impl Setting {
                 .parse()
                 .map(Self::Switch)
                 .map_err(|_| invalid("expected true or false")),
+            Key::ReadyKinds | Key::HoldLabels => {
+                if text.is_empty() {
+                    return Ok(Self::Names(Vec::new()));
+                }
+                let names: Vec<String> =
+                    text.split(',').map(|name| name.trim().to_owned()).collect();
+                if !names.iter().all(|name| is_name(name)) {
+                    return Err(invalid("expected names separated by commas"));
+                }
+                Ok(Self::Names(names))
+            }
             Key::Account { .. } => {
                 if text.is_empty() || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     return Err(invalid("expected the name of a gh account"));
@@ -155,6 +175,7 @@ impl Setting {
             // `parse` and `read` keep the number within an integer of TOML.
             Self::Seconds(seconds) => value(i64::try_from(*seconds).unwrap_or(i64::MAX)),
             Self::Switch(on) => value(*on),
+            Self::Names(names) => value(names.iter().map(String::as_str).collect::<Array>()),
             Self::Account(name) => value(name.as_str()),
         }
     }
@@ -165,9 +186,15 @@ impl fmt::Display for Setting {
         match self {
             Self::Seconds(seconds) => seconds.fmt(f),
             Self::Switch(on) => on.fmt(f),
+            Self::Names(names) => f.write_str(&names.join(",")),
             Self::Account(name) => f.write_str(name),
         }
     }
+}
+
+/// Whether `name` can be the name of a kind or a label.
+fn is_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
 }
 
 /// The configuration file and its text.
@@ -218,8 +245,8 @@ impl Config {
             .transpose()
     }
 
-    /// Every setting of the file that pinax knows: `max-age`, `project-status`, then the
-    /// accounts.
+    /// Every setting of the file that pinax knows: `max-age`, `project-status`,
+    /// `ready-kinds`, `hold-labels`, then the accounts.
     ///
     /// # Errors
     ///
@@ -227,7 +254,12 @@ impl Config {
     pub fn list(&self) -> Result<Vec<(Key, Setting)>, Error> {
         let document = self.document()?;
         let mut all = Vec::new();
-        for key in [Key::MaxAge, Key::ProjectStatus] {
+        for key in [
+            Key::MaxAge,
+            Key::ProjectStatus,
+            Key::ReadyKinds,
+            Key::HoldLabels,
+        ] {
             if let Some(setting) = self.get(&key)? {
                 all.push((key, setting));
             }
@@ -367,7 +399,7 @@ impl Config {
             document = DocumentMut::new();
         }
         match key {
-            Key::MaxAge | Key::ProjectStatus => {
+            Key::MaxAge | Key::ProjectStatus | Key::ReadyKinds | Key::HoldLabels => {
                 document.insert(&key.entry(), setting.item());
             }
             Key::Account { .. } => {
@@ -397,7 +429,9 @@ impl Config {
         key: &Key,
     ) -> Result<Option<&'a dyn TableLike>, Error> {
         match key {
-            Key::MaxAge | Key::ProjectStatus => Ok(Some(document.as_table())),
+            Key::MaxAge | Key::ProjectStatus | Key::ReadyKinds | Key::HoldLabels => {
+                Ok(Some(document.as_table()))
+            }
             Key::Account { .. } => document
                 .get(ACCOUNTS)
                 .map(|item| {
@@ -419,6 +453,17 @@ impl Config {
                 .as_bool()
                 .map(Setting::Switch)
                 .ok_or_else(|| self.error("project-status is not true or false".to_owned())),
+            Key::ReadyKinds | Key::HoldLabels => item
+                .as_array()
+                .and_then(|names| {
+                    names
+                        .iter()
+                        .map(|name| name.as_str().filter(|name| is_name(name)))
+                        .map(|name| name.map(str::to_owned))
+                        .collect()
+                })
+                .map(Setting::Names)
+                .ok_or_else(|| self.error(format!("{key} is not a list of names"))),
             Key::Account { .. } => item
                 .as_str()
                 .filter(|name| !name.is_empty())
@@ -514,6 +559,28 @@ other = true
     }
 
     #[test]
+    fn a_list_over_several_lines_is_replaced_and_removed_as_a_whole() -> Result {
+        let list = "[\n  \"wip\",\n  \"blocked:*\",\n]";
+        let text = format!("# mine\nhold-labels = {list} # held\nmax-age = 5\n");
+        let mut file = config(&text);
+        assert_eq!(
+            file.get(&Key::HoldLabels)?,
+            Some(Setting::Names(vec![
+                "wip".to_owned(),
+                "blocked:*".to_owned()
+            ]))
+        );
+
+        set(&mut file, "hold-labels", "a, b c")?;
+        assert_eq!(file.text, text.replace(list, "[\"a\", \"b c\"]"));
+
+        let mut file = config(&text);
+        assert!(file.unset(&Key::HoldLabels)?);
+        assert_eq!(file.text, "# mine\nmax-age = 5\n");
+        Ok(())
+    }
+
+    #[test]
     fn an_inline_table_keeps_its_other_entries() -> Result {
         let mut file = config("accounts = { \"a.example\" = \"x\", \"b.example\" = \"y\" }\n");
 
@@ -558,6 +625,9 @@ other = true
         for text in ["", "1", "yes", "True"] {
             assert!(Setting::parse(&Key::ProjectStatus, text).is_err(), "{text}");
         }
+        for text in [",", "bug,", "bug,,task", " ", "a\nb"] {
+            assert!(Setting::parse(&Key::ReadyKinds, text).is_err(), "{text:?}");
+        }
         for text in ["", "-1", "1.5", "soon", "9223372036854775808"] {
             assert!(Setting::parse(&Key::MaxAge, text).is_err(), "{text}");
         }
@@ -582,6 +652,14 @@ other = true
                 .get(&Key::ProjectStatus)
                 .is_err()
         );
+        for value in ["1", "\"bug\"", "[1]", "[\"bug\", 1]", "[\"\"]", "{}"] {
+            assert!(
+                config(&format!("ready-kinds = {value}"))
+                    .get(&Key::ReadyKinds)
+                    .is_err(),
+                "{value}"
+            );
+        }
         assert!(config("accounts = 1").list().is_err());
     }
 }

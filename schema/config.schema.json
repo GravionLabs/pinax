@@ -18,12 +18,13 @@
         "properties": {
           "key": {
             "type": "string",
-            "description": "max-age, project-status, accounts.<host> or accounts.<host>/<owner>"
+            "description": "max-age, project-status, ready-kinds, hold-labels, accounts.<host> or accounts.<host>/<owner>"
           },
           "value": {
-            "description": "Seconds for max-age, true or false for project-status, else an account name; null after `unset`.",
-            "type": ["integer", "boolean", "string", "null"],
-            "minimum": 0
+            "description": "Seconds for max-age, true or false for project-status, a list of names for ready-kinds and hold-labels, else an account name; null after `unset`.",
+            "type": ["integer", "boolean", "array", "string", "null"],
+            "minimum": 0,
+            "items": { "type": "string" }
           }
         }
       }

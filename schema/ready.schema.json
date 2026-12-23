@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/ready.schema.json",
   "title": "pinax ready --json",
-  "description": "Open PBIs and Bugs that nothing holds back, by number.",
+  "description": "Open issues that nothing holds back, by number: PBIs and Bugs unless ready-kinds of the configuration file names other kinds.",
   "type": "object",
   "required": [
     "as_of",
