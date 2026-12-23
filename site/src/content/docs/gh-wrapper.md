@@ -36,7 +36,18 @@ First the copy is refreshed when it is older than `max-age`, as the [queries](/c
 - `assignees`: answered for at most one assignee, as the copy does not keep the order GitHub lists them in
 - `author`: answered for a user or a bot, not for a mannequin or a deleted account
 
-Any other field (such as `comments`), flag (`--web`, `--comments`, `--template`), an issue the copy does not have, a failed refresh or a failed `jq` filter runs the real `gh`. The log line of an answered call has the cache result `mirror`.
+Comments are [read live](#issue-comments-read-live). Any other field (such as `parent`), flag (`--web`, `--template`), an issue the copy does not have, a failed refresh or a failed `jq` filter runs the real `gh`. The log line of an answered call has the cache result `mirror`.
+
+## Issue comments read live
+
+`gh issue view <n> --comments` and `gh issue view <n> --json …,comments` are read with `gh api repos/<owner>/<repo>/issues/<n>/comments` through the [`ETag` cache](#cache). GitHub confirms every answer, so a new, edited or deleted comment is seen although the copy is young. Unchanged comments (`304`) cost no quota, changed or new ones cost one REST request instead of a GraphQL point. The output is that of `gh` byte for byte.
+
+- `--comments` takes only `-R` beside. It prints the raw form `gh` prints without a terminal and needs no copy. For the number of a pull request `gh` runs, which prints an error in this form.
+- `--json comments` takes `--jq` (`jq` must be on `PATH`) and `-R` beside, and needs no copy. A second read, `gh api user`, tells `viewerDidAuthor`; it is cached the same way.
+- Further fields in `--json` come [from the mirror](#issue-view-from-the-mirror) under its conditions, so they need a copy.
+- A hidden comment, a comment with a reaction, an author that is neither a user nor a bot named `<name>[bot]`, and an issue with 100 comments or more run `gh`. So do any other field or flag, a terminal, `GITHUB_QUOTA_CACHE=off` and a failed read.
+
+The log line of an answered call has the cache result `hit` (every read a `304`) or `miss`.
 
 ## Issue list from the mirror
 
@@ -109,8 +120,8 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `tty` | the output goes to a terminal |
 | `no-json` | it has no `--json` |
 | `no-store:<owner>/<repo>` | the repository has no copy |
-| `field:<name>` | the copy does not serve this field, the first such one, and the call was not [read live](#pull-request-read-live) |
-| `flag:<name>` | this flag, or its value, is not supported, the first such one |
+| `field:<name>` | the copy does not serve this field, the first such one, and the call was not read live ([pull request](#pull-request-read-live), [comments](#issue-comments-read-live)) |
+| `flag:<name>` | this flag, or its value, is not supported, the first such one, and the call was not read live |
 | `missing` | the issue or pull request is not in the copy |
 | `detail` | the copy lacks a detail `gh` prints |
 | `refresh` | the refresh of the copy failed |

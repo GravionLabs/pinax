@@ -230,6 +230,11 @@ pub(super) fn is_read(args: &[OsString]) -> bool {
     )
 }
 
+/// Whether the store holds this field of an issue.
+pub(super) fn holds(field: &str) -> bool {
+    FIELDS.contains(&field)
+}
+
 /// The error of the first field the copy does not serve.
 fn served(fields: &[&str], known: &[&str]) -> Result<(), Reason> {
     match fields.iter().find(|field| !known.contains(field)) {
@@ -246,11 +251,14 @@ fn parse<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     match args {
         ["pr", ..] => parse_pull(args, &PULL_FIELDS),
         ["repo", ..] => parse_repository(args).ok_or(Reason::Other),
-        _ => parse_issue(args),
+        _ => parse_issue(args, holds),
     }
 }
 
-fn parse_issue<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
+pub(super) fn parse_issue<'a>(
+    args: &[&'a str],
+    known: impl Fn(&str) -> bool,
+) -> Result<Call<'a>, Reason> {
     let ["issue", command @ ("view" | "list"), rest @ ..] = args else {
         return Err(Reason::Other);
     };
@@ -321,7 +329,9 @@ fn parse_issue<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
         .ok_or_else(unsupported)?;
     }
     let fields: Vec<&str> = fields.ok_or(Reason::NoJson)?.split(',').collect();
-    served(&fields, &FIELDS)?;
+    if let Some(field) = fields.iter().find(|field| !known(field)) {
+        return Err(Reason::field(field));
+    }
     let target = if view {
         Target::View(number.ok_or(Reason::Other)?)
     } else {
@@ -572,15 +582,7 @@ pub(super) fn answer(
         _ => stale::repository(call.repo),
     }
     .ok_or(Reason::Other)?;
-    let root = store::state_directory().map_err(|_| Reason::Other)?;
-    if !Mirror::exists_in(&root, &host, &owner, &repo) {
-        return Err(Reason::no_store(&owner, &repo));
-    }
-    let mut mirror = Mirror::open_in(&root, &host, &owner, &repo).map_err(|_| Reason::Other)?;
-    let environment = Through { environment, gh };
-    mirror
-        .refresh_by_age_in(&environment, None, None)
-        .map_err(|_| Reason::Refresh)?;
+    let mirror = refreshed(gh, environment, (&host, &owner, &repo))?;
     let wants_url = call.fields.contains(&"url");
     let json = match call.target {
         Target::Repository(_) => {
@@ -606,18 +608,8 @@ pub(super) fn answer(
             format!("[{}]\n", objects.join(","))
         }
         Target::View(number) => {
-            let issue = mirror
-                .issue(number)
-                .map_err(|_| Reason::Other)?
-                .ok_or(Reason::Missing)?;
-            let url = if wants_url {
-                let milestones = mirror.milestones().map_err(|_| Reason::Other)?.result;
-                let url = issue_url(&milestones, &host, &owner, &repo, number);
-                Some(url.ok_or(Reason::Detail)?)
-            } else {
-                None
-            };
-            render(&issue, &call.fields, url.as_deref()).ok_or(Reason::Detail)?
+            let repository = (host.as_str(), owner.as_str(), repo.as_str());
+            join(&members_of(&mirror, repository, number, &call.fields)?) + "\n"
         }
         Target::List(list) => {
             let snapshot = mirror.snapshot().map_err(|_| Reason::Other)?;
@@ -641,6 +633,55 @@ pub(super) fn answer(
         Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()).ok_or(Reason::Other),
         None => Ok(json.into_bytes()),
     }
+}
+
+/// The copy of a repository, refreshed by `max-age`.
+fn refreshed(
+    gh: &Gh,
+    environment: &dyn Environment,
+    (host, owner, repo): (&str, &str, &str),
+) -> Result<Mirror, Reason> {
+    let root = store::state_directory().map_err(|_| Reason::Other)?;
+    if !Mirror::exists_in(&root, host, owner, repo) {
+        return Err(Reason::no_store(owner, repo));
+    }
+    let mut mirror = Mirror::open_in(&root, host, owner, repo).map_err(|_| Reason::Other)?;
+    mirror
+        .refresh_by_age_in(&Through { environment, gh }, None, None)
+        .map_err(|_| Reason::Refresh)?;
+    Ok(mirror)
+}
+
+/// The fields of an issue as JSON values, from the refreshed copy.
+pub(super) fn issue_members<'a>(
+    gh: &Gh,
+    environment: &dyn Environment,
+    repository: (&str, &str, &str),
+    number: u64,
+    fields: &[&'a str],
+) -> Result<BTreeMap<&'a str, String>, Reason> {
+    let mirror = refreshed(gh, environment, repository)?;
+    members_of(&mirror, repository, number, fields)
+}
+
+fn members_of<'a>(
+    mirror: &Mirror,
+    (host, owner, repo): (&str, &str, &str),
+    number: u64,
+    fields: &[&'a str],
+) -> Result<BTreeMap<&'a str, String>, Reason> {
+    let issue = mirror
+        .issue(number)
+        .map_err(|_| Reason::Other)?
+        .ok_or(Reason::Missing)?;
+    let url = if fields.contains(&"url") {
+        let milestones = mirror.milestones().map_err(|_| Reason::Other)?.result;
+        let url = issue_url(&milestones, host, owner, repo, number);
+        Some(url.ok_or(Reason::Detail)?)
+    } else {
+        None
+    };
+    render_members(&issue, fields, url.as_deref()).ok_or(Reason::Detail)
 }
 
 /// Why [`find_pull`] found none: there is none, or `gh` has to choose.
@@ -709,15 +750,27 @@ fn issue_url(
     })
 }
 
-/// The JSON `gh issue view --json <fields>` prints for the issue: compact, the
-/// keys of the top level sorted, then a new line. `None` when the store lacks a
-/// detail of a field.
-fn render(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
-    Some(render_object(issue, fields, url)? + "\n")
+/// The JSON object `gh issue view --json <fields>` prints for the issue, without
+/// the new line. `None` when the store lacks a detail of a field.
+fn render_object(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
+    Some(join(&render_members(issue, fields, url)?))
 }
 
-/// The object of [`render`] without the new line.
-fn render_object(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
+/// An object with the keys sorted, as `gh` prints the top level.
+pub(super) fn join(members: &BTreeMap<&str, String>) -> String {
+    let members: Vec<String> = members
+        .iter()
+        .map(|(field, value)| format!("{}:{value}", string(field)))
+        .collect();
+    format!("{{{}}}", members.join(","))
+}
+
+/// The fields of [`render_object`] with their JSON values.
+fn render_members<'a>(
+    issue: &Issue,
+    fields: &[&'a str],
+    url: Option<&str>,
+) -> Option<BTreeMap<&'a str, String>> {
     let mut values = BTreeMap::new();
     for &field in fields {
         let value = match field {
@@ -746,11 +799,7 @@ fn render_object(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<St
         };
         values.insert(field, value);
     }
-    let members: Vec<String> = values
-        .iter()
-        .map(|(field, value)| format!("{}:{value}", string(field)))
-        .collect();
-    Some(format!("{{{}}}", members.join(",")))
+    Some(values)
 }
 
 /// The issues `gh issue list` prints for the call: by creation, the newest
@@ -1042,7 +1091,7 @@ pub(super) fn string(text: &str) -> String {
 }
 
 /// An object with its keys in the order given.
-fn object(members: &[(&str, String)]) -> String {
+pub(super) fn object(members: &[(&str, String)]) -> String {
     let members: Vec<String> = members
         .iter()
         .map(|(name, value)| format!("{}:{value}", string(name)))
@@ -1212,6 +1261,11 @@ fn last_packed_integer(bytes: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `gh issue view` prints, with the new line.
+    fn rendered(issue: &Issue, fields: &[&str], url: Option<&str>) -> Option<String> {
+        Some(render_object(issue, fields, url)? + "\n")
+    }
     use crate::store::{IssueMilestone, Label};
 
     #[test]
@@ -1674,7 +1728,7 @@ mod tests {
         let fields = FIELDS.to_vec();
         let url = Some("https://github.com/O/R/issues/7");
         assert_eq!(
-            render(&issue(), &fields, url).as_deref(),
+            rendered(&issue(), &fields, url).as_deref(),
             Some(concat!(
                 r#"{"assignees":[{"id":"U_kgDOB2EpqA","login":"hubot","name":"Hu Bot","databaseId":123808168}],"#,
                 r#""author":{"id":"MDQ6VXNlcjUwNDczNjU=","is_bot":false,"login":"octocat","name":""},"#,
@@ -1721,7 +1775,7 @@ mod tests {
             "author",
         ];
         assert_eq!(
-            render(&open, &fields, None).as_deref(),
+            rendered(&open, &fields, None).as_deref(),
             Some(concat!(
                 r#"{"assignees":[],"author":{"is_bot":true,"login":"app/renovate"},"#,
                 r#""closed":false,"closedAt":null,"labels":[],"milestone":null,"#,
@@ -1758,7 +1812,7 @@ mod tests {
         for (field, lack) in lacks {
             let mut lacking = issue();
             lack(&mut lacking);
-            assert_eq!(render(&lacking, &[field], None), None, "{field}");
+            assert_eq!(rendered(&lacking, &[field], None), None, "{field}");
         }
     }
 

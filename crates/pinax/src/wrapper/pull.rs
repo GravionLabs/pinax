@@ -63,7 +63,7 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<cache::Answer> {
 }
 
 /// A name that is one segment of a route.
-fn is_name(name: &str) -> bool {
+pub(super) fn is_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && name
             .bytes()

@@ -382,6 +382,19 @@ fn a_miss_of_pr_view_is_a_rest_request() -> TestResult {
 }
 
 #[test]
+fn a_miss_of_issue_view_is_a_rest_request() -> TestResult {
+    let state = State::new("live-comments")?;
+    let time = format!("{DAY}T07:00:00Z");
+    let log = line(&time, "/w/a", "claude", "-", "issue view", "miss");
+    fs::write(state.calls(DAY), log)?;
+    assert_eq!(
+        state.json(DAY)?["calls"]["quota"],
+        json!({"rest_requests": 1, "graphql_points": 0, "search_requests": 0})
+    );
+    Ok(())
+}
+
+#[test]
 fn a_revalidated_call_costs_nothing_and_is_saved() -> TestResult {
     let state = State::new("revalidated")?;
     let log = [
