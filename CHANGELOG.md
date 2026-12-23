@@ -5,10 +5,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.20.1] — 2026-12-23
+
+### Bug Fixes
+- **site**: An address with a trailing slash leads to its page (#159) (#160)
+- **release**: The Homebrew formula has no redundant version (#158) (#161)
+
+
 ## [0.20.0] — 2026-12-23
 
 ### Bug Fixes
 - **search**: Plain words are searched, FTS5 syntax is an option (#107) (#147)
+
+
+### Documentation
+- Update CHANGELOG.md for v0.20.0 [skip ci]
 
 
 ### Features
