@@ -1,42 +1,43 @@
-//! `refresh`, `status` and the queries on the command line.
+//! The command line: every command and its help, `gh` for the help only.
 
-use std::ffi::{OsStr, OsString};
+use std::cmp::Reverse;
+use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::SystemTime;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
-    Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
-    Milestone, MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState,
-    PullRequestStateFilter, PullRequestsFilter, ReadyFilter, RefreshOptions, SearchFilter,
-    SearchHit, State, StateFilter, Status, TreeNode,
+    Answer, Blocked, Blocker, Graph, GraphFilter, Interface, IssueDetail, IssueSummary,
+    IssuesFilter, ListedIssue, Milestone, MilestoneInfo, Mirror, Outcome, PullRequest,
+    PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, ReadyOrder,
+    RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode, query_of_words,
+    report, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{config, init, mcp};
+use crate::{config, init, mcp, since};
 
-const COMMANDS: [&str; 13] = [
-    "list",
-    "ready",
-    "blocked",
-    "show",
-    "tree",
-    "milestone",
-    "search",
-    "prs",
-    "refresh",
-    "status",
-    "mcp",
-    "init",
-    "config",
-];
-
+// clap is built without color, and without wrapping the help is the same text
+// on every system.
 #[derive(Parser)]
-#[command(name = "pinax", about = "Local read mirror of GitHub issues")]
+#[command(
+    name = "pinax",
+    about = "Local read mirror of GitHub issues",
+    override_usage = "pinax <COMMAND>\n       pinax --version",
+    term_width = 0,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Print the version
+    #[arg(short = 'V', long)]
+    version: bool,
     #[command(subcommand)]
-    command: Verb,
+    command: Option<Verb>,
 }
 
 #[derive(Subcommand)]
@@ -52,16 +53,17 @@ enum Verb {
         #[arg(long, value_name = "NAME")]
         status: Option<String>,
         #[command(flatten)]
+        narrow: Narrow,
+        #[command(flatten)]
         query: Query,
     },
     /// Open PBIs and Bugs that nothing holds back
+    #[command(
+        after_help = "`ready-kinds` and `hold-labels` of the configuration file change what counts"
+    )]
     Ready {
-        /// Only issues with the label `ready`
-        #[arg(long)]
-        labeled_ready: bool,
-        /// Only issues of this milestone, found as by `milestone`
-        #[arg(long, value_name = "TITLE")]
-        milestone: Option<String>,
+        #[command(flatten)]
+        options: ReadyOptions,
         #[command(flatten)]
         scope: Scope,
         #[command(flatten)]
@@ -76,18 +78,23 @@ enum Verb {
     },
     /// One issue with body, links and comments
     Show {
+        /// The number of the issue
         nr: u64,
         #[command(flatten)]
         query: Query,
     },
     /// An issue and its sub-issues
     Tree {
+        /// The number of the issue
         nr: u64,
         #[command(flatten)]
         query: Query,
     },
+    /// Which open issue blocks which, as a Mermaid flowchart
+    Graph(GraphOptions),
     /// One milestone with its issues, or all milestones without a title
     Milestone {
+        /// The title, `M<n>` or the version of the milestone
         title: Option<String>,
         #[command(flatten)]
         scope: Scope,
@@ -96,9 +103,12 @@ enum Verb {
     },
     /// Issues whose title, body or comments match the words, the best first
     Search {
-        /// FTS5 query syntax: words, "phrases", OR, NOT, prefixes word*
+        /// Plain words, all of which must occur
         #[arg(required = true, value_name = "TERMS")]
         terms: Vec<String>,
+        /// Read the terms as FTS5 query syntax: "phrases", OR, NOT, prefixes word*
+        #[arg(long)]
+        fts: bool,
         #[arg(long, value_enum, default_value_t)]
         state: ListState,
         /// At most this many, the best
@@ -161,6 +171,98 @@ enum Verb {
         #[command(subcommand)]
         action: config::Action,
     },
+    /// Run `gh` through the wrapper
+    #[command(disable_help_flag = true)]
+    Gh {
+        /// Everything after `pinax gh` goes to `gh` unchanged
+        #[arg(
+            value_name = "GH_ARGUMENT",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+    /// Who uses the quota on one UTC day
+    Report {
+        /// The day in UTC [default: today]
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        day: Option<String>,
+        /// Print one JSON object
+        #[arg(long, overrides_with = "json")]
+        json: bool,
+    },
+    /// Place a gh wrapper
+    SetupWrapper(WrapperDirectory),
+    /// Delete the wrapper
+    RemoveWrapper(WrapperDirectory),
+    /// Say whether the wrapper is in use
+    WrapperStatus(WrapperDirectory),
+    /// Print the completion script of a shell
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+}
+
+/// What narrows and orders `ready`.
+#[derive(Args)]
+struct ReadyOptions {
+    /// Only issues with the label `ready`
+    #[arg(long)]
+    labeled_ready: bool,
+    /// Only issues of this milestone, found as by `milestone`
+    #[arg(long, value_name = "TITLE")]
+    milestone: Option<String>,
+    /// The order: by number, or what most open issues wait for first
+    #[arg(long, value_enum, default_value_t)]
+    sort: ReadySort,
+}
+
+/// What `graph` draws and reads; it has no `--json`.
+#[derive(Args)]
+struct GraphOptions {
+    /// Only what blocks the issues of this milestone, taken as by `ready`
+    #[arg(long, value_name = "TITLE")]
+    milestone: Option<String>,
+    /// Only what blocks the issues below this one
+    #[arg(long, value_name = "NR")]
+    parent: Option<u64>,
+    /// Default: the git remote `origin` of the current directory
+    #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
+    repo: Option<Repository>,
+    #[command(flatten)]
+    account: Account,
+    /// Refresh first when the copy is older, in seconds [default: `max-age`
+    /// of the configuration file, else 30]
+    #[arg(long, value_name = "S")]
+    max_age: Option<u64>,
+}
+
+/// The filters of `list` beside its state, Status and limit.
+#[derive(Args)]
+struct Narrow {
+    /// Only issues with this label, in any case; repeat for all of several
+    #[arg(long = "label", value_name = "NAME")]
+    labels: Vec<String>,
+    /// Only issues that have this milestone, found as by `milestone`
+    #[arg(long, value_name = "TITLE")]
+    milestone: Option<String>,
+    /// Only issues assigned to this login, in any case
+    #[arg(long, value_name = "LOGIN")]
+    assignee: Option<String>,
+    /// Only the direct sub-issues of this issue
+    #[arg(long, value_name = "NR")]
+    parent: Option<u64>,
+    /// Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
+    #[arg(long, value_name = "TIME", value_parser = since::parse)]
+    updated_since: Option<SystemTime>,
+}
+
+#[derive(Args)]
+struct WrapperDirectory {
+    /// The directory of the wrapper
+    #[arg(long, value_name = "DIR", allow_hyphen_values = true)]
+    dir: Option<OsString>,
 }
 
 /// Which issues `list` shows by their state, on the command line and over MCP.
@@ -179,6 +281,24 @@ impl From<ListState> for StateFilter {
             ListState::Open => Self::Open,
             ListState::Closed => Self::Closed,
             ListState::All => Self::All,
+        }
+    }
+}
+
+/// The order of `ready`, on the command line and over MCP.
+#[derive(Clone, Copy, Default, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReadySort {
+    #[default]
+    Number,
+    Unblocks,
+}
+
+impl From<ReadySort> for ReadyOrder {
+    fn from(sort: ReadySort) -> Self {
+        match sort {
+            ReadySort::Number => Self::Number,
+            ReadySort::Unblocks => Self::Unblocks,
         }
     }
 }
@@ -435,11 +555,7 @@ fn test_api(url: &str) -> Option<Api> {
     })
 }
 
-pub(crate) fn is_command(argument: &OsStr) -> bool {
-    COMMANDS.iter().any(|command| argument == *command)
-}
-
-/// Runs one of [`COMMANDS`]; `args` are without the program name.
+/// Parses and runs a command line; `args` are without the program name.
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let program = OsString::from("pinax");
     let cli = match Cli::try_parse_from(std::iter::once(&program).chain(args)) {
@@ -450,7 +566,14 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
         }
     };
-    match answer(cli.command) {
+    if cli.version {
+        return crate::print(Ok(format!("pinax {}\n", env!("CARGO_PKG_VERSION"))));
+    }
+    let Some(command) = cli.command else {
+        eprint!("{}", Cli::command().render_help());
+        return ExitCode::from(2);
+    };
+    match answer(command) {
         Ok(text) => crate::print(Ok(text)),
         Err(Failure::Usage(reason)) => {
             eprintln!("pinax: {reason}");
@@ -484,49 +607,141 @@ pub(crate) fn refresh(
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
-/// The store, refreshed first when it is older than `--max-age`.
+/// The store a query reads.
+pub(crate) struct Current {
+    pub(crate) mirror: Mirror,
+    /// Its refresh failed because GitHub could not answer.
+    pub(crate) stale: bool,
+}
+
+/// The answer to a query of one repository, as `--json` prints it.
+#[derive(Debug, Serialize)]
+struct Answered<T> {
+    as_of: Option<String>,
+    /// See [`Current::stale`].
+    #[serde(skip_serializing_if = "is_false")]
+    stale: bool,
+    result: T,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// The store, refreshed first when it is older than `--max-age`. During an
+/// outage of GitHub it is the copy as it is, when there is one, and stderr says
+/// so; `repo` names the repository there, for a query over many.
 pub(crate) fn current(
     mut mirror: Mirror,
     account: Option<String>,
     max_age: Option<u64>,
-) -> Result<Mirror, Failure> {
-    mirror
-        .refresh_by_age_in(&Process, account, max_age)
-        .map_err(|error| Failure::Error(error.to_string()))?;
-    Ok(mirror)
+    repo: Option<&str>,
+) -> Result<Current, Failure> {
+    let Err(error) = mirror.refresh_by_age_in(&Process, account, max_age) else {
+        return Ok(Current {
+            mirror,
+            stale: false,
+        });
+    };
+    if error.is_outage() {
+        let status = mirror.status()?;
+        if let (Some(time), Some(seconds)) = (status.last_refresh, status.age_seconds) {
+            let mut text = String::from("pinax: ");
+            if let Some(repo) = repo {
+                text.push_str(repo);
+                text.push_str(": ");
+            }
+            let age = age(seconds);
+            line(
+                &mut text,
+                &format!("answered from the copy of {time} ({age} old): {error}"),
+            );
+            // The MCP server goes on when nobody reads its stderr.
+            let _ = std::io::stderr().write_all(text.as_bytes());
+            return Ok(Current {
+                mirror,
+                stale: true,
+            });
+        }
+    }
+    Err(Failure::Error(error.to_string()))
+}
+
+/// `12 min`, in the largest unit that has at least two of it.
+fn age(seconds: u64) -> String {
+    let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86_400);
+    if days > 1 {
+        format!("{days} d")
+    } else if hours > 1 {
+        format!("{hours} h")
+    } else if minutes > 1 {
+        format!("{minutes} min")
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 /// The store of a query, up to date.
-fn of(query: &Query) -> Result<Mirror, Failure> {
+fn of(query: &Query) -> Result<Current, Failure> {
     let mirror = open(query.target.repo.as_ref())?;
-    current(mirror, query.account.account.clone(), query.max_age)
+    current(mirror, query.account.account.clone(), query.max_age, None)
 }
 
 /// What `ask` reads from the store of a query; an answer is logged as `name`.
 fn asked<T>(
     query: &Query,
     name: &str,
-    ask: impl FnOnce(&Mirror) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let mirror = of(query)?;
-    let answer = ask(&mirror)?;
+    ask: impl FnOnce(&Mirror) -> Result<Answer<T>, Failure>,
+) -> Result<Answered<T>, Failure> {
+    let Current { mirror, stale } = of(query)?;
+    let Answer { as_of, result } = ask(&mirror)?;
     mirror.log_query(Interface::Cli, name);
-    Ok(answer)
+    Ok(Answered {
+        as_of,
+        stale,
+        result,
+    })
 }
 
-/// `ready` with its two filters; an unknown milestone is an error.
-fn ready(query: &Query, labeled_ready: bool, milestone: Option<String>) -> Result<String, Failure> {
+/// What `ready` lists by the settings of the user, narrowed and ordered by its
+/// options.
+pub(crate) fn ready_filter(
+    labeled_ready: bool,
+    milestone: Option<String>,
+    sort: ReadySort,
+) -> Result<ReadyFilter, Failure> {
+    let configured = pinax::sync::configured_ready_filter(&Process)
+        .map_err(|error| Failure::Error(error.to_string()))?;
+    Ok(ReadyFilter {
+        ready_label: labeled_ready,
+        milestone,
+        order: sort.into(),
+        ..configured
+    })
+}
+
+/// `ready` of one repository or of those of an owner.
+fn ready_command(query: &Query, scope: Scope, options: ReadyOptions) -> Result<String, Failure> {
+    let filter = ready_filter(options.labeled_ready, options.milestone, options.sort)?;
+    match scope.owner {
+        Some(owner) => ready_of(&owner, query, &filter),
+        None => ready(query, &filter),
+    }
+}
+
+/// `ready` with its filter; an unknown milestone is an error.
+fn ready(query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
     let answer = asked(query, "ready", |mirror| {
-        if let Some(title) = &milestone {
+        if let Some(title) = &filter.milestone {
             found(mirror.milestone(title)?, || {
                 format!("no milestone {title:?}")
             })?;
         }
-        let filter = ReadyFilter {
-            ready_label: labeled_ready,
-            milestone,
-        };
-        Ok(mirror.ready(&filter)?)
+        Ok(mirror.ready(filter)?)
     })?;
     render(query.target.json, &answer, || summaries(&answer.result))
 }
@@ -587,9 +802,28 @@ fn milestones(query: &Query) -> Result<String, Failure> {
     })
 }
 
+/// The answer of `list` and of the MCP tool; an unknown milestone or parent is
+/// an error.
+pub(crate) fn issues(
+    mirror: &Mirror,
+    filter: &IssuesFilter,
+) -> Result<Answer<Vec<ListedIssue>>, Failure> {
+    if let Some(title) = &filter.milestone {
+        found(mirror.milestone(title)?, || {
+            format!("no milestone {title:?}")
+        })?;
+    }
+    if let Some(nr) = filter.parent
+        && mirror.issue(nr)?.is_none()
+    {
+        return Err(Failure::Error(format!("no issue #{nr}")));
+    }
+    Ok(mirror.issues(filter)?)
+}
+
 /// `list` with its filter.
 fn list(query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
-    let answer = asked(query, "list", |mirror| Ok(mirror.issues(filter)?))?;
+    let answer = asked(query, "list", |mirror| issues(mirror, filter))?;
     render(query.target.json, &answer, || listed(&answer.result))
 }
 
@@ -630,10 +864,13 @@ fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<St
     })
 }
 
-/// The answer of `search` and of the MCP tool; an invalid query is a usage error.
+/// The answer of `search` and of the MCP tool: `terms` are plain words, or with
+/// `fts` a query in FTS5 syntax. An invalid query and one without a word are
+/// usage errors.
 pub(crate) fn search(
     mirror: &Mirror,
     terms: &str,
+    fts: bool,
     state: ListState,
     limit: usize,
 ) -> Result<Answer<Vec<SearchHit>>, Failure> {
@@ -641,7 +878,12 @@ pub(crate) fn search(
         state: state.into(),
         limit: Some(limit),
     };
-    mirror.search(terms, &filter).map_err(|error| match error {
+    let query = if fts {
+        terms.to_owned()
+    } else {
+        query_of_words(terms).ok_or_else(|| Failure::Usage("no word to search for".to_owned()))?
+    };
+    mirror.search(&query, &filter).map_err(|error| match error {
         pinax::Error::InvalidQuery(_) => Failure::Usage(error.to_string()),
         error => error.into(),
     })
@@ -651,11 +893,12 @@ pub(crate) fn search(
 fn search_command(
     query: &Query,
     terms: &[String],
+    fts: bool,
     state: ListState,
     limit: usize,
 ) -> Result<String, Failure> {
     let answer = asked(query, "search", |mirror| {
-        search(mirror, &terms.join(" "), state, limit)
+        search(mirror, &terms.join(" "), fts, state, limit)
     })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
@@ -733,6 +976,9 @@ pub(crate) struct MilestoneAcross {
 #[derive(Debug, Serialize)]
 pub(crate) struct Across<T> {
     as_of: Option<String>,
+    /// Whether [`Current::stale`] holds for at least one repository.
+    #[serde(skip_serializing_if = "is_false")]
+    stale: bool,
     result: T,
     /// The repositories that did not answer, by name.
     failed: Vec<Failed>,
@@ -742,6 +988,7 @@ pub(crate) struct Across<T> {
 struct Gathered<T> {
     parts: Vec<(String, T)>,
     as_of: Option<String>,
+    stale: bool,
     failed: Vec<Failed>,
 }
 
@@ -749,6 +996,7 @@ impl<T> Gathered<T> {
     fn into_answer<R>(self, merge: impl FnOnce(Vec<(String, T)>) -> R) -> Across<R> {
         Across {
             as_of: self.as_of,
+            stale: self.stale,
             result: merge(self.parts),
             failed: self.failed,
         }
@@ -774,13 +1022,17 @@ fn gather<T>(
     }
     let (mut parts, mut failed) = (Vec::new(), Vec::new());
     let mut as_ofs = Vec::new();
+    let mut any_stale = false;
     for mirror in mirrors {
         let repo = mirror.full_name();
-        let answered = current(mirror, account.map(str::to_owned), max_age).and_then(|mirror| {
-            let answer = ask(&mirror)?;
+        let account = account.map(str::to_owned);
+        let answered = current(mirror, account, max_age, Some(&repo)).and_then(|current| {
+            let answer = ask(&current.mirror)?;
             if answer.is_some() {
-                mirror.log_query(interface, name);
+                current.mirror.log_query(interface, name);
             }
+            // Also without an answer: the copy may lack what was added since.
+            any_stale |= current.stale;
             Ok(answer)
         });
         match answered {
@@ -803,6 +1055,7 @@ fn gather<T>(
     Ok(Gathered {
         parts,
         as_of: as_of.flatten(),
+        stale: any_stale,
         failed,
     })
 }
@@ -826,20 +1079,16 @@ pub(crate) fn ready_across(
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
-    labeled_ready: bool,
-    milestone: Option<&str>,
+    filter: &ReadyFilter,
 ) -> Result<Across<Vec<InRepo<IssueSummary>>>, Failure> {
-    let filter = ReadyFilter {
-        ready_label: labeled_ready,
-        milestone: milestone.map(str::to_owned),
-    };
+    let milestone = filter.milestone.as_deref();
     let gathered = gather(owner, account, max_age, (interface, "ready"), |mirror| {
         if let Some(title) = milestone
             && mirror.milestone(title)?.result.is_none()
         {
             return Ok(None);
         }
-        Ok(Some(mirror.ready(&filter)?))
+        Ok(Some(mirror.ready(filter)?))
     })?;
     if let Some(title) = milestone
         && gathered.parts.is_empty()
@@ -847,7 +1096,14 @@ pub(crate) fn ready_across(
     {
         return Err(Failure::Error(format!("no milestone {title:?}")));
     }
-    Ok(gathered.into_answer(|parts| in_repo(parts, |repo, item| InRepo { repo, item })))
+    Ok(gathered.into_answer(|parts| {
+        let mut issues = in_repo(parts, |repo, item| InRepo { repo, item });
+        if filter.order == ReadyOrder::Unblocks {
+            // Stable: the same count and number stay by repository.
+            issues.sort_by_key(|issue| (Reverse(issue.item.unblocks), issue.item.number));
+        }
+        issues
+    }))
 }
 
 /// `blocked` over the repositories of an owner.
@@ -934,6 +1190,7 @@ pub(crate) fn milestone_across(
     match merged {
         Some(result) => Ok(Across {
             as_of: answer.as_of,
+            stale: answer.stale,
             result,
             failed: answer.failed,
         }),
@@ -988,10 +1245,11 @@ fn in_repo_summaries(issues: &[InRepo<IssueSummary>]) -> String {
         line(
             &mut text,
             &format!(
-                "{repo}#{}  {}  {}",
+                "{repo}#{}  {}  {}{}",
                 item.number,
                 state_name(Some(item.state)),
-                item.title
+                item.title,
+                unblocking(item.unblocks)
             ),
         );
         if !item.pull_requests.is_empty() {
@@ -1001,19 +1259,13 @@ fn in_repo_summaries(issues: &[InRepo<IssueSummary>]) -> String {
     text
 }
 
-fn ready_of(
-    owner: &Owner,
-    query: &Query,
-    labeled_ready: bool,
-    milestone: Option<&str>,
-) -> Result<String, Failure> {
+fn ready_of(owner: &Owner, query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
     let answer = ready_across(
         owner,
         query.account.account.as_deref(),
         query.max_age,
         Interface::Cli,
-        labeled_ready,
-        milestone,
+        filter,
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
@@ -1116,6 +1368,104 @@ fn milestones_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
     })
 }
 
+/// `graph`; without a dependency it says so on standard error and prints
+/// nothing. An unknown milestone or parent is an error.
+fn graph(options: GraphOptions) -> Result<String, Failure> {
+    let GraphOptions {
+        milestone,
+        parent,
+        repo,
+        account,
+        max_age,
+    } = options;
+    let mirror = current(open(repo.as_ref())?, account.account, max_age, None)?.mirror;
+    if let Some(title) = &milestone {
+        found(mirror.milestone(title)?, || {
+            format!("no milestone {title:?}")
+        })?;
+    }
+    if let Some(nr) = parent
+        && mirror.issue(nr)?.is_none()
+    {
+        return Err(Failure::Error(format!("no issue #{nr}")));
+    }
+    let filter = GraphFilter {
+        milestone,
+        parent,
+        ready: ready_filter(false, None, ReadySort::Number)?,
+    };
+    let graph = mirror.graph(&filter)?.result;
+    mirror.log_query(Interface::Cli, "graph");
+    if graph.edges.is_empty() {
+        eprintln!("pinax: no dependencies between open issues");
+        return Ok(String::new());
+    }
+    Ok(flowchart(&graph))
+}
+
+/// `graph` as a Mermaid flowchart. A node is `i<number>`, one of another
+/// repository `x<index>`: no text of an issue is part of an id.
+fn flowchart(graph: &Graph) -> String {
+    let ids: Vec<String> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| match node.repo {
+            None => format!("i{}", node.number),
+            Some(_) => format!("x{index}"),
+        })
+        .collect();
+    let mut text = String::from("flowchart LR\n");
+    for (node, id) in graph.nodes.iter().zip(&ids) {
+        let mut name = format!("{}#{}", node.repo.as_deref().unwrap_or(""), node.number);
+        if let Some(title) = &node.title {
+            name = format!("{name} {title}");
+        }
+        line(&mut text, &format!("    {id}[\"{}\"]", label(&name)));
+    }
+    for edge in &graph.edges {
+        let (from, to) = (&ids[edge.blocker], &ids[edge.blocked]);
+        line(&mut text, &format!("    {from} --> {to}"));
+    }
+    let ready: Vec<&str> = graph
+        .nodes
+        .iter()
+        .zip(&ids)
+        .filter(|(node, _)| node.ready)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    if !ready.is_empty() {
+        // A fill with its own text color reads on a light and on a dark page.
+        line(
+            &mut text,
+            "    classDef ready fill:#1a7f37,stroke:#4ac26b,color:#ffffff",
+        );
+        line(&mut text, &format!("    class {} ready", ready.join(",")));
+    }
+    text
+}
+
+/// `text` for a label between quotes. What Mermaid reads inside one is written
+/// as an entity code: the quote, HTML, other entity codes, Markdown, math,
+/// icons (`fa:`) and `%%{…}%%` directives, which count anywhere in a diagram.
+fn label(text: &str) -> String {
+    let mut label = String::new();
+    for c in text.chars() {
+        match c {
+            '"' => label.push_str("#quot;"),
+            '<' => label.push_str("#lt;"),
+            '>' => label.push_str("#gt;"),
+            '#' | '&' | '`' | '%' | '$' | ':' | '\\' => {
+                // Writing to a String cannot fail.
+                let _ = write!(label, "#{};", u32::from(c));
+            }
+            c if c.is_control() || c.is_whitespace() => label.push(' '),
+            c => label.push(c),
+        }
+    }
+    label
+}
+
 fn show(query: &Query, nr: u64) -> Result<String, Failure> {
     let answer = asked(query, "show", |mirror| {
         found(mirror.show(nr)?, || format!("no issue #{nr}"))
@@ -1141,30 +1491,33 @@ fn answer(command: Verb) -> Result<String, Failure> {
             state,
             limit,
             status,
+            narrow,
             query,
         } => list(
             &query,
             &IssuesFilter {
                 state: state.into(),
                 status,
+                labels: narrow.labels,
+                milestone: narrow.milestone,
+                assignee: narrow.assignee,
+                parent: narrow.parent,
+                updated_since: narrow.updated_since,
                 limit,
             },
         ),
         Verb::Ready {
-            labeled_ready,
-            milestone,
+            options,
             scope,
             query,
-        } => match scope.owner {
-            Some(owner) => ready_of(&owner, &query, labeled_ready, milestone.as_deref()),
-            None => ready(&query, labeled_ready, milestone),
-        },
+        } => ready_command(&query, scope, options),
         Verb::Blocked { scope, query } => match scope.owner {
             Some(owner) => blocked_of(&owner, &query),
             None => blocked(&query),
         },
         Verb::Show { nr, query } => show(&query, nr),
         Verb::Tree { nr, query } => tree(&query, nr),
+        Verb::Graph(options) => graph(options),
         Verb::Milestone {
             title,
             scope,
@@ -1176,10 +1529,11 @@ fn answer(command: Verb) -> Result<String, Failure> {
         },
         Verb::Search {
             terms,
+            fts,
             state,
             limit,
             query,
-        } => search_command(&query, &terms, state, limit),
+        } => search_command(&query, &terms, fts, state, limit),
         Verb::Prs {
             state,
             limit,
@@ -1212,25 +1566,75 @@ fn answer(command: Verb) -> Result<String, Failure> {
             mcp,
             global,
             harness,
-        } => {
-            let options = init::Options {
-                repository: match target.repo {
-                    Some(repository) => repository,
-                    None => Repository::of_origin()
-                        .map_err(|reason| Failure::Usage(reason.to_owned()))?,
-                },
-                account: account.account,
-                wrapper,
-                mcp,
-                global,
-                harnesses: harness,
-                json: target.json,
-            };
-            let done = init::run(&options)?;
-            render(target.json, &done, || done.to_string())
-        }
+        } => init_command(target, |repository, json| init::Options {
+            repository,
+            account: account.account,
+            wrapper,
+            mcp,
+            global,
+            harnesses: harness,
+            json,
+        }),
         Verb::Config { action } => config::run(action),
+        Verb::Gh { args } => crate::run_gh(&args),
+        Verb::Report { day, json } => report_of(day.as_deref(), json),
+        Verb::SetupWrapper(at) => wrapper_of(at, wrapper::setup),
+        Verb::RemoveWrapper(at) => wrapper_of(at, wrapper::remove),
+        Verb::WrapperStatus(at) => wrapper_of(at, |directory| Ok(wrapper::status(directory))),
+        Verb::Completions { shell } => completions(shell),
     }
+}
+
+/// The completion script of `shell`, of the commands of [`Cli`].
+fn completions(shell: Shell) -> Result<String, Failure> {
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "pinax", &mut script);
+    String::from_utf8(script).map_err(|error| Failure::Error(error.to_string()))
+}
+
+/// `init`, for the repository of `--repo` or of `origin`.
+fn init_command(
+    target: Target,
+    options: impl FnOnce(Repository, bool) -> init::Options,
+) -> Result<String, Failure> {
+    let repository = match target.repo {
+        Some(repository) => repository,
+        None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned()))?,
+    };
+    let done = init::run(&options(repository, target.json))?;
+    render(target.json, &done, || done.to_string())
+}
+
+/// `report`; a day that is no date is a usage error.
+fn report_of(day: Option<&str>, json: bool) -> Result<String, Failure> {
+    let report = report::report(day).map_err(|error| match error {
+        report::Error::NotADate(_) => Failure::Usage(error.to_string()),
+        report::Error::Io(_) => Failure::Error(error.to_string()),
+    })?;
+    if json {
+        report
+            .to_json()
+            .map(|json| json + "\n")
+            .map_err(|error| Failure::Error(std::io::Error::from(error).to_string()))
+    } else {
+        Ok(report.to_string())
+    }
+}
+
+/// One of the wrapper commands, on the directory of `--dir` or the default one.
+fn wrapper_of<R: std::fmt::Display>(
+    at: WrapperDirectory,
+    action: impl FnOnce(&Path) -> Result<R, String>,
+) -> Result<String, Failure> {
+    let directory: Option<PathBuf> = match at.dir {
+        Some(directory) => std::path::absolute(directory).ok(),
+        None => wrapper::default_directory(),
+    };
+    let directory = directory.ok_or_else(|| {
+        Failure::Error("no directory for the wrapper: name one with --dir".to_owned())
+    })?;
+    let report = action(&directory).map_err(Failure::Error)?;
+    Ok(format!("{report}\n"))
 }
 
 /// What `refresh --json` prints.
@@ -1313,12 +1717,21 @@ fn state_name(state: Option<State>) -> &'static str {
 fn summaries(issues: &[IssueSummary]) -> String {
     let mut text = String::new();
     for issue in issues {
-        summary(&mut text, issue.number, issue.state, &issue.title);
+        let title = format!("{}{}", issue.title, unblocking(issue.unblocks));
+        summary(&mut text, issue.number, issue.state, &title);
         if !issue.pull_requests.is_empty() {
             line(&mut text, &format!("    {}", closing(&issue.pull_requests)));
         }
     }
     text
+}
+
+/// The end of the line of an issue that others wait for.
+fn unblocking(count: Option<usize>) -> String {
+    match count {
+        Some(count) if count > 0 => format!("  (unblocks {count})"),
+        _ => String::new(),
+    }
 }
 
 /// `closed by: #12 (draft), #14`.

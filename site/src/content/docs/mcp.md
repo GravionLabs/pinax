@@ -55,16 +55,16 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 
 | Tool | Arguments | Answer |
 | --- | --- | --- |
-| `list` | `state` (`open`, `closed` or `all`; default `open`), `limit` (optional) | as the command with `--json` and the same options |
-| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional) | as the command with `--json` and the same options |
+| `list` | `state` (`open`, `closed` or `all`; default `open`), `limit`, `labels` (array), `milestone`, `assignee`, `parent`, `updated_since` (all optional) | as the command with `--json` and the same options; `labels` is `--label` once per name |
+| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional), `sort` (`number` or `unblocks`, optional) | as the command with `--json` and the same options |
 | `blocked` | `owner` (optional) | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
 | `milestone` | `title` (optional), `owner` (optional) | as the command with `--json`; all milestones without `title` |
-| `search` | `query` (FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20) | as `pinax search <query>` with `--json` and the same options |
+| `search` | `query` (plain words), `fts` (boolean, default `false`: `query` is FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20) | as `pinax search <query>` with `--json` and the same options |
 | `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional) | as `pinax prs` with `--json` and the same options |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | | as the command with `--json`, plus `as_of` |
 
 With `owner` (a name on the host of the server's repository), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`.
 
-The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.
+The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. When GitHub [cannot be reached](/refresh#when-github-cannot-be-reached) or the quota is spent, they answer from the copy with `"stale": true`, which is no error; `refresh` fails then. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.

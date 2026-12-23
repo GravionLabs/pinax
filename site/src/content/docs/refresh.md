@@ -9,9 +9,27 @@ GitHub is the only source of truth; pinax never writes through its copy. There i
 
 A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is: it reads the marked issues and pull requests, or everything when the whole repository is marked. A marked number the copy does not know is asked for as an issue and as a pull request.
 
-`pinax refresh` always asks GitHub. When the refresh of a query fails, the query answers nothing.
+`pinax refresh` always asks GitHub, and fails when GitHub does.
 
 When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
+
+## When GitHub cannot be reached
+
+When the refresh of a query fails because of an outage, the query answers from the copy as of its last refresh and exits 0. An outage is:
+
+- no connection to GitHub, also one that is not established after 5 seconds,
+- a server error (HTTP 5xx),
+- a spent quota (HTTP 403 or 429 for the rate limit, GraphQL `RATE_LIMITED`).
+
+Such an answer is always marked. The JSON has `"stale": true` beside `as_of` (the field is left out otherwise), and stderr says why and how old the copy is; the text on stdout is the same as ever:
+
+```text
+pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
+```
+
+The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
+
+Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
 
 ## What a refresh reads
 

@@ -18,10 +18,11 @@ The [gh wrapper](/gh-wrapper) does not use these rules: there `gh` chooses the a
 
 ## Configuration file
 
-The file is optional: `${XDG_CONFIG_HOME:-~/.config}/pinax/config.toml`, on Windows `%APPDATA%\pinax\config.toml`. It names the account per host or owner, where a `<host>/<owner>` key wins over a `<host>` key, and the default of `--max-age`:
+The file is optional: `${XDG_CONFIG_HOME:-~/.config}/pinax/config.toml`, on Windows `%APPDATA%\pinax\config.toml`. It names the account per host or owner, where a `<host>/<owner>` key wins over a `<host>` key, the default of `--max-age`, and what [`ready`](#what-ready-lists) lists:
 
 ```toml
 max-age = 60
+ready-kinds = ["pbi", "bug", "task"]
 
 [accounts]
 "github.com/GravionLabs" = "GravionLabs"
@@ -33,15 +34,35 @@ max-age = 60
 ```sh
 pinax config list
 pinax config set max-age 60
+pinax config set ready-kinds pbi,bug,task
 pinax config set accounts.github.com/GravionLabs GravionLabs
 pinax config get max-age
 pinax config unset max-age
 pinax config path
 ```
 
-The keys are `max-age` (seconds), `project-status` (`true`, the default, or `false`: whether a refresh reads the [Project Status](/refresh#project-status), which needs a token with the scope `read:project`), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
+The keys are `max-age` (seconds), `project-status` (`true`, the default, or `false`: whether a refresh reads the [Project Status](/refresh#project-status), which needs a token with the scope `read:project`), `ready-kinds` and `hold-labels` (lists, see [What `ready` lists](#what-ready-lists)), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
 
 The age a query accepts is `--max-age`, else `max-age` of the file, else 30 seconds. This also applies to the queries of the [MCP server](/mcp).
+
+### What `ready` lists
+
+Two lists decide which open issues [`pinax ready`](/commands#ready) and the MCP tool `ready` list, in every repository. Upper and lower case do not matter.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ready-kinds` | `["pbi", "bug"]` | An issue counts when its title starts with `[<kind>]` or it has a label of that name. The empty list takes every open issue without an open sub-issue: a parent is done through its children. A sub-issue whose state pinax does not know counts as open. |
+| `hold-labels` | `["needs-decision", "needs-refinement", "interactive", "release-test", "decision:*"]` | A label of that name holds an issue back. A `*` at the end matches any rest. The empty list holds nothing back. |
+
+A list replaces the default, it does not add to it. On the command line the names are separated by commas, and an empty text is the empty list:
+
+```sh
+pinax config set hold-labels "wip,blocked:*"
+pinax config set ready-kinds ""
+pinax config unset ready-kinds   # the default again
+```
+
+A label with a comma in its name can only be written in the file. A value that is not a list of names makes `ready` exit 1.
 
 ## Network
 

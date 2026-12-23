@@ -8,15 +8,17 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{io, process, thread};
 
-use pinax::{Interface, IssuesFilter, Mirror, ReadyFilter, RefreshOptions};
+use pinax::{Interface, IssuesFilter, Mirror, RefreshOptions};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current, found,
-    milestone_across, milestones_across, open, prs, ready_across, refresh, search,
+    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
+    current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
+    ready_filter, refresh, search,
 };
+use crate::since;
 
 /// The protocol revisions this server speaks, the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -43,11 +45,14 @@ struct Tool {
 const TOOLS: [Tool; 10] = [
     Tool {
         name: "ready",
-        description: "Open PBIs and Bugs that nothing holds back",
+        description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
+                      other kinds and hold labels; by number, or with sort unblocks what most \
+                      open issues wait for first",
         arguments: &[
             ("labeled_ready", "boolean", false),
             ("milestone", "string", false),
             ("owner", "string", false),
+            ("sort", "string", false),
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
         other: None,
@@ -98,18 +103,30 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "list",
         description: "All issues with parent and blockers, the most recently updated first; \
-                      state is open unless named",
-        arguments: &[("state", "string", false), ("limit", "integer", false)],
+                      state is open unless named; only those with every one of the labels, \
+                      the milestone, the assignee, the parent issue and a change since \
+                      updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339)",
+        arguments: &[
+            ("state", "string", false),
+            ("limit", "integer", false),
+            ("labels", "array", false),
+            ("milestone", "string", false),
+            ("assignee", "string", false),
+            ("parent", "integer", false),
+            ("updated_since", "string", false),
+        ],
         schema: include_str!("../../../schema/list.schema.json"),
         other: None,
     },
     Tool {
         name: "search",
         description: "Issues whose title, body or comments match the query, the best first; \
-                      FTS5 query syntax: words, \"phrases\", OR, NOT, prefixes word*; \
+                      the query is plain words, all of which must occur; with fts true it is \
+                      FTS5 query syntax: \"phrases\", OR, NOT, prefixes word*; \
                       state is open unless named, limit 20 unless named",
         arguments: &[
             ("query", "string", true),
+            ("fts", "boolean", false),
             ("state", "string", false),
             ("limit", "integer", false),
         ],
@@ -135,6 +152,12 @@ impl Tool {
             let mut property = json!({ "type": kind });
             if kind == "integer" {
                 property["minimum"] = json!(0);
+            }
+            if kind == "array" {
+                property["items"] = json!({ "type": "string" });
+            }
+            if name == "sort" {
+                property["enum"] = json!(["number", "unblocks"]);
             }
             if name == "state" {
                 property["enum"] = if self.name == "prs" {
@@ -201,6 +224,8 @@ struct ReadyArguments {
     labeled_ready: bool,
     milestone: Option<String>,
     owner: Option<String>,
+    #[serde(default)]
+    sort: ReadySort,
 }
 
 #[derive(Deserialize)]
@@ -215,6 +240,32 @@ struct ListArguments {
     #[serde(default)]
     state: ListState,
     limit: Option<usize>,
+    #[serde(default)]
+    labels: Vec<String>,
+    milestone: Option<String>,
+    assignee: Option<String>,
+    parent: Option<u64>,
+    updated_since: Option<String>,
+}
+
+impl ListArguments {
+    fn filter(self) -> Result<IssuesFilter, Failure> {
+        let updated_since = self
+            .updated_since
+            .map(|text| since::parse(&text))
+            .transpose()
+            .map_err(|reason| Failure::Usage(format!("invalid updated_since: {reason}")))?;
+        Ok(IssuesFilter {
+            state: self.state.into(),
+            status: None,
+            labels: self.labels,
+            milestone: self.milestone,
+            assignee: self.assignee,
+            parent: self.parent,
+            updated_since,
+            limit: self.limit,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -229,6 +280,8 @@ struct PrsArguments {
 #[serde(deny_unknown_fields)]
 struct SearchArguments {
     query: String,
+    #[serde(default)]
+    fts: bool,
     #[serde(default)]
     state: ListState,
     #[serde(default = "default_search_limit")]
@@ -264,52 +317,36 @@ impl Server {
     /// The answer of one tool; `None` for a tool this server does not have.
     fn call(&self, name: &str, arguments: Value) -> Option<Result<Value, Failure>> {
         Some(match name {
-            "list" => arguments_of(arguments).and_then(|ListArguments { state, limit }| {
-                let filter = IssuesFilter {
-                    state: state.into(),
-                    status: None,
-                    limit,
-                };
-                self.asked(name, |mirror| value(&mirror.issues(&filter)?))
-            }),
+            "list" => arguments_of(arguments)
+                .and_then(ListArguments::filter)
+                .and_then(|filter| self.asked(name, |mirror| value(&issues(mirror, &filter)?))),
             "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
                 self.asked(name, |mirror| value(&prs(mirror, state, limit)?))
             }),
-            "search" => arguments_of(arguments).and_then(
-                |SearchArguments {
-                     query,
-                     state,
-                     limit,
-                 }| {
-                    self.asked(name, |mirror| value(&search(mirror, &query, state, limit)?))
-                },
-            ),
+            "search" => arguments_of(arguments).and_then(|asked| self.search(&asked)),
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
                      labeled_ready,
                      milestone,
                      owner,
+                     sort,
                  }| {
+                    let filter = ready_filter(labeled_ready, milestone, sort)?;
                     if let Some(owner) = owner {
                         return value(&ready_across(
                             &self.owner(&owner)?,
                             self.account.as_deref(),
                             None,
                             Interface::Mcp,
-                            labeled_ready,
-                            milestone.as_deref(),
+                            &filter,
                         )?);
                     }
                     self.asked(name, |mirror| {
-                        if let Some(title) = &milestone {
+                        if let Some(title) = &filter.milestone {
                             found(mirror.milestone(title)?, || {
                                 format!("no milestone {title:?}")
                             })?;
                         }
-                        let filter = ReadyFilter {
-                            ready_label: labeled_ready,
-                            milestone,
-                        };
                         value(&mirror.ready(&filter)?)
                     })
                 },
@@ -365,6 +402,18 @@ impl Server {
         })
     }
 
+    fn search(&self, arguments: &SearchArguments) -> Result<Value, Failure> {
+        let &SearchArguments {
+            ref query,
+            fts,
+            state,
+            limit,
+        } = arguments;
+        self.asked("search", |mirror| {
+            value(&search(mirror, query, fts, state, limit)?)
+        })
+    }
+
     /// An owner of the host of this server's repository.
     fn owner(&self, owner: &str) -> Result<Owner, Failure> {
         Owner::of(self.repository.host(), owner).map_err(Failure::Usage)
@@ -374,9 +423,9 @@ impl Server {
         open(Some(&self.repository))
     }
 
-    fn current(&self) -> Result<Mirror, Failure> {
+    fn current(&self) -> Result<Current, Failure> {
         // The age of the copy that needs a refresh is that of the command line.
-        current(self.open()?, self.account.clone(), None)
+        current(self.open()?, self.account.clone(), None, None)
     }
 
     /// What `ask` reads from the current store; an answer is logged as the
@@ -386,8 +435,11 @@ impl Server {
         name: &str,
         ask: impl FnOnce(&Mirror) -> Result<Value, Failure>,
     ) -> Result<Value, Failure> {
-        let mirror = self.current()?;
-        let answer = ask(&mirror)?;
+        let Current { mirror, stale } = self.current()?;
+        let mut answer = ask(&mirror)?;
+        if stale {
+            answer["stale"] = json!(true);
+        }
         mirror.log_query(Interface::Mcp, name);
         Ok(answer)
     }

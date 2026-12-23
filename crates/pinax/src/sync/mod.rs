@@ -37,6 +37,7 @@ pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
 
 use crate::config::{self, Key, Setting};
+use crate::query::ReadyFilter;
 use crate::store::{
     self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
     RefreshState, Stale, State, SyncState, Update,
@@ -143,6 +144,33 @@ pub enum Error {
     Log(io::Error),
 }
 
+impl Error {
+    /// Whether GitHub could not answer at all: it cannot be reached, has a
+    /// server error or the quota is spent. A caller may then answer from the
+    /// copy, which is unchanged. A refusal (no token, a missing permission, an
+    /// unknown repository) is none.
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::Transport { .. } => true,
+            Self::Http {
+                status, message, ..
+            } => match status {
+                // GitHub refuses a request beyond the quota with either status.
+                403 => names_rate_limit(message),
+                429 | 500..=599 => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Whether the message of a `403` is about the quota, not about a permission.
+fn names_rate_limit(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("rate limit")
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -213,6 +241,23 @@ pub fn configured_project_status(environment: &dyn Environment) -> Result<bool> 
         Some(Setting::Switch(on)) => on,
         _ => true,
     })
+}
+
+/// The default [`ReadyFilter`] with `ready-kinds` and `hold-labels` of the
+/// configuration file of `environment`, where it has them.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or one of the two is no list of names.
+pub fn configured_ready_filter(environment: &dyn Environment) -> Result<ReadyFilter> {
+    let mut filter = ReadyFilter::default();
+    if let Some(Setting::Names(kinds)) = configured(environment, &Key::ReadyKinds)? {
+        filter.kinds = kinds;
+    }
+    if let Some(Setting::Names(labels)) = configured(environment, &Key::HoldLabels)? {
+        filter.hold_labels = labels;
+    }
+    Ok(filter)
 }
 
 fn configured(environment: &dyn Environment, key: &Key) -> Result<Option<Setting>> {

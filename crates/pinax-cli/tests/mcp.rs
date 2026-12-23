@@ -224,6 +224,90 @@ fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
 }
 
 #[test]
+fn ready_takes_its_sort_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Issue 4 blocks 3.
+    std::fs::write(
+        fixture.root.join("changed.json"),
+        json!({ "3": { "blockedBy": [4] } }).to_string(),
+    )?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let ready = tools
+        .iter()
+        .find(|tool| tool["name"] == "ready")
+        .ok_or("no ready")?;
+    assert_eq!(
+        ready["inputSchema"]["properties"]["sort"],
+        json!({ "type": "string", "enum": ["number", "unblocks"] })
+    );
+
+    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    let unblocks = |result: &Value| -> Vec<(Option<u64>, Option<u64>)> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|issue| (issue["number"].as_u64(), issue["unblocks"].as_u64()))
+            .collect()
+    };
+    for arguments in [
+        json!({ "sort": "unblocks" }),
+        json!({ "sort": "unblocks", "owner": "o" }),
+    ] {
+        let sorted = server.call("ready", &arguments)?;
+        assert_eq!(
+            unblocks(&sorted),
+            [(Some(4), Some(1)), (Some(2), Some(0))],
+            "{arguments}"
+        );
+        check(&sorted["structuredContent"], &schema)?;
+    }
+    assert_eq!(
+        unblocks(&server.call("ready", &json!({ "sort": "number" }))?),
+        [(Some(2), None), (Some(4), None)]
+    );
+
+    let unknown = server.call("ready", &json!({ "sort": "size" }))?;
+    assert_eq!(unknown["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn ready_follows_the_settings_as_they_are_at_the_call() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let mut ready = |settings: &str, arguments: Value| -> Result<Value, Box<dyn Error>> {
+        std::fs::create_dir_all(fixture.root.join("pinax"))?;
+        std::fs::write(fixture.root.join("pinax/config.toml"), settings)?;
+        server.call("ready", &arguments)
+    };
+    let numbers = |result: &Value| -> Vec<u64> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect()
+    };
+
+    assert_eq!(numbers(&ready("", json!({}))?), [2, 4]);
+    let features = "ready-kinds = [\"feature\"]\n";
+    assert_eq!(numbers(&ready(features, json!({}))?), [1]);
+    assert_eq!(numbers(&ready(features, json!({ "owner": "o" }))?), [1]);
+    // Issue 4 alone lacks the label `ready`.
+    let held = "hold-labels = [\"READ*\"]\n";
+    assert_eq!(numbers(&ready(held, json!({}))?), [4]);
+
+    let wrong = ready("hold-labels = 5\n", json!({}))?;
+    assert_eq!(wrong["isError"], true);
+    let text = wrong["content"][0]["text"].as_str().ok_or("no text")?;
+    assert!(text.contains("hold-labels"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
@@ -269,6 +353,87 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
     for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
         let result = server.call("list", &arguments)?;
         assert_eq!(result["isError"], true, "{arguments}");
+    }
+    Ok(())
+}
+
+#[test]
+fn list_answers_as_the_command_with_each_filter_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    let changed = json!({
+        "3": { "labels": ["cli", "ready"], "assignees": ["Octocat"] },
+        "4": { "updatedAt": "2026-12-01T12:00:00Z" },
+    });
+    std::fs::write(fixture.root.join("changed.json"), changed.to_string())?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let list = tools
+        .iter()
+        .find(|tool| tool["name"] == "list")
+        .ok_or("no list")?;
+    let properties = &list["inputSchema"]["properties"];
+    assert_eq!(properties["labels"]["type"], "array");
+    assert_eq!(properties["labels"]["items"]["type"], "string");
+    for name in ["milestone", "assignee", "updated_since"] {
+        assert_eq!(properties[name]["type"], "string", "{name}");
+    }
+    assert_eq!(properties["parent"]["type"], "integer");
+
+    for (arguments, options, expected) in [
+        (
+            json!({ "labels": ["CLI", "ready"] }),
+            &["--label", "CLI", "--label", "ready"][..],
+            &[3][..],
+        ),
+        (json!({ "milestone": "M2" }), &["--milestone", "M2"], &[4]),
+        (
+            json!({ "assignee": "octocat" }),
+            &["--assignee", "octocat"],
+            &[3],
+        ),
+        (json!({ "parent": 1 }), &["--parent", "1"], &[3, 2]),
+        (
+            json!({ "updated_since": "2026-12-01T12:00:00Z" }),
+            &["--updated-since", "2026-12-01T12:00:00Z"],
+            &[4],
+        ),
+    ] {
+        let result = server.call("list", &arguments)?;
+        check(&result["structuredContent"], &list["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["list", "--repo", "o/r", "--json"])
+            .args(options)
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{arguments}"
+        );
+        let numbers: Vec<u64> = result["structuredContent"]["result"]
+            .as_array()
+            .ok_or("no result")?
+            .iter()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, expected, "{arguments}");
+    }
+
+    for (arguments, message) in [
+        (json!({ "milestone": "M9" }), "no milestone \"M9\""),
+        (json!({ "parent": 99 }), "no issue #99"),
+        (
+            json!({ "updated_since": "yesterday" }),
+            "invalid updated_since",
+        ),
+        (json!({ "labels": "cli" }), "invalid type"),
+    ] {
+        let result = server.call("list", &arguments)?;
+        assert_eq!(result["isError"], true, "{arguments}");
+        let text = result["content"][0]["text"].as_str().ok_or("no text")?;
+        assert!(text.contains(message), "{arguments}: {text}");
     }
     Ok(())
 }
@@ -362,8 +527,8 @@ fn search_answers_as_the_command_with_its_query_state_and_limit_arguments() -> T
             &["body", "--state", "all", "--limit", "3"],
         ),
         (
-            json!({ "query": "four OR fiv*", "state": "all" }),
-            &["four OR fiv*", "--state", "all"],
+            json!({ "query": "four OR fiv*", "state": "all", "fts": true }),
+            &["four OR fiv*", "--state", "all", "--fts"],
         ),
     ] {
         let result = server.call("search", &arguments)?;
@@ -386,8 +551,26 @@ fn search_answers_as_the_command_with_its_query_state_and_limit_arguments() -> T
         );
     }
 
+    assert_eq!(properties["fts"]["type"], "boolean");
+    // The same query: its words, then FTS5 query syntax.
+    for (fts, expected) in [(false, vec![]), (true, vec![4, 5])] {
+        let arguments = json!({ "query": "four OR five", "state": "all", "fts": fts });
+        let result = server.call("search", &arguments)?;
+        let numbers: Vec<u64> = result["structuredContent"]["result"]
+            .as_array()
+            .ok_or("no result")?
+            .iter()
+            .filter_map(|hit| hit["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, expected, "{arguments}");
+    }
+
     for (arguments, message) in [
-        (json!({ "query": "\"body" }), "invalid search query: "),
+        (
+            json!({ "query": "\"body", "fts": true }),
+            "invalid search query: ",
+        ),
+        (json!({ "query": "+++" }), "no word to search for"),
         (json!({}), "missing field `query`"),
         (json!({ "query": "x", "state": "x" }), "unknown variant"),
         (json!({ "query": "x", "limit": -1 }), "invalid value"),
@@ -500,6 +683,33 @@ fn a_refused_refresh_is_an_error_without_the_token() -> TestResult {
     assert!(line.contains("\"isError\":true"), "{line}");
     assert!(line.contains("401"), "{line}");
     assert!(!line.contains("wrong-token"), "{line}");
+    Ok(())
+}
+
+#[test]
+fn ready_answers_from_the_copy_with_stale_when_github_cannot_be_reached() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut online = Server::start(&fixture, &REPOSITORY, None)?;
+    let fresh = online.call("ready", &json!({}))?["structuredContent"].clone();
+    assert_eq!(fresh.get("stale"), None);
+
+    std::fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
+    std::fs::write(fixture.root.join("unreachable"), "")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    for arguments in [json!({}), json!({ "owner": "o" })] {
+        let result = server.call("ready", &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{result}");
+        let answer = &result["structuredContent"];
+        check(answer, &schema)?;
+        assert_eq!(answer["stale"], true, "{arguments}");
+        assert_eq!(answer["as_of"], fresh["as_of"], "{arguments}");
+        assert_eq!(answer["result"][0]["number"], 2, "{arguments}");
+        assert_eq!(answer["result"][1]["number"], 4, "{arguments}");
+    }
+
+    let refreshed = server.call("refresh", &json!({}))?;
+    assert_eq!(refreshed["isError"], true);
     Ok(())
 }
 

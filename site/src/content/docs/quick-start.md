@@ -30,6 +30,8 @@ An open issue is listed by `ready` when all of this is true:
 - It has none of the hold labels `needs-decision`, `needs-refinement`, `interactive`, `release-test` or `decision:<type>`.
 - Every issue that blocks it is closed as completed.
 
+The kinds and the hold labels are settings: see [What `ready` lists](/configuration#what-ready-lists).
+
 ## Next steps
 
 - [Commands and JSON output](/commands)

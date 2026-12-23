@@ -1,9 +1,19 @@
 ---
 title: Install
-description: Release archives, a build from source and what pinax needs to run.
+description: Homebrew, release archives, a build from source and what pinax needs to run.
 ---
 
 pinax runs on Linux, macOS and Windows.
+
+## Homebrew
+
+On macOS and Linux:
+
+```sh
+brew install gravionlabs/tap/pinax
+```
+
+This installs the binary of the latest release and nothing else: `pinax init` is not run, see [Set up](#set-up).
 
 ## Release archive
 
@@ -12,6 +22,7 @@ Download the archive for your system from the [latest release](https://github.co
 | System | Archive |
 | --- | --- |
 | Linux (x86_64) | `pinax-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (arm64) | `pinax-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS (Apple silicon) | `pinax-aarch64-apple-darwin.tar.gz` |
 | macOS (Intel) | `pinax-x86_64-apple-darwin.tar.gz` |
 | Windows (x86_64) | `pinax-x86_64-pc-windows-msvc.zip` |

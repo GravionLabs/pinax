@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let filter = ReadyFilter {
         ready_label: true,
-        milestone: None,
+        ..ReadyFilter::default()
     };
     let answer = mirror.ready(&filter)?;
     println!("as of {:?}", answer.as_of);
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Method | Answer |
 | --- | --- |
 | `refresh` | Brings the copy up to date, see [Refresh and freshness](/refresh). Returns the outcome and the cost. |
-| `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features). |
+| `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features); its `kinds` and `hold_labels` replace what counts as such. `pinax::sync::configured_ready_filter` returns the filter with the [settings of the user](/configuration#what-ready-lists). |
 | `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
 | `show` | One issue with links, comments and the [details](#issue-details) of author, milestone, labels and assignees. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
@@ -79,6 +79,7 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
         state: StateFilter::All,
         status: Some("In Progress".to_owned()),
         limit: Some(50),
+        ..IssuesFilter::default()
     };
     for issue in mirror.issues(&filter)?.result {
         println!(
@@ -91,6 +92,16 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
 ```
 
 `IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`), the `status` (only issues with a Project item of this [Status](/refresh#project-status), in any case and Project; default `None`) and the `limit`, the number of the newest issues to keep (default `None`: all).
+
+It also holds, each empty or `None` by default:
+
+- `labels`: only issues with every one of these labels, in any case.
+- `milestone`: only issues that have this milestone themselves, found as by `Mirror::milestone`. An unknown one gives an empty list.
+- `assignee`: only issues assigned to this login, in any case.
+- `parent`: only the direct sub-issues of this issue of the repository.
+- `updated_since`: only issues last updated at this `SystemTime` or later.
+
+An issue has to meet every filter that is set, and the `limit` counts those that are left. Name `..IssuesFilter::default()` in a literal, so that new fields do not break it.
 
 Each `ListedIssue` has the fields of an `Issue` without body, comments and details, and:
 
@@ -125,13 +136,15 @@ Comments, reviews, checks and files are not mirrored. See [Pull requests](/refre
 
 `Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
 
+`query_of_words(words)` turns plain words into such a query, as `pinax search` does: each term between white space is searched as it stands, all must occur, and a term without a letter or digit is left out. It returns `None` when no term is left.
+
 The store keeps the index in step with every write and fills it when a store of an older pinax is opened.
 
 ## Refresh options
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
 
-`Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too.
+`Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too. When it fails, `pinax::sync::Error::is_outage` tells whether GitHub could not answer (no connection, a server error or a spent quota); the copy is unchanged and can still be asked.
 
 ## Token and environment
 

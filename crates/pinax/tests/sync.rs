@@ -1771,6 +1771,29 @@ fn a_certificate_the_system_does_not_trust_is_refused() -> TestResult {
 }
 
 #[test]
+fn a_connection_not_established_after_5_s_is_an_outage() -> TestResult {
+    let root = TempDir::new()?;
+    // It takes the connection and never answers the TLS handshake.
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("https://{}", silent.local_addr()?);
+    let mut environment = FakeEnvironment::new(&root.0, &[]).set("GH_TOKEN", "secret-token");
+    environment.servers.insert("github.com".to_owned(), url);
+
+    let started = std::time::Instant::now();
+    let result = Mirror::open_in(&root.0, "github.com", "o", "r")?
+        .refresh_in(&environment, &RefreshOptions::default());
+
+    let Err(error) = result else {
+        return Err("a refresh without a connection succeeded".into());
+    };
+    assert!(error.is_outage(), "{error}");
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(4), "{waited:?}: {error}");
+    assert!(waited < Duration::from_secs(15), "{waited:?}: {error}");
+    Ok(())
+}
+
+#[test]
 fn an_account_without_access_changes_nothing() -> TestResult {
     let mut fixture = Fixture::synced()?;
     fixture.server.data().issues.remove(&2);
@@ -2475,6 +2498,44 @@ fn a_full_resync_reads_all_pull_requests_and_removes_one_github_no_longer_has() 
 }
 
 #[test]
+fn the_filters_of_the_issue_list_make_no_request() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let mirror = fixture.mirror()?;
+    let all = || IssuesFilter {
+        state: StateFilter::All,
+        ..IssuesFilter::default()
+    };
+
+    for filter in [
+        IssuesFilter {
+            labels: vec!["a".to_owned()],
+            ..all()
+        },
+        IssuesFilter {
+            milestone: Some("M1".to_owned()),
+            ..all()
+        },
+        IssuesFilter {
+            assignee: Some("hubot".to_owned()),
+            ..all()
+        },
+        IssuesFilter {
+            parent: Some(1),
+            ..all()
+        },
+        IssuesFilter {
+            updated_since: Some(UNIX_EPOCH),
+            ..all()
+        },
+    ] {
+        mirror.issues(&filter)?;
+    }
+
+    assert_eq!(fixture.server.take_requests().len(), 0);
+    Ok(())
+}
+
+#[test]
 fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() -> TestResult {
     let fixture = Fixture::new()?;
     {
@@ -2500,8 +2561,7 @@ fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() ->
     let listed: Vec<u64> = mirror
         .issues(&IssuesFilter {
             state: StateFilter::All,
-            status: None,
-            limit: None,
+            ..IssuesFilter::default()
         })?
         .result
         .iter()

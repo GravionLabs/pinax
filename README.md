@@ -16,7 +16,13 @@ Status: early. See the issues and the milestones.
 
 ## Install
 
-Download an archive from the [latest release](https://github.com/GravionLabs/pinax/releases/latest), or build from source:
+With [Homebrew](https://brew.sh), on macOS and Linux:
+
+```sh
+brew install gravionlabs/tap/pinax
+```
+
+Or download an archive from the [latest release](https://github.com/GravionLabs/pinax/releases/latest), or build from source:
 
 ```sh
 cargo install --git https://github.com/GravionLabs/pinax --locked pinax-cli

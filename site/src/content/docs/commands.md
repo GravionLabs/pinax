@@ -12,6 +12,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax blocked`](#blocked) | Open issues with an open or unknown blocker |
 | [`pinax show <nr>`](#show) | One issue with body, links and comments |
 | [`pinax tree <nr>`](#tree) | An issue and its sub-issues |
+| [`pinax graph`](#graph) | Which open issue blocks which, as a Mermaid flowchart |
 | [`pinax milestone [<title>]`](#milestone) | One milestone with its issues, or all milestones |
 | [`pinax search <terms>...`](#search) | Issues whose title, body or comments match, the best first |
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
@@ -29,9 +30,10 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax wrapper-status`](/gh-wrapper#set-up) | Say whether the wrapper is in use |
 | [`pinax remove-wrapper`](/gh-wrapper#set-up) | Delete the wrapper |
 | [`pinax report [--day <YYYY-MM-DD>]`](/report) | Who uses the quota on one UTC day (default: today) |
+| [`pinax completions <shell>`](#completions) | Print the completion script of a shell |
 | `pinax --version`, `-V` | `pinax <version>` |
 
-`pinax` without arguments prints the usage and exits 2. The mirror commands (`ready` to `config`) print their own help with `--help` or `-h`.
+`pinax --help`, `-h` and `help` list every command and exit 0. `pinax <command> --help` and `pinax help <command>` show the help of one command; everything after `pinax gh` goes to `gh` unchanged. `pinax` without arguments prints the list to stderr and exits 2, as do unknown commands and wrong arguments, with a hint.
 
 ## Common options
 
@@ -40,12 +42,12 @@ description: Every command and option of pinax, its output and its exit codes.
 | `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
-| `--json` | queries, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
+| `--json` | queries except `graph`, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
 | `--dir <dir>` | `setup-wrapper`, `wrapper-status`, `remove-wrapper` | The directory of the wrapper. |
 
 ## Queries
 
-The queries are `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
+The queries are `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. When GitHub cannot be reached or the quota is spent, it answers from the copy, marked as [`stale`](/refresh#when-github-cannot-be-reached); when the refresh fails for another reason, it answers nothing and exits 1.
 
 In the text output, control characters in text from GitHub are replaced by spaces.
 
@@ -62,14 +64,20 @@ pinax list --state all --limit 20
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
 | `--limit <n>` | At most this many, the most recently updated (default: all). |
 | `--status <name>` | Only issues with this [Project Status](/refresh#project-status), in any case and in any Project. |
+| `--label <name>` | Only issues with this label, in any case; repeat it to ask for every one of several. |
+| `--milestone <title>` | Only issues that have this milestone themselves, found as by [`milestone`](#milestone); an unknown one exits 1. |
+| `--assignee <login>` | Only issues assigned to this login, in any case. |
+| `--parent <nr>` | Only the direct sub-issues of issue `<nr>` of this repository; an unknown number exits 1. |
+| `--updated-since <time>` | Only issues last updated at that time or later: `<n>m`, `<n>h` or `<n>d` before now, a date `YYYY-MM-DD` (UTC) or an RFC 3339 time; anything else exits 2. |
 
+- The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an empty list and exit 0.
 - In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
 - `project_items` lists the Projects of the issue with `owner`, `number` and `status` (`null`: none set), empty in no Project. The text line ends with them, as `(owner/17: Todo)`, `-` for no Status; an issue in no Project has nothing there.
 - `--status` with an unknown name gives an empty list. `ready` and `blocked` ignore the Status, so they can disagree with `list --status`.
 
 ### ready
 
-The open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready).
+The open PBIs and Bugs without a hold label and without a blocker that holds, see [Quick start](/quick-start#which-issues-are-ready). The settings [`ready-kinds` and `hold-labels`](/configuration#what-ready-lists) change the kinds and the labels.
 
 ```sh
 pinax ready --labeled-ready --milestone M3
@@ -79,8 +87,10 @@ pinax ready --labeled-ready --milestone M3
 | --- | --- |
 | `--labeled-ready` | Only the issues with the label `ready`. |
 | `--milestone <title>` | Only the issues of that milestone and those below its open Features. The milestone is found as by [`milestone`](#milestone); an unknown one exits 1. |
+| `--sort <number\|unblocks>` | The order, `number` by default. `unblocks` lists first the issues that the most open issues wait for, then by number. |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
+- With `--sort unblocks`, each issue has in `unblocks` the number of open issues of its repository that wait for it, directly or through other open issues, each counted once; a cycle of blockers ends the count. The text line ends with `(unblocks <n>)` when it is not 0. With `--owner` the order is over all repositories. `--milestone` narrows the list, not the count.
 - It checks neither the label `ready` nor `Requires:` lines.
 - `--labeled-ready` and `--milestone` together keep the issues that meet both.
 - An issue that an open pull request closes stays in the list and carries `pull_requests` as `show` does, so that nobody starts it twice.
@@ -121,6 +131,27 @@ The issue and its sub-issues, all levels, with their state.
 pinax tree 12
 ```
 
+### graph
+
+A [Mermaid](https://mermaid.js.org/syntax/flowchart.html) `flowchart LR` of the dependencies between open issues, for an issue, a pull request or a page: one node per open issue that blocks or is blocked by another, one arrow from the blocker to the blocked issue. On GitHub, put it in a code block of the language `mermaid`.
+
+```sh
+pinax graph --milestone M3
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--milestone <title>` | Only what blocks the issues `ready --milestone` looks at; an unknown one exits 1. |
+| `--parent <nr>` | Only what blocks the issues of this repository below issue `<nr>`, at any depth; an unknown number exits 1. |
+
+- With both options an issue has to meet both. A blocker outside of them is shown too, but not what blocks it in turn.
+- A node shows `#<nr>` and the title without its `[Level]` prefix. A blocker of another repository shows `owner/repo#<nr>`, with the title when a local copy has it.
+- A blocker of unknown state counts as open, as in [`blocked`](#blocked).
+- An issue that [`ready`](#ready) lists has the class `ready` and is green.
+- Titles stay text: what Mermaid would read in them is written as entity codes.
+- Without a dependency it prints nothing, says so on stderr and exits 0.
+- There is no `--json`.
+
 ### milestone
 
 With a title: number, title, description, state, due date, URL, the open and closed counts and the open and closed issues of the milestone. Without one: all milestones, open and closed, by number, with the same fields and without the issues.
@@ -142,17 +173,20 @@ pinax milestone M3
 The issues whose title, body or comments contain the terms, without a request to GitHub search and its quota. The best match comes first, ranked by `bm25`.
 
 ```sh
-pinax search '"release PR" NOT draft' --state all
+pinax search gh-wrapper max-age
+pinax search --fts '"release PR" NOT draft' --state all
 ```
 
 | Option | Meaning |
 | --- | --- |
+| `--fts` | Read the terms as [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax) instead of plain words. |
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
 | `--limit <n>` | At most this many, the best matches (default: 20). |
 
 - Each issue has its number, title, state, labels and a snippet of the match with the matched words between `**`.
-- The terms are joined with spaces and passed on in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax): words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Case and diacritics are ignored. Quote the terms for the shell.
-- A query that is no valid FTS5 syntax exits 2 with the reason.
+- The terms are plain words, split at white space. Each one is searched as it stands, and all must occur in an issue: `gh-wrapper` finds the words `gh` and `wrapper` next to each other. `OR`, `NOT`, `AND`, `NEAR`, quotes, `*`, `:` and brackets have no special meaning. Case and diacritics are ignored.
+- A term without a letter or digit is left out. When none is left, the command exits 2 with `no word to search for`.
+- With `--fts` the terms are joined with spaces and passed on in FTS5 query syntax: words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Quote the query for the shell. A query that is no valid FTS5 syntax exits 2 with the reason.
 - Pull requests and the syntax of GitHub search are not supported.
 
 ### prs
@@ -178,6 +212,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 - Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
+- A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.
 - `as_of` is that of the oldest copy. Without `--owner` the output has neither `repo` nor `failed`.
 - Branches and the other queries do not take `--owner`.
 
@@ -226,6 +261,22 @@ On a terminal it asks before each of the two and installs nothing without a yes.
 
 Running it again is safe: what is installed already stays as it is. A wrapper or a harness call that fails is reported with the commands to run; the sync stays and the exit code is 0. With `--json`, check the `state` of each entry. Without `--global`, when `--repo` names another repository than the `origin` of the current directory, the registered server gets `--repo` too. `--account` is used for this run only; `init` prints the `pinax config set` call that keeps it.
 
+## Completions
+
+`pinax completions <shell>` prints the completion script of `bash`, `zsh`, `fish`, `powershell` or `elvish` to stdout; another name exits 2 with these names. The script completes commands, options and the fixed values of options such as `--state` and `--harness`, not issue numbers or milestones.
+
+pinax writes no file and no shell profile: add the line of your shell yourself. It loads the script of the installed version each time the shell starts.
+
+| Shell | File | Line |
+| --- | --- | --- |
+| bash | `~/.bashrc` | `eval "$(pinax completions bash)"` |
+| zsh | `~/.zshrc`, after `compinit` | `eval "$(pinax completions zsh)"` |
+| fish | `~/.config/fish/config.fish` | `pinax completions fish \| source` |
+| PowerShell | the file `$PROFILE` names | `pinax completions powershell \| Out-String \| Invoke-Expression` |
+| Elvish | `~/.config/elvish/rc.elv` | `eval (pinax completions elvish \| slurp)` |
+
+Without `compinit` in `~/.zshrc`, add `autoload -Uz compinit && compinit` before the line.
+
 ## JSON output
 
 With `--json` a command prints one JSON object. Each one follows a schema in [`schema/`](https://github.com/GravionLabs/pinax/tree/main/schema):
@@ -247,7 +298,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
 | `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "hours"}` |
 
-`as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). For example:
+`as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). The queries add `"stale": true` when GitHub [could not be reached](/refresh#when-github-cannot-be-reached) and the answer is from the copy; the field is left out otherwise. For example:
 
 ```json
 {"as_of":"2026-01-15T09:30:00Z","result":[{"number":12,"title":"[PBI] feat: an example","level":"PBI","state":"open","labels":[],"milestone":null}]}
@@ -257,8 +308,8 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 
 | Code | Meaning |
 | --- | --- |
-| 0 | ok |
+| 0 | ok; also a query answered from the copy because GitHub [cannot be reached](/refresh#when-github-cannot-be-reached), see `stale`. |
 | 1 | Error, with a message on stderr; also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
-| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, and a `search` query that is no valid FTS5 syntax. |
+| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

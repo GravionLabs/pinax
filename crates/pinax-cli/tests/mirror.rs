@@ -8,7 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use fixture::{Fixture, check};
+use fixture::{Fixture, TOKEN, check};
+use pinax::Mirror;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -150,6 +151,132 @@ fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     Ok(())
 }
 
+/// Issue 4 blocks 3, which blocks 1; issue 2 blocks nothing.
+fn with_a_chain() -> Result<Fixture, Box<dyn Error>> {
+    with_blockers(&json!({
+        "1": { "blockedBy": [3] },
+        "3": { "blockedBy": [4] },
+    }))
+}
+
+fn with_blockers(changed: &Value) -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("changed.json"), changed.to_string())?;
+    Ok(fixture)
+}
+
+/// The number and `unblocks` of each issue of an answer.
+fn unblocks(answer: &Value) -> Vec<(u64, Option<u64>)> {
+    answer["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| Some((issue["number"].as_u64()?, issue["unblocks"].as_u64())))
+        .collect()
+}
+
+#[test]
+fn ready_sorted_by_unblocks_lists_first_what_most_issues_wait_for() -> TestResult {
+    let fixture = with_a_chain()?;
+
+    let sorted = fixture.json("ready", &["ready", "--sort", "unblocks"])?;
+    assert_eq!(unblocks(&sorted), [(4, Some(2)), (2, Some(0))]);
+    let text = fixture.text(&["ready", "--sort", "unblocks", "--repo", "o/r"])?;
+    assert_eq!(
+        text,
+        "#4  open  [PBI] four  (unblocks 2)\n#2  open  [PBI] two\n    closed by: #10, #11 (draft)\n"
+    );
+
+    for args in [&["ready"][..], &["ready", "--sort", "number"]] {
+        assert_eq!(
+            unblocks(&fixture.json("ready", args)?),
+            [(2, None), (4, None)],
+            "{args:?}"
+        );
+        assert_eq!(
+            fixture.text(&[args, &["--repo", "o/r"]].concat())?,
+            "#2  open  [PBI] two\n    closed by: #10, #11 (draft)\n#4  open  [PBI] four\n",
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unblocks_counts_each_open_issue_once_and_ends_at_a_cycle() -> TestResult {
+    for (changed, expected, case) in [
+        (
+            json!({ "1": { "blockedBy": [3, 4] }, "3": { "blockedBy": [4] } }),
+            2,
+            "two paths",
+        ),
+        (
+            json!({ "3": { "blockedBy": [4] }, "5": { "blockedBy": [4] },
+                    "1": { "blockedBy": [5] } }),
+            1,
+            "a closed issue neither counts nor leads on",
+        ),
+        (
+            json!({ "1": { "blockedBy": [3, 4] }, "3": { "blockedBy": [1] } }),
+            2,
+            "a cycle",
+        ),
+    ] {
+        let fixture = with_blockers(&changed)?;
+        let sorted = fixture.json("ready", &["ready", "--sort", "unblocks"])?;
+        assert_eq!(
+            unblocks(&sorted),
+            [(4, Some(expected)), (2, Some(0))],
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ready_sorted_by_unblocks_takes_the_label_milestone_and_owner() -> TestResult {
+    let fixture = with_a_chain()?;
+    let sorted = |args: &[&str]| {
+        let args = [&["ready", "--sort", "unblocks"][..], args].concat();
+        Ok::<_, Box<dyn Error>>(unblocks(&fixture.json("ready", &args)?))
+    };
+
+    assert_eq!(sorted(&["--labeled-ready"])?, [(2, Some(0))]);
+    assert_eq!(
+        sorted(&["--milestone", "M2"])?,
+        [(4, Some(2))],
+        "those that wait are of another milestone"
+    );
+
+    fixture.text(&["refresh", "--repo", "o/r2"])?;
+    let args = ["ready", "--owner", "o", "--sort", "unblocks"];
+    let across = owner_json(&fixture, "ready", &args)?;
+    // The issues of `r2` wait for those of `r`, which does not count for `r2`.
+    let expected: Vec<(String, u64)> = [("o/r", 4), ("o/r", 2), ("o/r2", 2), ("o/r2", 4)]
+        .map(|(repo, number)| (repo.to_owned(), number))
+        .into();
+    assert_eq!(pairs(&across), expected);
+    assert_eq!(
+        unblocks(&across),
+        [(4, Some(2)), (2, Some(0)), (2, Some(0)), (4, Some(0))]
+    );
+    let text = fixture.text(&args)?;
+    assert!(
+        text.starts_with("o/r#4  open  [PBI] four  (unblocks 2)\no/r#2  open  [PBI] two\n"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ready_with_an_unknown_order_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    let out = fixture.pinax(&["ready", "--sort", "size", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    Ok(())
+}
+
 #[test]
 fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
     let fixture = Fixture::new()?;
@@ -274,6 +401,155 @@ fn config_takes_true_or_false_for_the_project_status() -> TestResult {
 }
 
 #[test]
+fn ready_lists_the_kinds_of_the_settings() -> TestResult {
+    let fixture = Fixture::new()?;
+    // 2 is a PBI below the Feature 1, 3 is blocked by 2.
+    fs::write(
+        fixture.root.join("changed.json"),
+        r#"{ "3": { "title": "[Task] three" }, "4": { "title": "four", "labels": ["Task"] } }"#,
+    )?;
+    let ready = || Ok::<_, Box<dyn Error>>(numbers(&fixture.json("ready", &["ready"])?));
+    assert_eq!(ready()?, [2], "without settings");
+
+    fixture.text(&["config", "set", "ready-kinds", "task"])?;
+    assert_eq!(ready()?, [4]);
+    fixture.text(&["config", "set", "ready-kinds", "PBI,task"])?;
+    assert_eq!(ready()?, [2, 4]);
+    fixture.text(&["config", "set", "ready-kinds", "feature"])?;
+    assert_eq!(
+        ready()?,
+        [1],
+        "a kind the user names has no rule for parents"
+    );
+
+    fixture.text(&["config", "set", "ready-kinds", ""])?;
+    assert_eq!(ready()?, [2, 4], "1 has open sub-issues");
+    fixture.text(&["config", "set", "hold-labels", "task"])?;
+    assert_eq!(ready()?, [2], "a hold label counts for every kind");
+    Ok(())
+}
+
+#[test]
+fn ready_leaves_out_the_hold_labels_of_the_settings() -> TestResult {
+    let fixture = Fixture::new()?;
+    let labels = |two: &str, four: &str| {
+        let changed = json!({ "2": { "labels": [two] }, "4": { "labels": [four] } });
+        fs::write(fixture.root.join("changed.json"), changed.to_string())
+    };
+    let ready = || -> Result<Vec<u64>, Box<dyn Error>> {
+        fixture.text(&["refresh", "--full", "--repo", "o/r"])?;
+        Ok(numbers(&fixture.json("ready", &["ready"])?))
+    };
+    labels("Interactive", "blocked:legal")?;
+    assert_eq!(ready()?, [4], "without settings");
+
+    fixture.text(&["config", "set", "hold-labels", "wip,blocked:*"])?;
+    assert_eq!(ready()?, [2]);
+    labels("WIP", "blocked")?;
+    assert_eq!(ready()?, [4]);
+    fixture.text(&["config", "set", "hold-labels", ""])?;
+    assert_eq!(ready()?, [2, 4]);
+    Ok(())
+}
+
+#[test]
+fn ready_over_an_owner_follows_the_settings() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["config", "set", "ready-kinds", "feature"])?;
+    let ready = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
+    let features = [("o/r".to_owned(), 1), ("o/r2".to_owned(), 1)];
+    assert_eq!(pairs(&ready), features);
+
+    fixture.text(&["config", "set", "hold-labels", "ready"])?;
+    let ready = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
+    assert_eq!(pairs(&ready), []);
+    Ok(())
+}
+
+#[test]
+fn config_keeps_the_rest_of_the_file_around_the_lists_of_ready() -> TestResult {
+    let fixture = Fixture::new()?;
+    let file = fixture.root.join("pinax/config.toml");
+    let kept = "# mine\nmax-age = 60 # short\n\n[accounts]\n\"github.com/o\" = \"jdoe\" # work\n";
+    fs::create_dir_all(fixture.root.join("pinax"))?;
+    fs::write(&file, kept)?;
+    let config = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let text = fixture.text(&[&["config"], args, &["--json"]].concat())?;
+        let answer: Value = serde_json::from_str(&text)?;
+        let schema = include_str!("../../../schema/config.schema.json");
+        check(&answer, &serde_json::from_str(schema)?)?;
+        Ok(answer["settings"].clone())
+    };
+
+    assert_eq!(
+        config(&["set", "ready-kinds", "bug,task"])?,
+        json!([{ "key": "ready-kinds", "value": ["bug", "task"] }])
+    );
+    config(&["set", "hold-labels", ""])?;
+    let text = fs::read_to_string(&file)?;
+    for line in kept
+        .lines()
+        .chain(["ready-kinds = [\"bug\", \"task\"]", "hold-labels = []"])
+    {
+        assert!(text.lines().any(|kept| kept == line), "{line}: {text}");
+    }
+
+    assert_eq!(
+        config(&["list"])?,
+        json!([
+            { "key": "max-age", "value": 60 },
+            { "key": "ready-kinds", "value": ["bug", "task"] },
+            { "key": "hold-labels", "value": [] },
+            { "key": "accounts.github.com/o", "value": "jdoe" },
+        ])
+    );
+    assert_eq!(
+        config(&["get", "hold-labels"])?,
+        json!([{ "key": "hold-labels", "value": [] }])
+    );
+    assert_eq!(
+        fixture.text(&["config", "get", "ready-kinds"])?,
+        "bug,task\n"
+    );
+
+    for key in ["ready-kinds", "hold-labels"] {
+        assert_eq!(
+            config(&["unset", key])?,
+            json!([{ "key": key, "value": null }])
+        );
+    }
+    assert_eq!(fs::read_to_string(&file)?, kept);
+    Ok(())
+}
+
+#[test]
+fn a_list_of_ready_of_the_wrong_type_exits_1_and_names_the_key() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::create_dir_all(fixture.root.join("pinax"))?;
+    for key in ["ready-kinds", "hold-labels"] {
+        fs::write(
+            fixture.root.join("pinax/config.toml"),
+            format!("{key} = 5\n"),
+        )?;
+        for args in [
+            &["ready", "--repo", "o/r"][..],
+            &["ready", "--owner", "o"],
+            &["config", "get", key],
+            &["config", "list"],
+        ] {
+            let out = fixture.pinax(args)?;
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains(key), "{args:?}: {said}");
+        }
+        // The other queries do not need it.
+        fixture.text(&["blocked", "--repo", "o/r"])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_query_refreshes_only_a_copy_older_than_max_age() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.json("ready", &["ready"])?;
@@ -371,6 +647,166 @@ fn a_refused_refresh_exits_1_without_the_token() -> TestResult {
     Ok(())
 }
 
+/// Runs a query on `o/r` that has to refresh first.
+fn aged(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
+    fixture.pinax(&[args, &["--repo", "o/r", "--max-age", "0"]].concat())
+}
+
+/// From now on GitHub refuses every connection.
+fn disconnect(fixture: &Fixture) -> std::io::Result<()> {
+    fs::write(fixture.root.join("unreachable"), "")
+}
+
+/// What the reason of a refused connection names on every system.
+const NOWHERE: &str = "http://127.0.0.1:";
+
+/// The JSON of an answer from the copy, checked against the schema `name`. It
+/// is marked, and stderr has one line with the time of the copy and `reason`.
+fn stale_json(out: &Output, name: &str, reason: &str) -> Result<Value, Box<dyn Error>> {
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{name}: {said}");
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schema")
+        .join(format!("{name}.schema.json"));
+    check(&answer, &serde_json::from_str(&fs::read_to_string(file)?)?)?;
+    assert_eq!(answer["stale"], true, "{name}");
+    let as_of = answer["as_of"].as_str().ok_or("no as_of")?;
+    let start = format!("pinax: answered from the copy of {as_of} (");
+    assert!(said.starts_with(&start), "{name}: {said}");
+    assert!(said.contains(" s old): "), "{name}: {said}");
+    assert!(said.contains(reason), "{name}: {said}");
+    assert_eq!(said.lines().count(), 1, "{name}: {said}");
+    assert!(!said.contains(TOKEN), "{name}: {said}");
+    assert!(!said.contains('\u{1b}'), "{name}: {said}");
+    Ok(answer)
+}
+
+#[test]
+fn during_an_outage_ready_answers_from_the_copy_and_says_so() -> TestResult {
+    for (failure, reason) in [
+        (None, NOWHERE),
+        (Some("502"), "answered 502"),
+        (Some("403 x-ratelimit-remaining: 0"), "rate limit"),
+        (Some("403 retry-after: 60"), "rate limit"),
+        (Some("429"), "answered 429"),
+        (Some("RATE_LIMITED"), "API quota is spent"),
+    ] {
+        let fixture = Fixture::new()?;
+        let fresh = fixture.json("ready", &["ready"])?;
+        assert_eq!(fresh.get("stale"), None, "a fresh answer");
+        let table = fixture.text(&["ready", "--repo", "o/r"])?;
+        // Something to read with GraphQL.
+        fs::write(fixture.root.join("edits.json"), r#"{ "2": "new" }"#)?;
+        match failure {
+            Some(failure) => {
+                fs::write(fixture.root.join("broken"), format!("r {failure}\n"))?;
+            }
+            None => disconnect(&fixture)?,
+        }
+
+        let out = aged(&fixture, &["ready", "--json"])?;
+        let answer = stale_json(&out, "ready", reason)?;
+        assert_eq!(answer["result"], fresh["result"], "{failure:?}");
+        assert_eq!(answer["as_of"], fresh["as_of"], "{failure:?}");
+
+        let out = aged(&fixture, &["ready"])?;
+        assert_eq!(out.status.code(), Some(0), "{failure:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), table, "{failure:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn during_an_outage_every_query_answers_with_json_of_its_schema() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    disconnect(&fixture)?;
+    for (name, args) in [
+        ("list", &["list"][..]),
+        ("ready", &["ready"]),
+        ("blocked", &["blocked"]),
+        ("show", &["show", "2"]),
+        ("tree", &["tree", "1"]),
+        ("milestone", &["milestone", "M1"]),
+        ("milestones", &["milestone"]),
+        ("search", &["search", "comment"]),
+        ("prs", &["prs"]),
+    ] {
+        let out = aged(&fixture, &[args, &["--json"]].concat())?;
+        stale_json(&out, name, NOWHERE)?;
+    }
+
+    let graph = aged(&fixture, &["graph"])?;
+    assert_eq!(graph.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&graph.stdout).starts_with("flowchart LR\n"));
+    assert!(String::from_utf8_lossy(&graph.stderr).contains("answered from the copy of "));
+
+    // A refresh that was asked for still fails.
+    let refresh = fixture.pinax(&["refresh", "--repo", "o/r"])?;
+    assert_eq!(refresh.status.code(), Some(1));
+    assert!(refresh.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_refusal_or_a_missing_copy_is_an_error_and_no_answer_from_the_copy() -> TestResult {
+    let fixture = Fixture::new()?;
+    let fails = |out: &Output, reason: &str| {
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{reason}: {said}");
+        assert!(out.stdout.is_empty(), "{reason}");
+        assert!(said.contains(reason), "{reason}: {said}");
+        assert!(!said.contains("from the copy"), "{reason}: {said}");
+    };
+    disconnect(&fixture)?;
+    // The first query makes the store and leaves it without a refresh.
+    for _ in 0..2 {
+        fails(&aged(&fixture, &["ready"])?, NOWHERE);
+    }
+    fs::remove_file(fixture.root.join("unreachable"))?;
+
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    for status in ["401", "403", "404"] {
+        fs::write(fixture.root.join("broken"), format!("r {status}\n"))?;
+        fails(&aged(&fixture, &["ready"])?, status);
+    }
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["ready", "--repo", "o/r", "--max-age", "0"])
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        // No `gh` that could know a token of this machine.
+        .env("PATH", &fixture.root)
+        .output()?;
+    fails(&out, "no token for github.com");
+    Ok(())
+}
+
+#[test]
+fn an_outage_keeps_the_marks_and_the_age_of_the_copy() -> TestResult {
+    let fixture = Fixture::new()?;
+    let fresh = fixture.json("ready", &["ready"])?;
+    let open = || Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r");
+    open()?.mark_stale(&[2])?;
+
+    // The copy is young: only its mark asks for the refresh.
+    disconnect(&fixture)?;
+    let out = fixture.pinax(&["ready", "--repo", "o/r", "--max-age", "3600", "--json"])?;
+    let answer = stale_json(&out, "ready", NOWHERE)?;
+
+    assert_eq!(answer["as_of"], fresh["as_of"]);
+    assert_eq!(
+        open()?.stale()?.numbers.into_iter().collect::<Vec<_>>(),
+        [2]
+    );
+    assert_eq!(
+        open()?.status()?.last_refresh.as_deref(),
+        fresh["as_of"].as_str()
+    );
+    Ok(())
+}
+
 #[test]
 fn wrong_arguments_exit_2() -> TestResult {
     let fixture = Fixture::new()?;
@@ -451,6 +887,120 @@ fn list_takes_the_state_and_the_limit_alone_or_together() -> TestResult {
     assert_eq!(listed(&["--limit", "0"])?, Vec::<u64>::new());
     assert_eq!(listed(&["--limit", "99"])?, [4, 3, 2, 1]);
     assert_eq!(listed(&["--state", "closed", "--limit", "3"])?, [5]);
+    Ok(())
+}
+
+/// 2 and 3 have the label `cli`, 3 is also assigned to `Octocat`, and 4 changed
+/// half a day after the others.
+fn with_differences() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let changed = json!({
+        "2": { "labels": ["ready", "cli"] },
+        "3": { "labels": ["CLI"], "assignees": ["hubot", "Octocat"] },
+        "4": { "updatedAt": "2026-12-01T12:00:00Z" },
+    });
+    fs::write(fixture.root.join("changed.json"), changed.to_string())?;
+    Ok(fixture)
+}
+
+#[test]
+fn list_filters_by_label_milestone_assignee_parent_and_change_time() -> TestResult {
+    let fixture = with_differences()?;
+    let listed = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        Ok(numbers(
+            &fixture.json("list", &[&["list"][..], args].concat())?,
+        ))
+    };
+
+    assert_eq!(listed(&["--label", "Cli"])?, [3, 2]);
+    assert_eq!(listed(&["--label", "cli", "--label", "ready"])?, [2]);
+    assert_eq!(listed(&["--milestone", "M1"])?, [3, 2, 1]);
+    assert_eq!(listed(&["--milestone", "M002 second"])?, [4]);
+    assert_eq!(listed(&["--assignee", "OCTOCAT"])?, [3]);
+    assert_eq!(listed(&["--parent", "1"])?, [3, 2]);
+    // Exactly at the time of 1, 2 and 3.
+    assert_eq!(
+        listed(&["--updated-since", "2026-12-01T00:00:00Z"])?,
+        [4, 3, 2, 1]
+    );
+    assert_eq!(listed(&["--updated-since", "2026-12-01T00:00:01Z"])?, [4]);
+    assert_eq!(
+        listed(&["--updated-since", "2026-12-01T01:00:00+01:00"])?,
+        [4, 3, 2, 1]
+    );
+    assert_eq!(listed(&["--updated-since", "100000d"])?, [4, 3, 2, 1]);
+    assert_eq!(
+        listed(&["--state", "closed", "--updated-since", "2026-11-01"])?,
+        [5]
+    );
+
+    let all = [
+        "--state",
+        "all",
+        "--status",
+        "todo",
+        "--label",
+        "cli",
+        "--milestone",
+        "M1",
+        "--assignee",
+        "Hubot",
+        "--parent",
+        "1",
+        "--updated-since",
+        "2026-12-01",
+    ];
+    assert_eq!(listed(&all)?, [3, 2]);
+    assert_eq!(listed(&[&all[..], &["--limit", "1"]].concat())?, [3]);
+    Ok(())
+}
+
+#[test]
+fn list_without_a_match_is_empty_and_exits_0() -> TestResult {
+    let fixture = with_differences()?;
+    for args in [
+        &["--label", "nothing"][..],
+        &["--milestone", "M3"],
+        &["--assignee", "nobody"],
+        &["--parent", "2"],
+        &["--updated-since", "0m"],
+    ] {
+        let args = [&["list"][..], args].concat();
+        assert_eq!(
+            fixture.json("list", &args)?["result"],
+            json!([]),
+            "{args:?}"
+        );
+        assert_eq!(
+            fixture.text(&[&args[..], &["--repo", "o/r"]].concat())?,
+            "",
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn list_with_an_unknown_milestone_or_parent_exits_1_and_a_wrong_time_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (args, message) in [
+        (&["--milestone", "M9"][..], "pinax: no milestone \"M9\"\n"),
+        (&["--parent", "99"], "pinax: no issue #99\n"),
+    ] {
+        let out = fixture.pinax(&[&["list", "--repo", "o/r"][..], args].concat())?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+    }
+    for args in [
+        &["--updated-since", "yesterday"][..],
+        &["--parent", "x"],
+        &["--label"],
+    ] {
+        let out = fixture.pinax(&[&["list", "--repo", "o/r"][..], args].concat())?;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
     Ok(())
 }
 
@@ -551,9 +1101,10 @@ fn search_finds_a_word_only_in_a_comment_and_an_edited_body_after_a_refresh() ->
 fn search_takes_the_state_the_limit_and_fts5_query_syntax() -> TestResult {
     let fixture = Fixture::new()?;
     let found = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
-        Ok(numbers(
-            &fixture.json("search", &[&["search"][..], args].concat())?,
-        ))
+        Ok(numbers(&fixture.json(
+            "search",
+            &[&["search", "--fts"][..], args].concat(),
+        )?))
     };
 
     // The comments make issue 2 longer: bm25 ranks it below the others.
@@ -576,10 +1127,83 @@ fn search_takes_the_state_the_limit_and_fts5_query_syntax() -> TestResult {
 }
 
 #[test]
+fn search_takes_punctuation_and_fts5_syntax_in_a_term_as_text() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({
+            "3": "gh-wrapper max-age #91 wrapper/stale.rs C++ don't ready: say \"hi\"",
+            // The words of two terms above, apart or in another order.
+            "4": "wrapper gh, age max",
+        })
+        .to_string(),
+    )?;
+
+    for term in [
+        "gh-wrapper",
+        "max-age",
+        "#91",
+        "wrapper/stale.rs",
+        "C++",
+        "don't",
+        "ready:",
+        "say \"hi\"",
+    ] {
+        assert_eq!(
+            numbers(&fixture.json("search", &["search", term])?),
+            [3],
+            "{term}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn search_needs_every_word_and_knows_no_operator() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({
+            "1": "beta before alpha",
+            "3": "alpha is not beta",
+            "4": "alpha alone",
+        })
+        .to_string(),
+    )?;
+    let found = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        let mut found = numbers(&fixture.json("search", &[&["search"][..], args].concat())?);
+        found.sort_unstable();
+        Ok(found)
+    };
+
+    assert_eq!(found(&["alpha", "beta"])?, [1, 3]);
+    assert_eq!(found(&["beta alpha"])?, [1, 3], "split at white space");
+    assert_eq!(found(&["alpha", "NOT", "beta"])?, [3]);
+    assert_eq!(found(&["alpha", "OR", "beta"])?, Vec::<u64>::new());
+    assert_eq!(found(&["alon*"])?, Vec::<u64>::new(), "no prefix");
+    assert_eq!(found(&["+++", "alone"])?, [4], "no word, left out");
+    Ok(())
+}
+
+#[test]
+fn search_without_a_word_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let out = fixture.pinax(&["search", "+++", "\"", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "pinax: no word to search for\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
     let fixture = Fixture::new()?;
 
-    let out = fixture.pinax(&["search", "\"body", "--repo", "o/r", "--json"])?;
+    let out = fixture.pinax(&["search", "--fts", "\"body", "--repo", "o/r", "--json"])?;
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let message = String::from_utf8_lossy(&out.stderr);
@@ -753,7 +1377,7 @@ fn ready_over_an_owner_lists_the_issues_of_each_repository_with_its_name() -> Te
 #[test]
 fn a_repository_that_fails_shows_in_failed_and_the_others_answer() -> TestResult {
     let fixture = two_repositories()?;
-    fs::write(fixture.root.join("broken"), "r2\n")?;
+    fs::write(fixture.root.join("broken"), "r2 404\n")?;
 
     let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0", "--json"])?;
     assert_eq!(out.status.code(), Some(0));
@@ -772,6 +1396,45 @@ fn a_repository_that_fails_shows_in_failed_and_the_others_answer() -> TestResult
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("o/r2: "));
     assert!(String::from_utf8_lossy(&out.stdout).contains("o/r#2"));
+    Ok(())
+}
+
+#[test]
+fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::write(fixture.root.join("broken"), "r2 502\n")?;
+
+    for (name, args, count) in [
+        ("ready", &["ready"][..], 4),
+        ("blocked", &["blocked"], 2),
+        ("milestones", &["milestone"], 4),
+        ("milestone", &["milestone", "M1"], 6),
+        ("ready", &["ready", "--milestone", "M2"], 2),
+    ] {
+        let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        let out = fixture.pinax(&args)?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout)?;
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schema")
+            .join(format!("{name}.schema.json"));
+        check(&answer, &serde_json::from_str(&fs::read_to_string(file)?)?)?;
+        assert_eq!(answer["stale"], true, "{args:?}");
+        assert_eq!(answer["failed"], json!([]), "{args:?}");
+        let result = &answer["result"];
+        let items = result.get("issues").unwrap_or(result);
+        assert_eq!(items.as_array().map(Vec::len), Some(count), "{args:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.starts_with("pinax: o/r2: answered from the copy of "),
+            "{args:?}: {said}"
+        );
+        assert_eq!(said.lines().count(), 1, "{args:?}: {said}");
+    }
+
+    fs::remove_file(fixture.root.join("broken"))?;
+    let fresh = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
+    assert_eq!(fresh.get("stale"), None);
     Ok(())
 }
 
@@ -938,7 +1601,7 @@ fn a_query_over_an_owner_appends_a_line_per_repository_that_answered() -> TestRe
     ] {
         fixture.text(&[args, &["--owner", "o"]].concat())?;
     }
-    fs::write(fixture.root.join("broken"), "r2\n")?;
+    fs::write(fixture.root.join("broken"), "r2 404\n")?;
     let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0"])?;
     assert_eq!(out.status.code(), Some(0));
 
@@ -1071,5 +1734,125 @@ fn ready_and_blocked_ignore_the_project_status() -> TestResult {
             "{command}"
         );
     }
+    Ok(())
+}
+
+const CLASS: &str = "    classDef ready fill:#1a7f37,stroke:#4ac26b,color:#ffffff\n";
+
+/// Without a dependency `graph` says so and prints nothing.
+fn assert_empty_graph(fixture: &Fixture, args: &[&str]) -> TestResult {
+    let out = fixture.pinax(&[&["graph", "--repo", "o/r"][..], args].concat())?;
+    assert_eq!(out.status.code(), Some(0), "{args:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "pinax: no dependencies between open issues\n",
+        "{args:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_draws_a_chain_and_a_blocker_of_another_repository() -> TestResult {
+    // 1 has no links.
+    let fixture = with_blockers(&json!({ "2": { "blockedBy": [4, "r2#9"] } }))?;
+    let expected = format!(
+        "flowchart LR\n\
+         \x20   i2[\"#35;2 two\"]\n\
+         \x20   i3[\"#35;3 three\"]\n\
+         \x20   i4[\"#35;4 four\"]\n\
+         \x20   x3[\"o/r2#35;9\"]\n\
+         \x20   i2 --> i3\n\
+         \x20   i4 --> i2\n\
+         \x20   x3 --> i2\n\
+         {CLASS}\
+         \x20   class i4 ready\n"
+    );
+    assert_eq!(fixture.text(&["graph", "--repo", "o/r"])?, expected);
+    assert_eq!(fixture.text(&["graph", "--repo", "o/r"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn graph_takes_the_title_of_another_repository_from_its_copy() -> TestResult {
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": ["r2#4"] } }))?;
+    fixture.text(&["refresh", "--repo", "o/r2"])?;
+    assert_eq!(
+        fixture.text(&["graph", "--repo", "o/r"])?,
+        "flowchart LR\n    i3[\"#35;3 three\"]\n    x1[\"o/r2#35;4 four\"]\n    x1 --> i3\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_keeps_the_text_of_a_title_inside_its_label() -> TestResult {
+    let title = "[PBI] \"a\"] <br> #quot; `c` & %%{init: {}}%% $x$ \\n\r\ni9 --> i2";
+    let fixture = with_blockers(&json!({ "2": { "title": title } }))?;
+    let text = fixture.text(&["graph", "--repo", "o/r"])?;
+    assert_eq!(
+        text.lines().nth(1),
+        Some(concat!(
+            "    i2[\"#35;2 #quot;a#quot;] #lt;br#gt; #35;quot; #96;c#96; #38; ",
+            "#37;#37;{init#58; {}}#37;#37; #36;x#36; #92;n  i9 --#gt; i2\"]"
+        ))
+    );
+    assert_eq!(text.lines().count(), 6, "{text}");
+    Ok(())
+}
+
+#[test]
+fn graph_takes_a_milestone_and_a_parent() -> TestResult {
+    // 4 is a sub-issue of 3, which is one of 1.
+    let fixture = with_blockers(&json!({
+        "3": { "subIssues": [4] },
+        "4": { "blockedBy": [2] },
+    }))?;
+    let graph = |args: &[&str]| fixture.text(&[&["graph", "--repo", "o/r"][..], args].concat());
+    let both = format!(
+        "flowchart LR\n    i2[\"#35;2 two\"]\n    i3[\"#35;3 three\"]\n    i4[\"#35;4 four\"]\n    \
+         i2 --> i3\n    i2 --> i4\n{CLASS}    class i2 ready\n"
+    );
+    let only = |number: u64, name: &str| {
+        format!(
+            "flowchart LR\n    i2[\"#35;2 two\"]\n    i{number}[\"#35;{number} {name}\"]\n    \
+             i2 --> i{number}\n{CLASS}    class i2 ready\n"
+        )
+    };
+
+    assert_eq!(graph(&[])?, both);
+    assert_eq!(graph(&["--parent", "1"])?, both, "all levels below");
+    assert_eq!(
+        graph(&["--parent", "3"])?,
+        only(4, "four"),
+        "the blocker is outside"
+    );
+    assert_eq!(graph(&["--milestone", "M2"])?, only(4, "four"));
+    assert_eq!(
+        graph(&["--milestone", "M2", "--parent", "3"])?,
+        only(4, "four")
+    );
+    assert_empty_graph(&fixture, &["--parent", "2"])?;
+    assert_empty_graph(&fixture, &["--milestone", "M2", "--parent", "2"])?;
+    assert_empty_graph(&fixture, &["--milestone", "M3"])?;
+
+    for (args, error) in [
+        (["--milestone", "M9"], "pinax: no milestone \"M9\"\n"),
+        (["--parent", "99"], "pinax: no issue #99\n"),
+    ] {
+        let out = fixture.pinax(&[&["graph", "--repo", "o/r"][..], &args].concat())?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), error);
+    }
+    Ok(())
+}
+
+#[test]
+fn graph_without_a_dependency_prints_nothing_and_has_no_json() -> TestResult {
+    // The only blocker is closed.
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": [5] } }))?;
+    assert_empty_graph(&fixture, &[])?;
+    let out = fixture.pinax(&["graph", "--json", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
     Ok(())
 }

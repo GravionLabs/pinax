@@ -58,7 +58,12 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// is a PBI of milestone `M002 second` without the label `ready`. Issue 5 is
 /// closed, without a milestone, and was updated before the others. An edited
 /// issue has its new body and was updated at [`EDITED`]. A number of
-/// [`added_pull_requests`] is no issue.
+/// [`added_pull_requests`] is no issue. The file `changed.json` of the fixture
+/// root, `{"<number>": {"title": "<title>", "labels": ["<name>"],
+/// "assignees": ["<login>"], "updatedAt": "<time>", "blockedBy": [<n>],
+/// "subIssues": [<n>]}}`, has other titles, labels, assignees, times of the
+/// last change, blockers and sub-issues. A link is a number in `r`, or
+/// `"<repo>#<n>"` in another repository of `o`.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -66,9 +71,33 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
         issues.retain(|issue| !added.contains_key(&issue["number"].to_string()));
     }
     let projects = projects(root);
+    let changed = changed(root);
     for issue in issues.as_array_mut().into_iter().flatten() {
         if let Some(nodes) = projects.get(&issue["number"].to_string()) {
             issue["projectItems"]["nodes"] = nodes.clone();
+        }
+        if let Some(changed) = changed.get(&issue["number"].to_string()) {
+            if changed["title"].is_string() {
+                issue["title"] = changed["title"].clone();
+            }
+            if let Some(labels) = changed["labels"].as_array() {
+                issue["labels"]["nodes"] =
+                    labels.iter().map(|name| json!({ "name": name })).collect();
+            }
+            if let Some(logins) = changed["assignees"].as_array() {
+                issue["assignees"]["nodes"] = logins
+                    .iter()
+                    .map(|login| json!({ "login": login }))
+                    .collect();
+            }
+            if changed["updatedAt"].is_string() {
+                issue["updatedAt"] = changed["updatedAt"].clone();
+            }
+            for key in ["blockedBy", "subIssues"] {
+                if let Some(links) = changed[key].as_array() {
+                    issue[key]["nodes"] = links.iter().map(link).collect();
+                }
+            }
         }
         if let Some(body) = issue["number"]
             .as_u64()
@@ -79,6 +108,18 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
         }
     }
     issues
+}
+
+/// A link of `changed.json`, see [`issues`].
+fn link(link: &Value) -> Value {
+    let (name, number) = link
+        .as_str()
+        .and_then(|text| text.split_once('#'))
+        .map_or_else(
+            || ("r", link.clone()),
+            |(name, number)| (name, json!(number.parse::<u64>().ok())),
+        );
+    json!({ "number": number, "repository": { "name": name, "owner": { "login": "o" } } })
 }
 
 fn original_issues() -> Value {
@@ -102,6 +143,14 @@ fn original_issues() -> Value {
         four,
         five,
     ])
+}
+
+/// The issues of the file `changed.json`, see [`issues`].
+fn changed(root: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(root.join("changed.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// The Project items of the file `projects.json` of the fixture root, when
@@ -274,17 +323,21 @@ fn edits(root: &Path) -> BTreeMap<u64, String> {
         .unwrap_or_default()
 }
 
-/// Whether the request is for a repository named in the file `broken` of the
-/// fixture root, one name per line: GitHub answers it with an error.
-fn broken(root: &Path, request: &str, body: &[u8]) -> bool {
+/// How GitHub fails a request for a repository named in the file `broken` of the
+/// fixture root, one `<name> <failure>` per line. The failure is a status, with
+/// a header behind it or not (`403 x-ratelimit-remaining: 0`), or
+/// `RATE_LIMITED`, which fails the GraphQL queries alone.
+fn broken(root: &Path, request: &str, body: &[u8]) -> Option<String> {
     let body = String::from_utf8_lossy(body);
     fs::read_to_string(root.join("broken"))
         .unwrap_or_default()
         .lines()
-        .any(|name| {
-            request.contains(&format!("/repos/o/{name}/"))
-                || body.contains(&format!("\"repo\":\"{name}\""))
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, failure)| {
+            let queried = body.contains(&format!("\"repo\":\"{name}\""));
+            queried || *failure != "RATE_LIMITED" && request.contains(&format!("/repos/o/{name}/"))
         })
+        .map(|(_, failure)| failure.to_owned())
 }
 
 /// Whether the request asks for Projects and the token lacks `read:project`: the
@@ -334,7 +387,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         }
     }
     let edits = edits(root);
-    let broken = broken(root, request, &body);
+    if access && let Some(failure) = broken(root, request, &body) {
+        return fail(reader.get_mut(), &failure);
+    }
 
     let answer = if !access {
         json!({ "message": "Bad credentials" })
@@ -382,9 +437,13 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
             "data": { "rateLimit": { "cost": 1 }, "repository": repository },
             "errors": errors,
         })
-    } else if request.starts_with("GET /repos/o/r/issues/2") {
-        // The blocker of issue 3, read from the other repositories of the owner.
-        json!({ "number": 2, "state": "open", "state_reason": null, "updated_at": TIME })
+    } else if let Some(number) = request
+        .strip_prefix("GET /repos/o/")
+        .and_then(|path| path.split_once("/issues/"))
+        .and_then(|(_, number)| number.parse::<u64>().ok())
+    {
+        // A blocker, read from the other repositories of the owner.
+        json!({ "number": number, "state": "open", "state_reason": null, "updated_at": TIME })
     } else if request.contains("/issues?") {
         // The issues updated since the watermark: only edited ones are newer.
         let edited: Vec<Value> = edits
@@ -401,17 +460,40 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         json!([])
     };
     let status = match (write, access) {
-        _ if broken => 500,
-        (true, _) => 500,
-        (false, true) => 200,
-        (false, false) => 401,
+        (true, _) => "500",
+        (false, true) => "200",
+        (false, false) => "401",
     };
+    respond(reader.get_mut(), status, "", &answer)
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    header: &str,
+    answer: &Value,
+) -> std::io::Result<()> {
     let answer = answer.to_string();
     write!(
-        reader.get_mut(),
-        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        stream,
+        "HTTP/1.1 {status} X\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
         answer.len()
     )
+}
+
+/// Answers a request with a failure of [`broken`].
+fn fail(stream: &mut TcpStream, failure: &str) -> std::io::Result<()> {
+    if failure == "RATE_LIMITED" {
+        let error = json!({ "type": failure, "message": "API quota is spent" });
+        return respond(stream, "200", "", &json!({ "errors": [error] }));
+    }
+    let (status, header) = failure
+        .split_once(' ')
+        .map_or((failure, String::new()), |(status, header)| {
+            (status, format!("{header}\r\n"))
+        });
+    let answer = json!({ "message": "It\u{1b}[31m failed" });
+    respond(stream, status, &header, &answer)
 }
 
 /// Removed on drop.
@@ -444,6 +526,19 @@ impl Fixture {
         Ok(Self { root, url, log })
     }
 
+    /// The URL of the fake GitHub; with the file `unreachable` in the fixture
+    /// root one that refuses every connection.
+    fn api(&self) -> String {
+        if self.root.join("unreachable").exists() {
+            // The port is free again when the listener is dropped.
+            let address = TcpListener::bind("127.0.0.1:0").and_then(|free| free.local_addr());
+            if let Ok(address) = address {
+                return format!("http://{address}");
+            }
+        }
+        self.url.clone()
+    }
+
     /// `program` in the current directory of the fixture, without anything of
     /// the machine that could reach another store, account or repository.
     pub fn command(&self, program: &str) -> Command {
@@ -473,7 +568,7 @@ impl Fixture {
         command
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GH_TOKEN", TOKEN)
-            .env("PINAX_TEST_API", &self.url);
+            .env("PINAX_TEST_API", self.api());
         command
     }
 

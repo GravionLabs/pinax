@@ -9,16 +9,19 @@
 //! refresh of this repository; the newer of the two wins. Without either it is
 //! unknown, and an unknown blocker counts as open.
 
+mod graph;
 mod milestone;
 mod pull_request;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+pub use graph::{Graph, GraphEdge, GraphFilter, GraphNode};
 pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{
@@ -26,15 +29,16 @@ use crate::store::{
 };
 use crate::sync::rfc3339;
 
-/// Labels that hold an issue back, as in the deliver loop.
-const HOLD_LABELS: [&str; 4] = [
+/// The kinds `ready` lists by default, as the deliver loop does.
+const READY_KINDS: [&str; 2] = ["pbi", "bug"];
+/// Labels that hold an issue back by default, as in the deliver loop.
+const HOLD_LABELS: [&str; 5] = [
     "needs-decision",
     "needs-refinement",
     "interactive",
     "release-test",
+    "decision:*",
 ];
-/// Any label `decision:<type>` holds an issue back, in any case.
-const DECISION_PREFIX: &str = "decision:";
 const READY_LABEL: &str = "ready";
 
 /// An answer and the age of the data it is based on.
@@ -60,6 +64,11 @@ pub struct IssueSummary {
     /// them, and the field is left out of the JSON when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<ClosingPullRequest>,
+    /// The open issues of the repository that wait for it, directly or through
+    /// other open issues; only [`Mirror::ready`] with [`ReadyOrder::Unblocks`]
+    /// counts them, and the field is left out of the JSON otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unblocks: Option<usize>,
 }
 
 impl From<&Issue> for IssueSummary {
@@ -72,18 +81,50 @@ impl From<&Issue> for IssueSummary {
             labels: issue.labels.clone(),
             milestone: issue.milestone.clone(),
             pull_requests: Vec::new(),
+            unblocks: None,
         }
     }
 }
 
-/// What narrows [`Mirror::ready`].
-#[derive(Debug, Clone, Default)]
+/// The order of [`Mirror::ready`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadyOrder {
+    #[default]
+    Number,
+    /// The issues that the most open issues wait for first, then by number.
+    Unblocks,
+}
+
+/// What [`Mirror::ready`] lists. The default is the rules of the deliver loop;
+/// [`crate::sync::configured_ready_filter`] has those of the user.
+#[derive(Debug, Clone)]
 pub struct ReadyFilter {
     /// Only issues with the label `ready`.
     pub ready_label: bool,
     /// Only issues of this milestone, and those below its open Features. The
     /// title is found as by [`Mirror::milestone`].
     pub milestone: Option<String>,
+    /// Only issues of these kinds: the title starts with `[<kind>]` or a label
+    /// has the name, in any case. Empty: every issue without an open sub-issue,
+    /// since a parent is done through its children; one of unknown state counts
+    /// as open.
+    pub kinds: Vec<String>,
+    /// An issue with one of these labels, in any case, is left out; a `*` at
+    /// the end matches any rest. Empty: no label holds an issue back.
+    pub hold_labels: Vec<String>,
+    pub order: ReadyOrder,
+}
+
+impl Default for ReadyFilter {
+    fn default() -> Self {
+        Self {
+            ready_label: false,
+            milestone: None,
+            kinds: READY_KINDS.map(str::to_owned).into(),
+            hold_labels: HOLD_LABELS.map(str::to_owned).into(),
+            order: ReadyOrder::Number,
+        }
+    }
 }
 
 /// Which issues [`Mirror::issues`] lists by their state.
@@ -112,6 +153,17 @@ pub struct IssuesFilter {
     /// Only issues with a Project item whose Status has this name, in any
     /// case and in any Project.
     pub status: Option<String>,
+    /// Only issues with every one of these labels, in any case.
+    pub labels: Vec<String>,
+    /// Only issues that have this milestone themselves; the title is found as
+    /// by [`Mirror::milestone`]. None are listed for an unknown one.
+    pub milestone: Option<String>,
+    /// Only issues assigned to this login, in any case.
+    pub assignee: Option<String>,
+    /// Only the direct sub-issues of this issue of the repository.
+    pub parent: Option<u64>,
+    /// Only issues last updated at this time or later.
+    pub updated_since: Option<SystemTime>,
     /// At most this many, the newest; all without one.
     pub limit: Option<usize>,
 }
@@ -122,6 +174,22 @@ pub struct SearchFilter {
     pub state: StateFilter,
     /// At most this many, the best; all without one.
     pub limit: Option<usize>,
+}
+
+/// The query for [`Mirror::search`] that finds plain words: `words` is split at
+/// white space, and each term is searched as it stands, all of them in one
+/// issue. No character or word has a meaning of its own, so `gh-wrapper` finds
+/// `gh` next to `wrapper`. A term without a letter or digit is left out; `None`
+/// when none is left.
+#[must_use]
+pub fn query_of_words(words: &str) -> Option<String> {
+    let terms: Vec<String> = words
+        // FTS5 ends a query at a NUL.
+        .split(|c: char| c.is_whitespace() || c == '\0')
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
 }
 
 /// An issue whose text matches a search.
@@ -238,6 +306,24 @@ impl Mirror {
     pub fn issues(&self, filter: &IssuesFilter) -> Result<Answer<Vec<ListedIssue>>> {
         let mut stores = Stores::new(self)?;
         let status = filter.status.as_deref().map(str::to_lowercase);
+        let labels: Vec<String> = filter.labels.iter().map(|l| l.to_lowercase()).collect();
+        let assignee = filter.assignee.as_deref().map(str::to_lowercase);
+        // `None` inside: the store knows no milestone of that name.
+        let milestone = filter
+            .milestone
+            .as_deref()
+            .map(|name| stores.milestone_title(name));
+        let parent = filter.parent.map(|number| IssueRef {
+            repo: self.names().2.to_owned(),
+            number,
+        });
+        // The stored times are whole seconds: a fraction counts as the next one.
+        let since = filter.updated_since.map(|time| {
+            let fraction = time
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|duration| duration.subsec_nanos() > 0);
+            rfc3339(time + Duration::from_secs(u64::from(fraction)))
+        });
         let mut selected: Vec<&Issue> = stores
             .own
             .issues
@@ -247,6 +333,26 @@ impl Mirror {
                 status
                     .as_deref()
                     .is_none_or(|status| has_status(issue, status))
+            })
+            .filter(|issue| {
+                labels
+                    .iter()
+                    .all(|wanted| issue.labels.iter().any(|l| l.to_lowercase() == *wanted))
+            })
+            .filter(|issue| {
+                milestone.is_none_or(|title| title.is_some() && issue.milestone.as_deref() == title)
+            })
+            .filter(|issue| {
+                assignee
+                    .as_deref()
+                    .is_none_or(|wanted| issue.assignees.iter().any(|a| a.to_lowercase() == wanted))
+            })
+            .filter(|issue| parent.is_none() || issue.parent == parent)
+            // Timestamps of one format sort as text.
+            .filter(|issue| {
+                since
+                    .as_ref()
+                    .is_none_or(|since| issue.updated_at >= *since)
             })
             .collect();
         selected.sort_by(|a, b| (&b.updated_at, b.number).cmp(&(&a.updated_at, a.number)));
@@ -315,10 +421,12 @@ impl Mirror {
         Ok(stores.answer(detail))
     }
 
-    /// The open PBIs and Bugs without a hold label and without a blocker that
-    /// holds, by number. A blocker holds until it is closed as completed: one
-    /// closed as not planned or as a duplicate still holds, as in the deliver
-    /// loop. The ready mark and `Requires:` lines are not checked.
+    /// The open issues of the kinds of `filter` (PBIs and Bugs by default)
+    /// without a hold label and without a blocker that holds, in the order of
+    /// `filter`. A
+    /// blocker holds until it is closed as completed: one closed as not planned
+    /// or as a duplicate still holds, as in the deliver loop. The ready mark and
+    /// `Requires:` lines are not checked.
     ///
     /// # Errors
     ///
@@ -332,8 +440,9 @@ impl Mirror {
             .values()
             .filter(|issue| {
                 issue.state == State::Open
-                    && (is_kind(issue, "pbi") || is_kind(issue, "bug"))
-                    && !is_held(issue)
+                    && (filter.kinds.is_empty()
+                        || filter.kinds.iter().any(|kind| is_kind(issue, kind)))
+                    && !is_held(issue, &filter.hold_labels)
                     && (!filter.ready_label || has_ready_label(issue))
                     && in_milestone
                         .as_ref()
@@ -343,6 +452,16 @@ impl Mirror {
             .collect();
         let mut ready = Vec::new();
         'candidates: for issue in &candidates {
+            if filter.kinds.is_empty() {
+                for child in &issue.sub_issues {
+                    if stores
+                        .state(child)?
+                        .is_none_or(|known| known.state == State::Open)
+                    {
+                        continue 'candidates;
+                    }
+                }
+            }
             for blocker in &issue.blocked_by {
                 if !stores
                     .state(blocker)?
@@ -354,6 +473,14 @@ impl Mirror {
             let mut summary = IssueSummary::from(issue);
             summary.pull_requests = closing.remove(&issue.number).unwrap_or_default();
             ready.push(summary);
+        }
+        if filter.order == ReadyOrder::Unblocks {
+            let waiting = stores.waiting();
+            for summary in &mut ready {
+                summary.unblocks = Some(count_waiting(&waiting, summary.number));
+            }
+            // Stable: issues with the same count stay by number.
+            ready.sort_by_key(|summary| Reverse(summary.unblocks));
         }
         Ok(stores.answer(ready))
     }
@@ -633,6 +760,27 @@ impl<'a> Stores<'a> {
         Ok(node)
     }
 
+    /// For each blocker of the repository, the open issues of the repository
+    /// that it blocks.
+    fn waiting(&self) -> BTreeMap<u64, Vec<u64>> {
+        let repo = self.mirror.names().2;
+        let mut waiting = BTreeMap::<u64, Vec<u64>>::new();
+        for issue in self.own.issues.values() {
+            if issue.state != State::Open {
+                continue;
+            }
+            for blocker in &issue.blocked_by {
+                if blocker.repo == repo {
+                    waiting
+                        .entry(blocker.number)
+                        .or_default()
+                        .push(issue.number);
+                }
+            }
+        }
+        waiting
+    }
+
     fn milestone_title(&self, name: &str) -> Option<&str> {
         let listed = self
             .own
@@ -692,6 +840,21 @@ impl<'a> Stores<'a> {
     }
 }
 
+/// How many issues wait for `number`, directly or through others; each counts
+/// once, so a cycle ends.
+fn count_waiting(waiting: &BTreeMap<u64, Vec<u64>>, number: u64) -> usize {
+    let mut seen = BTreeSet::from([number]);
+    let mut next = vec![number];
+    while let Some(blocker) = next.pop() {
+        for &issue in waiting.get(&blocker).into_iter().flatten() {
+            if seen.insert(issue) {
+                next.push(issue);
+            }
+        }
+    }
+    seen.len() - 1
+}
+
 /// The issue `reference` in the loaded stores of other repositories.
 fn other_issue<'a>(
     others: &'a BTreeMap<String, Option<Snapshot>>,
@@ -715,19 +878,24 @@ fn has_status(issue: &Issue, lowercase: &str) -> bool {
 
 /// Whether the title or a label names the kind, as in the deliver loop.
 fn is_kind(issue: &Issue, kind: &str) -> bool {
+    let kind = kind.to_lowercase();
     issue
         .level()
-        .is_some_and(|level| level.eq_ignore_ascii_case(kind))
-        || issue
-            .labels
-            .iter()
-            .any(|label| label.eq_ignore_ascii_case(kind))
+        .into_iter()
+        .chain(issue.labels.iter().map(String::as_str))
+        .any(|name| name.to_lowercase() == kind)
 }
 
-fn is_held(issue: &Issue) -> bool {
+/// Whether a label of `issue` is one of `hold_labels`, where a `*` at the end
+/// matches any rest.
+fn is_held(issue: &Issue, hold_labels: &[String]) -> bool {
     issue.labels.iter().any(|label| {
-        HOLD_LABELS.contains(&label.as_str())
-            || label.to_ascii_lowercase().starts_with(DECISION_PREFIX)
+        let label = label.to_lowercase();
+        hold_labels.iter().any(|held| {
+            let held = held.to_lowercase();
+            held.strip_suffix('*')
+                .map_or(label == held, |prefix| label.starts_with(prefix))
+        })
     })
 }
 

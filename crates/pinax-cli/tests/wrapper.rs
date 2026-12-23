@@ -210,6 +210,15 @@ fn ok(stdout: &str) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn help_arguments_of_gh_reach_gh() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.gh(&["--help"], &[])?;
+    sandbox.gh(&["help"], &[])?;
+    assert_eq!(sandbox.calls(), [["--help"], ["help"]]);
+    Ok(())
+}
+
+#[test]
 fn a_304_prints_the_stored_answer_and_logs_hit() -> Outcome {
     let sandbox = Sandbox::new()?;
     let args = ["api", "repos/o/r/milestones"];
@@ -1222,7 +1231,17 @@ mod issue_view {
 
         let config = mirrored.fixture.root.join("pinax").join("config.toml");
         fs::write(&config, "max-age = 0\n")?;
-        fs::write(mirrored.fixture.root.join("broken"), "r\n")?;
+        fs::write(mirrored.fixture.root.join("broken"), "r 404\n")?;
+        mirrored.passes_for(&view, &[], "refresh")
+    }
+
+    #[test]
+    fn an_unreachable_server_leaves_the_read_to_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        let view = ["issue", "view", "7", "--json", "title", "-R", "o/r"];
+        fs::write(mirrored.fixture.root.join("unreachable"), "")?;
         mirrored.passes_for(&view, &[], "refresh")
     }
 

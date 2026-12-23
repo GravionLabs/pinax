@@ -168,7 +168,7 @@ fn ready_matches_the_loop_rules_on_a_real_repository() -> TestResult {
 
     let marked = mirror.ready(&ReadyFilter {
         ready_label: true,
-        milestone: None,
+        ..ReadyFilter::default()
     })?;
     assert_eq!(numbers(&marked.result), [1544, 1565, 1852]);
     Ok(())
@@ -325,7 +325,7 @@ fn ready_takes_pbis_and_bugs_without_a_hold_label() -> TestResult {
             issue(4, "[Feature] a capability"),
             labeled(pbi(5), &["needs-decision"]),
             labeled(pbi(6), &["needs-refinement"]),
-            labeled(pbi(7), &["interactive"]),
+            labeled(pbi(7), &["Interactive"]),
             labeled(pbi(8), &["release-test"]),
             labeled(pbi(9), &["Decision:store"]),
             closed(pbi(10), "completed"),
@@ -336,6 +336,49 @@ fn ready_takes_pbis_and_bugs_without_a_hold_label() -> TestResult {
     let ready = mirror.ready(&ReadyFilter::default())?;
 
     assert_eq!(numbers(&ready.result), [1, 2, 3, 11]);
+    Ok(())
+}
+
+#[test]
+fn ready_without_kinds_leaves_out_a_parent_with_an_open_or_unknown_sub_issue() -> TestResult {
+    let root = TempDir::new()?;
+    let parent = |number, children: &[(&str, u64)]| {
+        let mut parent = issue(number, "a parent");
+        parent.sub_issues = children
+            .iter()
+            .map(|&(repo, number)| reference(repo, number))
+            .collect();
+        parent
+    };
+    store(
+        &root.0,
+        "poimen",
+        Some(YESTERDAY),
+        vec![closed(pbi(1), "completed"), pbi(2)],
+    )?;
+    let mirror = store(
+        &root.0,
+        "pinax",
+        Some(NOW),
+        vec![
+            closed(pbi(1), "completed"),
+            closed(pbi(2), "not_planned"),
+            issue(3, "no level"),
+            parent(11, &[("pinax", 1), ("pinax", 2), ("poimen", 1)]),
+            parent(12, &[("pinax", 1), ("pinax", 3)]),
+            parent(13, &[("poimen", 2)]),
+            parent(14, &[("elsewhere", 1)]),
+        ],
+    )?;
+
+    let ready = mirror.ready(&ReadyFilter {
+        kinds: Vec::new(),
+        ..ReadyFilter::default()
+    })?;
+
+    assert_eq!(numbers(&ready.result), [3, 11]);
+    // The older of the two stores it read.
+    assert_eq!(ready.as_of.as_deref(), Some("2026-12-19T10:00:00Z"));
     Ok(())
 }
 
@@ -358,8 +401,8 @@ fn ready_of_a_milestone_includes_the_work_below_its_open_features() -> TestResul
     )?;
     let of = |name: &str| {
         mirror.ready(&ReadyFilter {
-            ready_label: false,
             milestone: Some(name.to_owned()),
+            ..ReadyFilter::default()
         })
     };
 
@@ -478,8 +521,8 @@ fn updated(mut issue: Issue, day: u8) -> Issue {
 fn listed_numbers(mirror: &Mirror, state: StateFilter, limit: Option<usize>) -> Result<Vec<u64>> {
     let answer = mirror.issues(&IssuesFilter {
         state,
-        status: None,
         limit,
+        ..IssuesFilter::default()
     })?;
     Ok(answer.result.iter().map(|issue| issue.number).collect())
 }
@@ -575,8 +618,8 @@ fn issues_carry_their_fields_parent_sub_issue_counts_and_blockers() -> TestResul
 
     let answer = mirror.issues(&IssuesFilter {
         state: StateFilter::Open,
-        status: None,
         limit: Some(1),
+        ..IssuesFilter::default()
     })?;
 
     assert_eq!(
