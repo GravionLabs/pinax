@@ -5,12 +5,29 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.20.0] — 2026-12-23
+
+### Bug Fixes
+- **search**: Plain words are searched, FTS5 syntax is an option (#107) (#147)
+
+
+### Features
+- **config**: The kinds and hold labels of ready are settings (#114) (#150)
+- **cli**: One command line with a help for every command (#109) (#152)
+- **cli**: Shell completions (#110) (#153)
+- **query**: List filters by label, milestone, assignee, parent and change time (#111) (#154)
+- **query**: Ready ordered by what an issue unblocks (#112) (#155)
+- **cli**: The dependencies of open issues as a Mermaid graph (#113) (#156)
+- **query**: Answer from the copy when GitHub cannot be reached (#108) (#157)
+
+
 ## [0.19.0] — 2026-12-23
 
 ### Documentation
 - **site**: Landing page with hero, feature cards and navigation (#117) (#141)
 - **site**: How pinax works, with a diagram and examples (#118) (#142)
 - **site**: Commands and gh wrapper pages that can be scanned (#119) (#143)
+- Update CHANGELOG.md for v0.19.0 [skip ci]
 
 
 ### Features
