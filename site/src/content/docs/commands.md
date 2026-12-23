@@ -29,6 +29,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax wrapper-status`](/gh-wrapper#set-up) | Say whether the wrapper is in use |
 | [`pinax remove-wrapper`](/gh-wrapper#set-up) | Delete the wrapper |
 | [`pinax report [--day <YYYY-MM-DD>]`](/report) | Who uses the quota on one UTC day (default: today) |
+| [`pinax completions <shell>`](#completions) | Print the completion script of a shell |
 | `pinax --version`, `-V` | `pinax <version>` |
 
 `pinax --help`, `-h` and `help` list every command and exit 0. `pinax <command> --help` and `pinax help <command>` show the help of one command; everything after `pinax gh` goes to `gh` unchanged. `pinax` without arguments prints the list to stderr and exits 2, as do unknown commands and wrong arguments, with a hint.
@@ -228,6 +229,22 @@ With `--global` the registered command has no `--repo`, so the server serves the
 On a terminal it asks before each of the two and installs nothing without a yes. Without a terminal, or with `--json`, it asks nothing and prints the commands. `--wrapper` and `--mcp` answer with yes, for scripts.
 
 Running it again is safe: what is installed already stays as it is. A wrapper or a harness call that fails is reported with the commands to run; the sync stays and the exit code is 0. With `--json`, check the `state` of each entry. Without `--global`, when `--repo` names another repository than the `origin` of the current directory, the registered server gets `--repo` too. `--account` is used for this run only; `init` prints the `pinax config set` call that keeps it.
+
+## Completions
+
+`pinax completions <shell>` prints the completion script of `bash`, `zsh`, `fish`, `powershell` or `elvish` to stdout; another name exits 2 with these names. The script completes commands, options and the fixed values of options such as `--state` and `--harness`, not issue numbers or milestones.
+
+pinax writes no file and no shell profile: add the line of your shell yourself. It loads the script of the installed version each time the shell starts.
+
+| Shell | File | Line |
+| --- | --- | --- |
+| bash | `~/.bashrc` | `eval "$(pinax completions bash)"` |
+| zsh | `~/.zshrc`, after `compinit` | `eval "$(pinax completions zsh)"` |
+| fish | `~/.config/fish/config.fish` | `pinax completions fish \| source` |
+| PowerShell | the file `$PROFILE` names | `pinax completions powershell \| Out-String \| Invoke-Expression` |
+| Elvish | `~/.config/elvish/rc.elv` | `eval (pinax completions elvish \| slurp)` |
+
+Without `compinit` in `~/.zshrc`, add `autoload -Uz compinit && compinit` before the line.
 
 ## JSON output
 

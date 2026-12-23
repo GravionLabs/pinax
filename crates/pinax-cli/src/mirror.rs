@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
     Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
@@ -192,6 +193,11 @@ enum Verb {
     RemoveWrapper(WrapperDirectory),
     /// Say whether the wrapper is in use
     WrapperStatus(WrapperDirectory),
+    /// Print the completion script of a shell
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 }
 
 #[derive(Args)]
@@ -1286,7 +1292,15 @@ fn answer(command: Verb) -> Result<String, Failure> {
         Verb::SetupWrapper(at) => wrapper_of(at, wrapper::setup),
         Verb::RemoveWrapper(at) => wrapper_of(at, wrapper::remove),
         Verb::WrapperStatus(at) => wrapper_of(at, |directory| Ok(wrapper::status(directory))),
+        Verb::Completions { shell } => completions(shell),
     }
+}
+
+/// The completion script of `shell`, of the commands of [`Cli`].
+fn completions(shell: Shell) -> Result<String, Failure> {
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "pinax", &mut script);
+    String::from_utf8(script).map_err(|error| Failure::Error(error.to_string()))
 }
 
 /// `init`, for the repository of `--repo` or of `origin`.
