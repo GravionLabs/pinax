@@ -1,7 +1,8 @@
 # Release on main (model: GravionLabs/porthmeus). Push to main (the merge of a pull request):
 #   ci.yml -> determine-version (GitVersion.yml) -> gh-release: set-version.sh writes the version into Cargo.toml,
 #   git-cliff writes CHANGELOG.md, both are committed to main in one [skip ci] commit tagged v<version>, then the
-#   GitHub Release is created -> release-binaries.yml builds the tagged commit and attaches the archives.
+#   GitHub Release is created -> release-binaries.yml builds the tagged commit and attaches the archives
+#   -> homebrew: writes the formula of the version into GravionLabs/homebrew-tap.
 # GH_PAT: classic PAT with scope `repo` of a repository admin; it pushes the release commit past the main ruleset.
 name: Release
 
@@ -63,3 +64,70 @@ jobs:
     uses: ./.github/workflows/release-binaries.yml
     with:
       tag: v${{ needs.release.outputs.version }}
+
+  # Formula/pinax.rb of GravionLabs/homebrew-tap gets the version and the checksums of the published release. Runs only
+  # after the archives are uploaded; when it fails the release stays as it is and the job can be run again.
+  homebrew:
+    name: Homebrew formula
+    needs: [release, binaries]
+    # a pre-release gets no formula
+    if: ${{ !contains(needs.release.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # checkout and the .sha256 files of the release
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "v$VERSION" --pattern '*.tar.gz.sha256' --dir sums --repo "$GITHUB_REPOSITORY"
+          cat sums/*.sha256 > checksums
+          bash .github/scripts/homebrew-formula.sh "$VERSION" checksums > pinax.rb
+          ruby -c pinax.rb
+
+      - name: Create the token for the tap
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: GravionLabs
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: GravionLabs/homebrew-tap
+          token: ${{ steps.app.outputs.token }}
+          path: tap
+          persist-credentials: false
+
+      - name: Push the formula to the tap
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Formula
+          cp pinax.rb tap/Formula/pinax.rb
+          cd tap
+          git add Formula/pinax.rb
+          if git diff --cached --quiet; then
+            echo "the formula already has $VERSION"
+            exit 0
+          fi
+          git diff --cached
+          user_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git commit -m "pinax $VERSION"
+          # the token is only in this URL: nothing is written to the configuration of the checkout
+          git push "https://x-access-token:${GH_TOKEN}@github.com/GravionLabs/homebrew-tap.git" HEAD:main

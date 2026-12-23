@@ -1,6 +1,6 @@
-# fmt, clippy and tests on the three supported systems. The job `ci` always runs last and is the single check to
-# require on a branch (with `pr-checks / PR checks`). The matrix job names ubuntu-latest, macos-latest and
-# windows-latest stay as they are, so a ruleset that still requires them stays satisfied.
+# fmt, clippy and tests on the three supported systems, and the tests of .github/scripts. The job `ci` always runs last
+# and is the single check to require on a branch (with `pr-checks / PR checks`). The matrix job names ubuntu-latest,
+# macos-latest and windows-latest stay as they are, so a ruleset that still requires them stays satisfied.
 # Pushes to main run these through release.yml (workflow_call).
 name: CI
 
@@ -34,11 +34,22 @@ jobs:
           persist-credentials: false
       - uses: GravionLabs/ci/rust/ci@v1
 
+  scripts:
+    name: Release scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the Homebrew formula script
+        run: bash .github/scripts/homebrew-formula.test.sh
+
   # The one check to require: red when a needed job failed or was cancelled.
   ci:
     name: ci
     if: always()
-    needs: [check]
+    needs: [check, scripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

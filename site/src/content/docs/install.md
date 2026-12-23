@@ -1,9 +1,19 @@
 ---
 title: Install
-description: Release archives, a build from source and what pinax needs to run.
+description: Homebrew, release archives, a build from source and what pinax needs to run.
 ---
 
 pinax runs on Linux, macOS and Windows.
+
+## Homebrew
+
+On macOS and Linux:
+
+```sh
+brew install gravionlabs/tap/pinax
+```
+
+This installs the binary of the latest release and nothing else: `pinax init` is not run, see [Set up](#set-up).
 
 ## Release archive
 
