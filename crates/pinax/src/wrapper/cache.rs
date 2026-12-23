@@ -28,11 +28,24 @@ const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 /// A cacheable call.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Read<'a> {
+pub(super) struct Read<'a> {
     route: &'a str,
+    /// `None`: the host `gh api` takes.
+    host: Option<&'a str>,
     headers: Vec<&'a str>,
     jq: Option<&'a str>,
     silent: bool,
+}
+
+impl<'a> Read<'a> {
+    /// The read of a route on a host, with no header of its own.
+    pub(super) fn of(route: &'a str, host: &'a str) -> Self {
+        Self {
+            route,
+            host: Some(host),
+            ..Self::default()
+        }
+    }
 }
 
 /// What a call prints when the cache answers it.
@@ -103,19 +116,39 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
         Some(filter) => Some((find_jq()?, filter)),
         None => None,
     };
-    let host = env::var("GH_HOST")
-        .ok()
-        .filter(|host| !host.is_empty())
-        .unwrap_or_else(|| "github.com".to_owned());
+    let answer = fetch(gh, &read)?;
+    let mut stdout = match jq {
+        Some((jq, filter)) => apply_jq(&jq, filter, &answer.stdout)?,
+        None => answer.stdout,
+    };
+    if read.silent {
+        stdout.clear();
+    }
+    Some(Answer { stdout, ..answer })
+}
+
+/// The body of a revalidated or a new response, before `--jq` and `--silent`.
+/// `None` for an error of `gh` or GitHub.
+pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Option<Answer> {
+    let host = match read.host {
+        Some(host) => host.to_owned(),
+        None => env::var("GH_HOST")
+            .ok()
+            .filter(|host| !host.is_empty())
+            .unwrap_or_else(|| "github.com".to_owned()),
+    };
     let token = token(gh, &host)?;
     let directory = state_home()?.join("gh-cache");
-    let id = entry_id(&host, &token, &read);
+    let id = entry_id(&host, &token, read);
     let entry = read_entry(&directory, &id);
 
     let mut request = gh.command();
     request.args(["api", read.route]);
     for header in &read.headers {
         request.args(["-H", header]);
+    }
+    if let Some(host) = read.host {
+        request.args(["--hostname", host]);
     }
     request.arg("-i");
     if let Some(entry) = &entry {
@@ -141,15 +174,8 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
         }
         _ => return None,
     };
-    let mut stdout = match jq {
-        Some((jq, filter)) => apply_jq(&jq, filter, &body)?,
-        None => body,
-    };
-    if read.silent {
-        stdout.clear();
-    }
     Some(Answer {
-        stdout,
+        stdout: body,
         stderr: if hit { Vec::new() } else { output.stderr },
         hit,
     })
@@ -461,6 +487,7 @@ mod tests {
             plain,
             Some(Read {
                 route: "repos/o/r",
+                host: None,
                 headers: vec!["Accept: a"],
                 jq: Some(".x"),
                 silent: true,

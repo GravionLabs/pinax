@@ -950,7 +950,7 @@ mod issue_view {
         "\n"
     );
 
-    struct Mirrored {
+    pub(super) struct Mirrored {
         fixture: Fixture,
         /// The fake `gh`, and `jq` when the machine has it.
         path: OsString,
@@ -1018,7 +1018,7 @@ mod issue_view {
         }
 
         /// With `no_closes` no pull request of the fake GitHub closes an issue.
-        fn started(no_closes: bool) -> Result<Self, Box<dyn Error>> {
+        pub(super) fn started(no_closes: bool) -> Result<Self, Box<dyn Error>> {
             let files: &[_] = if no_closes { &[("no-closes", "")] } else { &[] };
             let mirrored = Self::with_files(files)?;
             mirrored.mirror()?.write_issue(&seven())?;
@@ -1081,7 +1081,11 @@ mod issue_view {
             Ok(outcome.to_owned())
         }
 
-        fn gh(&self, args: &[&str], variables: &[(&str, &str)]) -> std::io::Result<Output> {
+        pub(super) fn gh(
+            &self,
+            args: &[&str],
+            variables: &[(&str, &str)],
+        ) -> std::io::Result<Output> {
             let mut command = self.fixture.command(PINAX);
             for name in [
                 "GH_HOST",
@@ -1103,10 +1107,27 @@ mod issue_view {
         }
 
         /// The calls the fake `gh` got.
-        fn calls(&self) -> usize {
+        pub(super) fn calls(&self) -> usize {
             fs::read_to_string(self.fixture.root.join("calls"))
                 .unwrap_or_default()
                 .lines()
+                .count()
+        }
+
+        /// The calls after the first `since` without those the wrapper makes to
+        /// read live: `gh auth token` and `gh api … -i`.
+        fn runs(&self, since: usize) -> usize {
+            fs::read_to_string(self.fixture.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .skip(since)
+                .filter_map(|line| serde_json::from_str::<Vec<String>>(line).ok())
+                .filter(|args| {
+                    let own = args.starts_with(&["auth".to_owned(), "token".to_owned()])
+                        || args.first().is_some_and(|arg| arg == "api")
+                            && args.iter().any(|arg| arg == "-i");
+                    !own
+                })
                 .count()
         }
 
@@ -1127,7 +1148,7 @@ mod issue_view {
             last.split('\t').skip(9).map(str::to_owned).collect()
         }
 
-        fn outcome(&self) -> String {
+        pub(super) fn outcome(&self) -> String {
             self.tail().into_iter().next().unwrap_or_default()
         }
 
@@ -1142,7 +1163,7 @@ mod issue_view {
             let before = self.calls();
             let output = self.gh(args, variables)?;
             assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
-            assert_eq!(self.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(self.runs(before), 1, "{args:?} {variables:?}");
             assert_eq!(self.last_call(), args, "{variables:?}");
             assert_eq!(self.tail(), ["pass", reason], "{args:?} {variables:?}");
             Ok(())
@@ -1382,7 +1403,7 @@ mod issue_view {
             let before = mirrored.calls();
             let output = mirrored.gh(args, variables)?;
             assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
-            assert_eq!(mirrored.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(mirrored.runs(before), 1, "{args:?} {variables:?}");
             assert_eq!(mirrored.outcome(), "pass", "{args:?} {variables:?}");
         }
         Ok(())
@@ -1876,7 +1897,7 @@ mod issue_view {
             let before = mirrored.calls();
             let output = mirrored.gh(&args, variables)?;
             assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
-            assert_eq!(mirrored.calls(), before + 1, "{args:?} {variables:?}");
+            assert_eq!(mirrored.runs(before), 1, "{args:?} {variables:?}");
             assert_eq!(mirrored.outcome(), "pass", "{args:?} {variables:?}");
         }
         // No copy of the repository.
@@ -2208,6 +2229,557 @@ mod issue_view {
             mirrored.git(&["init", "-q", "-b", "feat/x"])?;
             mirrored.gh(&["pr", command], &[("GH_REPO", "o/r")])?;
             assert_eq!(marked(&mirrored.mirror()?)?, Some(vec![5]), "{command}");
+        }
+        Ok(())
+    }
+}
+
+/// `gh pr view <n> --json` read live with the `ETag` cache.
+mod live_pull {
+    use super::issue_view::Mirrored;
+    use super::{Outcome, Sandbox, ok, printed, which};
+    use serde_json::{Value, json};
+
+    const ROUTE: &str = "repos/o/r/pulls/10";
+    const FIELDS: &str = "number,title,state,isDraft,headRefName,headRefOid,baseRefName,url,body,\
+                          createdAt,updatedAt,closedAt,mergedAt,id";
+    const VIEW: [&str; 7] = ["pr", "view", "10", "--json", "headRefOid", "-R", "o/r"];
+
+    /// The part of a REST answer that matters, and more that does not.
+    fn pull(head: &str) -> Value {
+        json!({
+            "url": "https://api.github.com/repos/O/r/pulls/10",
+            "html_url": "https://github.com/O/r/pull/10",
+            "node_id": "PR_kwDOWab3T88AAAABZIu78A",
+            "number": 10,
+            "state": "open",
+            "draft": true,
+            "title": "feat: <b> & co",
+            "body": "line\r\nnext \u{2028}",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-05T00:00:00Z",
+            "closed_at": null,
+            "merged_at": null,
+            "merged": false,
+            "mergeable": true,
+            "head": { "ref": "feat/10-x", "sha": head, "label": "O:feat/10-x" },
+            "base": { "ref": "main", "sha": "b0", "label": "O:main" },
+        })
+    }
+
+    fn with(changes: &[(&str, Value)]) -> String {
+        let mut pull = pull("c1");
+        for (name, value) in changes {
+            pull[*name] = value.clone();
+        }
+        pull.to_string()
+    }
+
+    #[test]
+    fn every_field_is_printed_as_gh_prints_it() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let at = "2026-12-06T00:00:00Z";
+        let open = concat!(
+            r#"{"baseRefName":"main","body":"line\r\nnext \u2028","closedAt":null,"#,
+            r#""createdAt":"2026-12-01T00:00:00Z","headRefName":"feat/10-x","headRefOid":"c1","#,
+            r#""id":"PR_kwDOWab3T88AAAABZIu78A","isDraft":true,"mergedAt":null,"number":10,"#,
+            r#""state":"OPEN","title":"feat: <b> & co","#,
+            r#""updatedAt":"2026-12-05T00:00:00Z","url":"https://github.com/O/r/pull/10"}"#,
+            "\n"
+        );
+        sandbox.upstream(ROUTE, "W/\"open\"", &with(&[]));
+        for selector in ["10", "#10"] {
+            let args = ["pr", "view", selector, "--json", FIELDS, "-R", "o/r"];
+            assert_eq!(printed(&sandbox.gh(&args, &[])?), ok(open), "{selector}");
+        }
+
+        let states = ["pr", "view", "10", "--json", "state,closedAt,mergedAt,body"];
+        for (etag, changes, expected) in [
+            (
+                "W/\"closed\"",
+                &[("state", json!("closed")), ("closed_at", json!(at))][..],
+                r#"{"body":"line\r\nnext \u2028","closedAt":"2026-12-06T00:00:00Z","mergedAt":null,"state":"CLOSED"}"#,
+            ),
+            (
+                "W/\"merged\"",
+                &[
+                    ("state", json!("closed")),
+                    ("closed_at", json!(at)),
+                    ("merged_at", json!(at)),
+                    ("body", Value::Null),
+                ],
+                r#"{"body":"","closedAt":"2026-12-06T00:00:00Z","mergedAt":"2026-12-06T00:00:00Z","state":"MERGED"}"#,
+            ),
+        ] {
+            sandbox.upstream(ROUTE, etag, &with(changes));
+            let output = sandbox.gh(&states, &[("GH_REPO", "o/r")])?;
+            assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unchanged_pull_request_is_a_hit_and_a_new_commit_is_seen() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        sandbox.upstream(ROUTE, "W/\"1\"", &pull("c1").to_string());
+        for (head, etag, outcome) in [
+            ("c1", "W/\"1\"", "miss"),
+            ("c1", "W/\"1\"", "hit"),
+            ("c2", "W/\"2\"", "miss"),
+            ("c2", "W/\"2\"", "hit"),
+        ] {
+            sandbox.upstream(ROUTE, etag, &pull(head).to_string());
+            let output = sandbox.gh(&VIEW, &[])?;
+            let expected = format!("{{\"headRefOid\":\"{head}\"}}\n");
+            assert_eq!(printed(&output), ok(&expected), "{head} {outcome}");
+            let line = sandbox.log().pop().unwrap_or_default();
+            assert_eq!(
+                line.get(8..),
+                Some(&["pr view".to_owned(), outcome.to_owned()][..])
+            );
+        }
+        // `gh pr view` itself never ran.
+        assert!(sandbox.calls().iter().all(|args| args[0] != "pr"));
+        assert_eq!(sandbox.api_calls(0).len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn the_entry_is_that_of_gh_api_and_the_host_is_the_one_named() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        sandbox.upstream(ROUTE, "W/\"1\"", &pull("c1").to_string());
+        sandbox.gh(&["api", ROUTE], &[])?;
+        sandbox.gh(&VIEW, &[])?;
+        assert_eq!(sandbox.outcome(), "hit");
+
+        let mut other = VIEW;
+        other[6] = "ghe.example.com/o/r";
+        let output = sandbox.gh(&other, &[])?;
+        assert_eq!(printed(&output), ok("{\"headRefOid\":\"c1\"}\n"));
+        // Another host is another entry.
+        assert_eq!(sandbox.outcome(), "miss");
+        let call = sandbox.api_calls(0).pop().unwrap_or_default();
+        let host = call.windows(2).find(|pair| pair[0] == "--hostname");
+        assert_eq!(host.map(|pair| pair[1].as_str()), Some("ghe.example.com"));
+        Ok(())
+    }
+
+    #[test]
+    fn jq_gives_the_bare_commit() -> Outcome {
+        let Some(jq) = which(if cfg!(windows) { "jq.exe" } else { "jq" }) else {
+            return Ok(());
+        };
+        let sandbox = Sandbox::new()?;
+        sandbox.upstream(ROUTE, "W/\"1\"", &pull("c1").to_string());
+        let directory = jq.parent().ok_or("jq has no directory")?.to_owned();
+        let path = std::env::join_paths([sandbox.root.join("fake"), directory])?;
+        let path = path.to_str().ok_or("PATH is not UTF-8")?;
+        let args = [&VIEW[..], &["--jq", ".headRefOid"]].concat();
+        let output = sandbox.gh(&args, &[("PATH", path)])?;
+        assert_eq!(printed(&output), ok("c1\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn what_it_cannot_read_runs_gh_unchanged_with_its_reason() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        sandbox.upstream(ROUTE, "W/\"1\"", &pull("c1").to_string());
+        for (args, variables, reason, reads) in [
+            (
+                &["pr", "view", "10", "--json", "headRefOid,mergeable"][..],
+                &[][..],
+                "field:headRefOid",
+                0,
+            ),
+            (
+                &["pr", "view", "feat/10-x", "--json", "headRefOid"],
+                &[],
+                "field:headRefOid",
+                0,
+            ),
+            (
+                &["pr", "view", "--json", "headRefOid"],
+                &[],
+                "field:headRefOid",
+                0,
+            ),
+            (
+                &["pr", "view", "10", "--json", "headRefOid", "--comments"],
+                &[],
+                "flag:--comments",
+                0,
+            ),
+            (
+                &["pr", "list", "--json", "headRefOid"],
+                &[],
+                "field:headRefOid",
+                0,
+            ),
+            (
+                &["pr", "view", "10", "--json", "headRefOid"],
+                &[("GITHUB_QUOTA_CACHE", "off")],
+                "off",
+                0,
+            ),
+            (
+                &["pr", "view", "10", "--json", "headRefOid"],
+                &[("GH_FORCE_TTY", "1")],
+                "tty",
+                0,
+            ),
+            // No `jq` on PATH: known before anything is read.
+            (
+                &["pr", "view", "10", "--json", "headRefOid", "--jq", "."],
+                &[],
+                "field:headRefOid",
+                0,
+            ),
+            // A 404: `gh` says what is wrong.
+            (
+                &["pr", "view", "99", "--json", "headRefOid"],
+                &[],
+                "field:headRefOid",
+                1,
+            ),
+        ] {
+            let args = [args, &["-R", "o/r"]].concat();
+            let before = sandbox.calls().len();
+            let output = sandbox.gh(&args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(sandbox.api_calls(before).len(), reads, "{args:?}");
+            assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+            let line = sandbox.log().pop().unwrap_or_default();
+            let tail = ["pass".to_owned(), reason.to_owned()];
+            assert_eq!(line.get(9..), Some(&tail[..]), "{args:?} {variables:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_copy_still_answers_what_it_holds() -> Outcome {
+        let mirrored = Mirrored::started(true)?;
+        let sandbox = Sandbox::new()?;
+        sandbox.upstream(ROUTE, "W/\"1\"", &pull("c1").to_string());
+        let server = [("FAKE_GH_SERVER", sandbox.server.as_str())];
+        let args = ["pr", "view", "10", "--json", "number,isDraft", "-R", "o/r"];
+        let output = mirrored.gh(&args, &server)?;
+        assert_eq!(printed(&output), ok("{\"isDraft\":false,\"number\":10}\n"));
+        assert_eq!(mirrored.outcome(), "mirror");
+        assert_eq!(mirrored.calls(), 0);
+
+        // The copy is young, and the commit is that of the server all the same.
+        for head in ["c1", "c2"] {
+            sandbox.upstream(ROUTE, &format!("W/\"{head}\""), &pull(head).to_string());
+            let output = mirrored.gh(&VIEW, &server)?;
+            let expected = format!("{{\"headRefOid\":\"{head}\"}}\n");
+            assert_eq!(printed(&output), ok(&expected));
+            assert_eq!(mirrored.outcome(), "miss");
+        }
+        Ok(())
+    }
+}
+
+mod live_comments {
+    use super::issue_view::Mirrored;
+    use super::{Outcome, Sandbox, ok, printed, which};
+    use serde_json::{Value, json};
+
+    const ROUTE: &str = "repos/o/r/issues/7/comments?per_page=100";
+    const RAW: [&str; 6] = ["issue", "view", "7", "--comments", "-R", "o/r"];
+    const JSON: [&str; 7] = ["issue", "view", "7", "--json", "comments", "-R", "o/r"];
+
+    /// The part of a REST answer that matters, and more that does not.
+    fn comment(id: u64, login: &str, kind: &str, body: &str) -> Value {
+        json!({
+            "id": id,
+            "node_id": format!("IC_{id}"),
+            "html_url": format!("https://github.com/O/r/issues/7#issuecomment-{id}"),
+            "user": { "login": login, "type": kind },
+            "author_association": "OWNER",
+            "body": body,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "minimized": null,
+            "reactions": { "total_count": 0, "+1": 0 },
+        })
+    }
+
+    fn three() -> Value {
+        let mut edited = comment(2, "octocat", "User", "a < b & c\r\nnext \u{2028}");
+        edited["updated_at"] = json!("2026-12-02T00:00:00Z");
+        edited["author_association"] = json!("CONTRIBUTOR");
+        json!([
+            comment(1, "me", "User", "first"),
+            edited,
+            comment(3, "github-actions[bot]", "Bot", "<!-- mark -->"),
+        ])
+    }
+
+    fn sandbox(comments: &Value) -> Result<Sandbox, Box<dyn std::error::Error>> {
+        let sandbox = Sandbox::new()?;
+        sandbox.upstream("user", "W/\"me\"", "{\"login\":\"me\"}");
+        sandbox.upstream("repos/o/r/issues/7", "W/\"i\"", "{\"number\":7}");
+        sandbox.upstream(ROUTE, "W/\"1\"", &comments.to_string());
+        Ok(sandbox)
+    }
+
+    #[test]
+    fn the_raw_form_is_that_of_gh() -> Outcome {
+        let one = json!([comment(1, "me", "User", "first")]);
+        let first =
+            "author:\tme\nassociation:\towner\nedited:\tfalse\nstatus:\tnone\n--\nfirst\n--\n";
+        let rest = concat!(
+            "author:\toctocat\nassociation:\tcontributor\nedited:\ttrue\nstatus:\tnone\n",
+            "--\na < b & c\r\nnext \u{2028}\n--\n",
+            "author:\tgithub-actions\nassociation:\towner\nedited:\tfalse\nstatus:\tnone\n",
+            "--\n<!-- mark -->\n--\n"
+        );
+        for (comments, expected) in [
+            (json!([]), String::new()),
+            (one, first.to_owned()),
+            (three(), format!("{first}{rest}")),
+        ] {
+            let sandbox = sandbox(&comments)?;
+            for args in [
+                &RAW[..],
+                &["issue", "view", "#7", "-c", "-R", "o/r"],
+                &["issue", "view", "-R=o/r", "--comments", "7"],
+            ] {
+                assert_eq!(printed(&sandbox.gh(args, &[])?), ok(&expected), "{args:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_json_form_is_that_of_gh() -> Outcome {
+        let expected = concat!(
+            r#"{"comments":[{"id":"IC_1","author":{"login":"me"},"authorAssociation":"OWNER","#,
+            r#""body":"first","createdAt":"2026-12-01T00:00:00Z","includesCreatedEdit":false,"#,
+            r#""isMinimized":false,"minimizedReason":"","reactionGroups":[],"#,
+            r#""url":"https://github.com/O/r/issues/7#issuecomment-1","viewerDidAuthor":true},"#,
+            r#"{"id":"IC_2","author":{"login":"octocat"},"authorAssociation":"CONTRIBUTOR","#,
+            r#""body":"a < b & c\r\nnext \u2028","createdAt":"2026-12-01T00:00:00Z","#,
+            r#""includesCreatedEdit":true,"#,
+            r#""isMinimized":false,"minimizedReason":"","reactionGroups":[],"#,
+            r#""url":"https://github.com/O/r/issues/7#issuecomment-2","viewerDidAuthor":false},"#,
+            r#"{"id":"IC_3","author":{"login":"github-actions"},"authorAssociation":"OWNER","#,
+            r#""body":"<!-- mark -->","createdAt":"2026-12-01T00:00:00Z","#,
+            r#""includesCreatedEdit":false,"#,
+            r#""isMinimized":false,"minimizedReason":"","reactionGroups":[],"#,
+            r#""url":"https://github.com/O/r/issues/7#issuecomment-3","viewerDidAuthor":false}]}"#,
+            "\n"
+        );
+        assert_eq!(printed(&sandbox(&three())?.gh(&JSON, &[])?), ok(expected));
+        let output = sandbox(&json!([]))?.gh(&JSON, &[])?;
+        assert_eq!(printed(&output), ok("{\"comments\":[]}\n"));
+        Ok(())
+    }
+
+    /// `gh` prints an error for it in the raw form, and the comments as JSON.
+    #[test]
+    fn the_raw_form_of_a_pull_request_is_left_to_gh() -> Outcome {
+        let mut comment = comment(1, "me", "User", "first");
+        comment["html_url"] = json!("https://github.com/O/r/pull/7#issuecomment-1");
+        for comments in [json!([comment]), json!([])] {
+            let sandbox = sandbox(&comments)?;
+            let pull = "{\"number\":7,\"pull_request\":{}}";
+            sandbox.upstream("repos/o/r/issues/7", "W/\"p\"", pull);
+            assert_eq!(printed(&sandbox.gh(&RAW, &[])?), ok("write ok\n"));
+            assert_eq!(sandbox.outcome(), "pass");
+            sandbox.gh(&JSON, &[])?;
+            assert_ne!(sandbox.outcome(), "pass");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_comments_are_a_hit_and_a_change_is_seen() -> Outcome {
+        for args in [&RAW[..], &JSON[..]] {
+            let sandbox = sandbox(&three())?;
+            let deleted = json!([comment(1, "me", "User", "first")]);
+            let mut bodies = Vec::new();
+            for (comments, etag, outcome) in [
+                (three(), "W/\"1\"", "miss"),
+                (three(), "W/\"1\"", "hit"),
+                (deleted, "W/\"2\"", "miss"),
+            ] {
+                sandbox.upstream(ROUTE, etag, &comments.to_string());
+                let (stdout, ..) = printed(&sandbox.gh(args, &[])?);
+                let line = sandbox.log().pop().unwrap_or_default();
+                let tail = ["issue view".to_owned(), outcome.to_owned()];
+                assert_eq!(line.get(8..), Some(&tail[..]), "{args:?}");
+                bodies.push(stdout);
+            }
+            assert_eq!(bodies[0], bodies[1]);
+            assert!(bodies[1].contains("mark") && !bodies[2].contains("mark"));
+            // `gh issue view` itself never ran.
+            assert!(sandbox.calls().iter().all(|args| args[0] != "issue"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_reads_go_to_the_host_named() -> Outcome {
+        let sandbox = sandbox(&three())?;
+        let mut args = JSON;
+        args[6] = "ghe.example.com/o/r";
+        sandbox.gh(&args, &[])?;
+        assert_eq!(sandbox.outcome(), "miss");
+        let calls = sandbox.api_calls(0);
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            let host = call.windows(2).find(|pair| pair[0] == "--hostname");
+            assert_eq!(host.map(|pair| pair[1].as_str()), Some("ghe.example.com"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jq_gives_the_bare_bodies() -> Outcome {
+        let Some(jq) = which(if cfg!(windows) { "jq.exe" } else { "jq" }) else {
+            return Ok(());
+        };
+        let two = json!([
+            comment(1, "me", "User", "first"),
+            comment(2, "me", "User", "<b>"),
+        ]);
+        let sandbox = sandbox(&two)?;
+        let directory = jq.parent().ok_or("jq has no directory")?.to_owned();
+        let path = std::env::join_paths([sandbox.root.join("fake"), directory])?;
+        let path = path.to_str().ok_or("PATH is not UTF-8")?;
+        let args = [&JSON[..], &["--jq", ".comments[].body"]].concat();
+        let output = sandbox.gh(&args, &[("PATH", path)])?;
+        assert_eq!(printed(&output), ok("first\n<b>\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn further_fields_come_from_the_copy() -> Outcome {
+        let mirrored = Mirrored::started(true)?;
+        let sandbox = sandbox(&json!([comment(1, "me", "User", "first")]))?;
+        let server = [("FAKE_GH_SERVER", sandbox.server.as_str())];
+        let args = [
+            "issue",
+            "view",
+            "7",
+            "--json",
+            "title,comments,body",
+            "-R",
+            "o/r",
+        ];
+        let (stdout, _, code) = printed(&mirrored.gh(&args, &server)?);
+        assert_eq!(code, Some(0));
+        let start = r#"{"body":"line\r\nnext \u2028","comments":[{"id":"IC_1","#;
+        let end = concat!(
+            r#""viewerDidAuthor":true}],"title":"[PBI] seven <b> & co"}"#,
+            "\n"
+        );
+        assert!(stdout.starts_with(start), "{stdout}");
+        assert!(stdout.ends_with(end), "{stdout}");
+        assert_eq!(mirrored.outcome(), "miss");
+
+        // The copy is young, and the comments are those of the server all the same.
+        sandbox.upstream(ROUTE, "W/\"2\"", "[]");
+        let output = mirrored.gh(&args, &server)?;
+        let expected =
+            r#"{"body":"line\r\nnext \u2028","comments":[],"title":"[PBI] seven <b> & co"}"#;
+        assert_eq!(printed(&output), ok(&format!("{expected}\n")));
+        Ok(())
+    }
+
+    #[test]
+    fn what_it_cannot_read_runs_gh_unchanged_with_its_reason() -> Outcome {
+        let changed = |name: &str, value: Value| {
+            let mut comment = comment(1, "me", "User", "first");
+            comment[name] = value;
+            json!([comment])
+        };
+        let full: Vec<Value> = (0..100).map(|id| comment(id, "me", "User", "x")).collect();
+        let off = &[("GITHUB_QUOTA_CACHE", "off")][..];
+        for (comments, args, variables, reason) in [
+            (
+                changed("minimized", json!({"reason": "spam"})),
+                &["7", "--comments"][..],
+                &[][..],
+                "flag:--comments",
+            ),
+            (
+                changed("reactions", json!({"total_count": 1})),
+                &["7", "--json", "comments"],
+                &[],
+                "field:comments",
+            ),
+            (
+                changed("user", Value::Null),
+                &["7", "--comments"],
+                &[],
+                "flag:--comments",
+            ),
+            // Its name in `gh` is another one.
+            (
+                changed("user", json!({"login": "Copilot", "type": "Bot"})),
+                &["7", "--comments"],
+                &[],
+                "flag:--comments",
+            ),
+            (
+                Value::from(full),
+                &["7", "--comments"],
+                &[],
+                "flag:--comments",
+            ),
+            (three(), &["7", "--comments"], off, "off"),
+            (
+                three(),
+                &["7", "--comments"],
+                &[("GH_FORCE_TTY", "1")],
+                "tty",
+            ),
+            // A 404: `gh` says what is wrong.
+            (three(), &["99", "--comments"], &[], "flag:--comments"),
+            (
+                three(),
+                &["7", "--comments", "--json", "comments"],
+                &[],
+                "flag:--comments",
+            ),
+            (
+                three(),
+                &["7", "--comments", "--web"],
+                &[],
+                "flag:--comments",
+            ),
+            (three(), &["--comments"], &[], "flag:--comments"),
+            (
+                three(),
+                &["7", "--json", "comments,parent"],
+                &[],
+                "field:comments",
+            ),
+            // No copy for the further field.
+            (
+                three(),
+                &["7", "--json", "comments,title"],
+                &[],
+                "field:comments",
+            ),
+            // No `jq` on PATH: known before anything is read.
+            (
+                three(),
+                &["7", "--json", "comments", "--jq", "."],
+                &[],
+                "field:comments",
+            ),
+        ] {
+            let sandbox = sandbox(&comments)?;
+            let args = [&["issue", "view"][..], args, &["-R", "o/r"]].concat();
+            let output = sandbox.gh(&args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?} {variables:?}");
+            assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+            let line = sandbox.log().pop().unwrap_or_default();
+            let tail = ["pass".to_owned(), reason.to_owned()];
+            assert_eq!(line.get(9..), Some(&tail[..]), "{args:?} {variables:?}");
         }
         Ok(())
     }

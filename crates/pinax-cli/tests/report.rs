@@ -357,6 +357,43 @@ mirror: 2 answers (gh 2, cli 0, mcp 0) for REST calls 0, GraphQL points 0
     Ok(())
 }
 
+/// `gh pr view` read by the wrapper through its `ETag` cache.
+#[test]
+fn a_miss_of_pr_view_is_a_rest_request() -> TestResult {
+    let state = State::new("live-pull")?;
+    let log = [
+        ("07:00:00", "miss"),
+        ("07:01:00", "hit"),
+        ("07:02:00", "pass"),
+    ]
+    .map(|(time, cache)| {
+        let time = format!("{DAY}T{time}Z");
+        line(&time, "/w/a", "claude", "-", "pr view", cache)
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+    let report = state.json(DAY)?;
+    assert_eq!(
+        report["calls"]["quota"],
+        json!({"rest_requests": 1, "graphql_points": 1, "search_requests": 0})
+    );
+    assert_eq!(report["calls"]["saved"]["cache_hit"], 1);
+    Ok(())
+}
+
+#[test]
+fn a_miss_of_issue_view_is_a_rest_request() -> TestResult {
+    let state = State::new("live-comments")?;
+    let time = format!("{DAY}T07:00:00Z");
+    let log = line(&time, "/w/a", "claude", "-", "issue view", "miss");
+    fs::write(state.calls(DAY), log)?;
+    assert_eq!(
+        state.json(DAY)?["calls"]["quota"],
+        json!({"rest_requests": 1, "graphql_points": 0, "search_requests": 0})
+    );
+    Ok(())
+}
+
 #[test]
 fn a_revalidated_call_costs_nothing_and_is_saved() -> TestResult {
     let state = State::new("revalidated")?;

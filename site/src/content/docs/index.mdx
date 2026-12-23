@@ -1,0 +1,142 @@
+---
+title: pinax
+template: splash
+head:
+  - tag: title
+    content: pinax
+hero:
+  image:
+    html: |-
+      <pre class="terminal" role="img" aria-label="A terminal with three commands. pinax ready lists two open issues that nothing blocks. pinax blocked lists one issue and the open issue that blocks it. pinax status shows that the last refresh cost 4 REST calls and no GraphQL point."><code><span class="prompt">$</span> <b>pinax ready</b>
+      <i>#107</i>  open  [PBI] fix(search): plain words are searched
+      <i>#108</i>  open  [PBI] feat(query): answer from the copy
+
+      <span class="prompt">$</span> <b>pinax blocked</b>
+      <i>#110</i>  [PBI] feat(cli): shell completions  &lt;- o/r#109 (open)
+
+      <span class="prompt">$</span> <b>pinax status</b>
+      repository: github.com/o/r
+      age: 2 s
+      last quota cost: REST calls 4, GraphQL points 0
+      </code></pre>
+  actions:
+    - text: Get started
+      link: /quick-start
+      variant: primary
+    - text: Install
+      link: /install
+      variant: secondary
+    - text: Source on GitHub
+      link: https://github.com/GravionLabs/pinax
+      variant: minimal
+vpHero:
+  name: pinax
+  text: GitHub issues, answered locally
+  tagline: A read mirror for coding agents. Ask what is ready, what blocks what and what belongs to a milestone, without spending API quota on every question.
+  backdrop: true
+  frame: true
+features:
+  - title: Ready, blocked, tree
+    details: Which issues can be started, what blocks the others and what belongs to a feature or a milestone, as text or JSON.
+    link: /commands
+  - title: MCP server
+    details: The same queries as tools for an agent, over stdio.
+    link: /mcp
+  - title: gh wrapper
+    details: Agents keep typing gh. The reads the copy can answer exactly never reach GitHub.
+    link: /gh-wrapper
+  - title: Quota report
+    details: Who called GitHub, how often, and what the copy saved.
+    link: /report
+  - title: No daemon
+    details: The copy refreshes when a question finds it too old. An unchanged repository costs no quota.
+    link: /refresh
+  - title: One-way
+    details: GitHub stays the only source of truth. pinax never writes through its copy.
+    link: /refresh
+---
+
+import { TabItem, Tabs } from '@astrojs/starlight/components';
+import HowItWorks from '../../components/HowItWorks.astro';
+
+## How it works
+
+<HowItWorks />
+
+An agent asks through the command line, the MCP server or `gh`, and pinax answers from a copy on your machine. When the copy is older than 30 seconds, pinax first asks GitHub what changed. Writes go straight to GitHub, never through the copy.
+
+## Pick your interface
+
+<Tabs>
+<TabItem label="CLI">
+
+```sh
+pinax ready
+```
+
+```text
+#107  open  [PBI] fix(search): plain words are searched, FTS5 syntax is an option
+#108  open  [PBI] feat(query): answer from the copy when GitHub cannot be reached
+#114  open  [PBI] feat(config): the kinds and hold labels of ready are settings
+…
+```
+
+Every query prints text, or one JSON object with `--json`. See [Commands](/commands).
+
+</TabItem>
+<TabItem label="MCP server">
+
+```sh
+claude mcp add pinax -- pinax mcp
+```
+
+The tool `blocked` answers:
+
+```json
+{"as_of":"2026-12-23T04:38:56Z","result":[{"blockers":[{"issue":"gravionlabs/pinax#107","state":"open"}],"issue":{"number":109, …}}, …]}
+```
+
+Setup for Codex, Copilot CLI and OpenCode: see [MCP server](/mcp).
+
+</TabItem>
+<TabItem label="gh wrapper">
+
+```sh
+pinax setup-wrapper
+gh issue view 118 --json number,title,state
+```
+
+```json
+{"number":118,"state":"OPEN","title":"[PBI] docs(site): how pinax works, with a diagram and examples"}
+```
+
+The output is that of `gh`, and this call did not reach GitHub. What the copy cannot answer exactly runs the real `gh`. See [gh wrapper](/gh-wrapper).
+
+</TabItem>
+<TabItem label="Report">
+
+```sh
+pinax report
+```
+
+```text
+2026-12-23 (UTC): 1932 calls: REST 719, GraphQL 1124, other 89; cache: hit 25, miss 218, pass 1496, mirror 94, revalidated 99
+estimated quota: REST core 595, GraphQL points 1030 (at least), search 0
+saved: 218 calls (cache hit 25, mirror 94, revalidated 99)
+…
+```
+
+It reads the log of the gh wrapper and asks GitHub nothing. See [Report](/report).
+
+</TabItem>
+</Tabs>
+
+## Try it
+
+```sh
+pinax init          # makes the copy of the repository you are in
+pinax ready         # the open issues that nothing blocks
+pinax blocked       # the others, with what blocks them
+```
+
+[Install](/install) pinax, then follow the [quick start](/quick-start). The [commands](/commands) page has every query and option, and [configuration](/configuration) the settings.

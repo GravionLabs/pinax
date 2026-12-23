@@ -24,8 +24,24 @@ describe('the sidebar', () => {
   it('lists every page but the start page', () => {
     const config = read('../astro.config.mjs');
     const pages = readdirSync(new URL('../src/content/docs/', import.meta.url))
-      .filter((file) => file.endsWith('.md') && file !== 'index.md')
-      .map((file) => file.slice(0, -'.md'.length));
+      .filter((file) => /\.mdx?$/.test(file))
+      .map((file) => file.replace(/\.mdx?$/, ''))
+      .filter((page) => page !== 'index');
+    expect(pages).toContain('commands');
     for (const page of pages) expect(config).toContain(`'${page}'`);
+  });
+});
+
+describe('the start page', () => {
+  it('has an example and a link for each interface', () => {
+    const home = read('../src/content/docs/index.mdx');
+    const tabs = home.split('<TabItem label="').slice(1);
+    expect(tabs.map((tab) => tab.slice(0, tab.indexOf('"')))).toEqual([
+      'CLI',
+      'MCP server',
+      'gh wrapper',
+      'Report',
+    ]);
+    for (const tab of tabs) expect(tab).toMatch(/```sh\n(.*\n)+```[^]*See \[|```sh\n(.*\n)+```[^]*see \[/);
   });
 });

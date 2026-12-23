@@ -1,0 +1,38 @@
+/* The terminal of the home hero (index.mdx): text in the colors of the theme. */
+.media > .terminal {
+  margin: 0;
+  padding: 20px;
+  overflow-x: auto;
+  font-family: var(--sl-font-mono), ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--vp-c-text-2);
+  background: none;
+  border: 0;
+}
+.terminal code {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+}
+.terminal b {
+  font-weight: 600;
+  color: var(--vp-c-text-1);
+}
+.terminal i {
+  font-style: normal;
+  color: var(--vp-c-brand-1);
+}
+.terminal .prompt {
+  color: var(--vp-c-brand-1);
+  user-select: none;
+}
+
+/* A table wider than a narrow screen scrolls in itself, not with the page. */
+@media (max-width: 50rem) {
+  .sl-markdown-content table:not(.not-content *) {
+    display: block;
+    overflow-x: auto;
+  }
+}
