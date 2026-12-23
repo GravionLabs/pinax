@@ -521,8 +521,8 @@ fn updated(mut issue: Issue, day: u8) -> Issue {
 fn listed_numbers(mirror: &Mirror, state: StateFilter, limit: Option<usize>) -> Result<Vec<u64>> {
     let answer = mirror.issues(&IssuesFilter {
         state,
-        status: None,
         limit,
+        ..IssuesFilter::default()
     })?;
     Ok(answer.result.iter().map(|issue| issue.number).collect())
 }
@@ -618,8 +618,8 @@ fn issues_carry_their_fields_parent_sub_issue_counts_and_blockers() -> TestResul
 
     let answer = mirror.issues(&IssuesFilter {
         state: StateFilter::Open,
-        status: None,
         limit: Some(1),
+        ..IssuesFilter::default()
     })?;
 
     assert_eq!(

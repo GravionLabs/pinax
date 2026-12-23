@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use pinax::{
@@ -643,6 +644,96 @@ fn open_uses_the_state_directory_of_the_user() -> TestResult {
     Ok(())
 }
 
+/// Issues 1 to 3: 2 and 3 are sub-issues of 1, and each differs from the others
+/// in labels, milestone, assignees and the time of its last change.
+fn filtered_store(root: &Path) -> Result<Mirror, Box<dyn Error + Send + Sync>> {
+    let mut mirror = open(root)?;
+    let one = Issue {
+        parent: None,
+        labels: vec!["Bug".to_owned()],
+        milestone: Some("M001 first".to_owned()),
+        assignees: vec!["Octocat".to_owned()],
+        updated_at: "2026-12-01T10:00:00Z".to_owned(),
+        ..issue(1)
+    };
+    let two = Issue {
+        parent: Some(reference("pinax", 1)),
+        labels: vec!["bug".to_owned(), "cli".to_owned()],
+        milestone: Some("M002 second".to_owned()),
+        assignees: vec!["hubot".to_owned()],
+        updated_at: "2026-12-02T10:00:00Z".to_owned(),
+        ..issue(2)
+    };
+    // Its parent is issue 1 of another repository.
+    let three = Issue {
+        parent: Some(reference("skills", 1)),
+        labels: vec!["cli".to_owned()],
+        milestone: None,
+        assignees: Vec::new(),
+        updated_at: "2026-12-03T10:00:00Z".to_owned(),
+        ..issue(3)
+    };
+    for issue in [one, two, three] {
+        mirror.write_issue(&issue)?;
+    }
+    Ok(mirror)
+}
+
+#[test]
+fn issues_are_filtered_by_label_milestone_assignee_parent_and_change_time() -> TestResult {
+    let root = TempDir::new()?;
+    let mirror = filtered_store(root.path())?;
+    let numbers = |filter: IssuesFilter| -> pinax::Result<Vec<u64>> {
+        let filter = IssuesFilter {
+            state: StateFilter::All,
+            ..filter
+        };
+        let answer = mirror.issues(&filter)?;
+        Ok(answer.result.iter().map(|issue| issue.number).collect())
+    };
+    let labels = |labels: &[&str]| IssuesFilter {
+        labels: labels.iter().map(|&label| label.to_owned()).collect(),
+        ..IssuesFilter::default()
+    };
+    let milestone = |name: &str| IssuesFilter {
+        milestone: Some(name.to_owned()),
+        ..IssuesFilter::default()
+    };
+    let assignee = |login: &str| IssuesFilter {
+        assignee: Some(login.to_owned()),
+        ..IssuesFilter::default()
+    };
+    let parent = |number| IssuesFilter {
+        parent: Some(number),
+        ..IssuesFilter::default()
+    };
+    // 2026-12-02T10:00:00Z
+    let second = UNIX_EPOCH + Duration::from_hours(498_946);
+    let since = |time| IssuesFilter {
+        updated_since: Some(time),
+        ..IssuesFilter::default()
+    };
+
+    assert_eq!(numbers(labels(&["BUG"]))?, [2, 1]);
+    assert_eq!(numbers(labels(&["bug", "Cli"]))?, [2]);
+    assert_eq!(numbers(milestone("M1"))?, [1]);
+    assert_eq!(numbers(milestone("m002 SECOND"))?, [2]);
+    assert_eq!(numbers(milestone("M9"))?, Vec::<u64>::new());
+    assert_eq!(numbers(assignee("octocat"))?, [1]);
+    assert_eq!(numbers(assignee("nobody"))?, Vec::<u64>::new());
+    assert_eq!(numbers(parent(1))?, [2]);
+    assert_eq!(numbers(parent(99))?, Vec::<u64>::new());
+    assert_eq!(numbers(since(second))?, [3, 2], "exactly at the time");
+    assert_eq!(numbers(since(second + Duration::from_millis(1)))?, [3]);
+    assert_eq!(numbers(since(second - Duration::from_millis(1)))?, [3, 2]);
+    let limited = IssuesFilter {
+        limit: Some(1),
+        ..labels(&["bug"])
+    };
+    assert_eq!(numbers(limited)?, [2], "the limit counts what is left");
+    Ok(())
+}
+
 #[test]
 fn issues_with_a_status_filter_are_those_with_a_matching_item() -> TestResult {
     let root = TempDir::new()?;
@@ -659,7 +750,7 @@ fn issues_with_a_status_filter_are_those_with_a_matching_item() -> TestResult {
         let filter = IssuesFilter {
             state: StateFilter::All,
             status: Some(status.to_owned()),
-            limit: None,
+            ..IssuesFilter::default()
         };
         let answer = mirror.issues(&filter)?;
         Ok(answer.result.iter().map(|issue| issue.number).collect())

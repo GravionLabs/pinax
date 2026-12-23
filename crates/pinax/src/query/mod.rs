@@ -15,7 +15,7 @@ mod pull_request;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -133,6 +133,17 @@ pub struct IssuesFilter {
     /// Only issues with a Project item whose Status has this name, in any
     /// case and in any Project.
     pub status: Option<String>,
+    /// Only issues with every one of these labels, in any case.
+    pub labels: Vec<String>,
+    /// Only issues that have this milestone themselves; the title is found as
+    /// by [`Mirror::milestone`]. None are listed for an unknown one.
+    pub milestone: Option<String>,
+    /// Only issues assigned to this login, in any case.
+    pub assignee: Option<String>,
+    /// Only the direct sub-issues of this issue of the repository.
+    pub parent: Option<u64>,
+    /// Only issues last updated at this time or later.
+    pub updated_since: Option<SystemTime>,
     /// At most this many, the newest; all without one.
     pub limit: Option<usize>,
 }
@@ -275,6 +286,24 @@ impl Mirror {
     pub fn issues(&self, filter: &IssuesFilter) -> Result<Answer<Vec<ListedIssue>>> {
         let mut stores = Stores::new(self)?;
         let status = filter.status.as_deref().map(str::to_lowercase);
+        let labels: Vec<String> = filter.labels.iter().map(|l| l.to_lowercase()).collect();
+        let assignee = filter.assignee.as_deref().map(str::to_lowercase);
+        // `None` inside: the store knows no milestone of that name.
+        let milestone = filter
+            .milestone
+            .as_deref()
+            .map(|name| stores.milestone_title(name));
+        let parent = filter.parent.map(|number| IssueRef {
+            repo: self.names().2.to_owned(),
+            number,
+        });
+        // The stored times are whole seconds: a fraction counts as the next one.
+        let since = filter.updated_since.map(|time| {
+            let fraction = time
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|duration| duration.subsec_nanos() > 0);
+            rfc3339(time + Duration::from_secs(u64::from(fraction)))
+        });
         let mut selected: Vec<&Issue> = stores
             .own
             .issues
@@ -284,6 +313,26 @@ impl Mirror {
                 status
                     .as_deref()
                     .is_none_or(|status| has_status(issue, status))
+            })
+            .filter(|issue| {
+                labels
+                    .iter()
+                    .all(|wanted| issue.labels.iter().any(|l| l.to_lowercase() == *wanted))
+            })
+            .filter(|issue| {
+                milestone.is_none_or(|title| title.is_some() && issue.milestone.as_deref() == title)
+            })
+            .filter(|issue| {
+                assignee
+                    .as_deref()
+                    .is_none_or(|wanted| issue.assignees.iter().any(|a| a.to_lowercase() == wanted))
+            })
+            .filter(|issue| parent.is_none() || issue.parent == parent)
+            // Timestamps of one format sort as text.
+            .filter(|issue| {
+                since
+                    .as_ref()
+                    .is_none_or(|since| issue.updated_at >= *since)
             })
             .collect();
         selected.sort_by(|a, b| (&b.updated_at, b.number).cmp(&(&a.updated_at, a.number)));

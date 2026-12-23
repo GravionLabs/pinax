@@ -59,8 +59,9 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// closed, without a milestone, and was updated before the others. An edited
 /// issue has its new body and was updated at [`EDITED`]. A number of
 /// [`added_pull_requests`] is no issue. The file `changed.json` of the fixture
-/// root, `{"<number>": {"title": "<title>", "labels": ["<name>"]}}`, has other
-/// titles and labels.
+/// root, `{"<number>": {"title": "<title>", "labels": ["<name>"],
+/// "assignees": ["<login>"], "updatedAt": "<time>"}}`, has other titles, labels,
+/// assignees and times of the last change.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -80,6 +81,15 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
             if let Some(labels) = changed["labels"].as_array() {
                 issue["labels"]["nodes"] =
                     labels.iter().map(|name| json!({ "name": name })).collect();
+            }
+            if let Some(logins) = changed["assignees"].as_array() {
+                issue["assignees"]["nodes"] = logins
+                    .iter()
+                    .map(|login| json!({ "login": login }))
+                    .collect();
+            }
+            if changed["updatedAt"].is_string() {
+                issue["updatedAt"] = changed["updatedAt"].clone();
             }
         }
         if let Some(body) = issue["number"]

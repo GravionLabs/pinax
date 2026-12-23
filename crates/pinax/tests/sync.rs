@@ -2475,6 +2475,44 @@ fn a_full_resync_reads_all_pull_requests_and_removes_one_github_no_longer_has() 
 }
 
 #[test]
+fn the_filters_of_the_issue_list_make_no_request() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let mirror = fixture.mirror()?;
+    let all = || IssuesFilter {
+        state: StateFilter::All,
+        ..IssuesFilter::default()
+    };
+
+    for filter in [
+        IssuesFilter {
+            labels: vec!["a".to_owned()],
+            ..all()
+        },
+        IssuesFilter {
+            milestone: Some("M1".to_owned()),
+            ..all()
+        },
+        IssuesFilter {
+            assignee: Some("hubot".to_owned()),
+            ..all()
+        },
+        IssuesFilter {
+            parent: Some(1),
+            ..all()
+        },
+        IssuesFilter {
+            updated_since: Some(UNIX_EPOCH),
+            ..all()
+        },
+    ] {
+        mirror.issues(&filter)?;
+    }
+
+    assert_eq!(fixture.server.take_requests().len(), 0);
+    Ok(())
+}
+
+#[test]
 fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() -> TestResult {
     let fixture = Fixture::new()?;
     {
@@ -2500,8 +2538,7 @@ fn no_issue_query_answers_a_pull_request_and_no_pull_request_query_an_issue() ->
     let listed: Vec<u64> = mirror
         .issues(&IssuesFilter {
             state: StateFilter::All,
-            status: None,
-            limit: None,
+            ..IssuesFilter::default()
         })?
         .result
         .iter()

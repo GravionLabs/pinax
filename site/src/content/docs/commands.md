@@ -63,7 +63,13 @@ pinax list --state all --limit 20
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
 | `--limit <n>` | At most this many, the most recently updated (default: all). |
 | `--status <name>` | Only issues with this [Project Status](/refresh#project-status), in any case and in any Project. |
+| `--label <name>` | Only issues with this label, in any case; repeat it to ask for every one of several. |
+| `--milestone <title>` | Only issues that have this milestone themselves, found as by [`milestone`](#milestone); an unknown one exits 1. |
+| `--assignee <login>` | Only issues assigned to this login, in any case. |
+| `--parent <nr>` | Only the direct sub-issues of issue `<nr>` of this repository; an unknown number exits 1. |
+| `--updated-since <time>` | Only issues last updated at that time or later: `<n>m`, `<n>h` or `<n>d` before now, a date `YYYY-MM-DD` (UTC) or an RFC 3339 time; anything else exits 2. |
 
+- The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an empty list and exit 0.
 - In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
 - `project_items` lists the Projects of the issue with `owner`, `number` and `status` (`null`: none set), empty in no Project. The text line ends with them, as `(owner/17: Todo)`, `-` for no Status; an issue in no Project has nothing there.
 - `--status` with an unknown name gives an empty list. `ready` and `blocked` ignore the Status, so they can disagree with `list --status`.

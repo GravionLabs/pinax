@@ -603,6 +603,120 @@ fn list_takes_the_state_and_the_limit_alone_or_together() -> TestResult {
     Ok(())
 }
 
+/// 2 and 3 have the label `cli`, 3 is also assigned to `Octocat`, and 4 changed
+/// half a day after the others.
+fn with_differences() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let changed = json!({
+        "2": { "labels": ["ready", "cli"] },
+        "3": { "labels": ["CLI"], "assignees": ["hubot", "Octocat"] },
+        "4": { "updatedAt": "2026-12-01T12:00:00Z" },
+    });
+    fs::write(fixture.root.join("changed.json"), changed.to_string())?;
+    Ok(fixture)
+}
+
+#[test]
+fn list_filters_by_label_milestone_assignee_parent_and_change_time() -> TestResult {
+    let fixture = with_differences()?;
+    let listed = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        Ok(numbers(
+            &fixture.json("list", &[&["list"][..], args].concat())?,
+        ))
+    };
+
+    assert_eq!(listed(&["--label", "Cli"])?, [3, 2]);
+    assert_eq!(listed(&["--label", "cli", "--label", "ready"])?, [2]);
+    assert_eq!(listed(&["--milestone", "M1"])?, [3, 2, 1]);
+    assert_eq!(listed(&["--milestone", "M002 second"])?, [4]);
+    assert_eq!(listed(&["--assignee", "OCTOCAT"])?, [3]);
+    assert_eq!(listed(&["--parent", "1"])?, [3, 2]);
+    // Exactly at the time of 1, 2 and 3.
+    assert_eq!(
+        listed(&["--updated-since", "2026-12-01T00:00:00Z"])?,
+        [4, 3, 2, 1]
+    );
+    assert_eq!(listed(&["--updated-since", "2026-12-01T00:00:01Z"])?, [4]);
+    assert_eq!(
+        listed(&["--updated-since", "2026-12-01T01:00:00+01:00"])?,
+        [4, 3, 2, 1]
+    );
+    assert_eq!(listed(&["--updated-since", "100000d"])?, [4, 3, 2, 1]);
+    assert_eq!(
+        listed(&["--state", "closed", "--updated-since", "2026-11-01"])?,
+        [5]
+    );
+
+    let all = [
+        "--state",
+        "all",
+        "--status",
+        "todo",
+        "--label",
+        "cli",
+        "--milestone",
+        "M1",
+        "--assignee",
+        "Hubot",
+        "--parent",
+        "1",
+        "--updated-since",
+        "2026-12-01",
+    ];
+    assert_eq!(listed(&all)?, [3, 2]);
+    assert_eq!(listed(&[&all[..], &["--limit", "1"]].concat())?, [3]);
+    Ok(())
+}
+
+#[test]
+fn list_without_a_match_is_empty_and_exits_0() -> TestResult {
+    let fixture = with_differences()?;
+    for args in [
+        &["--label", "nothing"][..],
+        &["--milestone", "M3"],
+        &["--assignee", "nobody"],
+        &["--parent", "2"],
+        &["--updated-since", "0m"],
+    ] {
+        let args = [&["list"][..], args].concat();
+        assert_eq!(
+            fixture.json("list", &args)?["result"],
+            json!([]),
+            "{args:?}"
+        );
+        assert_eq!(
+            fixture.text(&[&args[..], &["--repo", "o/r"]].concat())?,
+            "",
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn list_with_an_unknown_milestone_or_parent_exits_1_and_a_wrong_time_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (args, message) in [
+        (&["--milestone", "M9"][..], "pinax: no milestone \"M9\"\n"),
+        (&["--parent", "99"], "pinax: no issue #99\n"),
+    ] {
+        let out = fixture.pinax(&[&["list", "--repo", "o/r"][..], args].concat())?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+    }
+    for args in [
+        &["--updated-since", "yesterday"][..],
+        &["--parent", "x"],
+        &["--label"],
+    ] {
+        let out = fixture.pinax(&[&["list", "--repo", "o/r"][..], args].concat())?;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn list_prints_the_links_as_json_and_a_short_table_without() -> TestResult {
     let fixture = Fixture::new()?;
