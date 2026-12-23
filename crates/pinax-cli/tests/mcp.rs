@@ -678,3 +678,25 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn in_an_outage_a_tool_answers_from_the_copy_with_stale() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let fresh = server.call("ready", &json!({}))?["structuredContent"].clone();
+    assert_eq!(fresh.get("stale"), None);
+    std::fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
+    std::fs::write(fixture.root.join("broken"), "r 502")?;
+
+    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    for arguments in [json!({}), json!({ "owner": "o" })] {
+        let stale = server.call("ready", &arguments)?;
+        assert_eq!(stale.get("isError"), None, "{stale}");
+        let answer = &stale["structuredContent"];
+        check(answer, &schema)?;
+        assert_eq!(answer["stale"], true, "{arguments}");
+        assert_eq!(answer["as_of"], fresh["as_of"], "{arguments}");
+        assert_eq!(answer["result"].as_array().map(Vec::len), Some(2));
+    }
+    Ok(())
+}

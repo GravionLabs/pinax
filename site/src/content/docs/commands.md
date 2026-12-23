@@ -45,7 +45,7 @@ description: Every command and option of pinax, its output and its exit codes.
 
 ## Queries
 
-The queries are `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
+The queries are `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. When GitHub cannot be reached or the quota is spent, it answers from the copy, [marked as stale](/refresh#when-github-cannot-answer), with exit 0. A query whose refresh fails for another reason answers nothing and exits 1.
 
 In the text output, control characters in text from GitHub are replaced by spaces.
 
@@ -180,7 +180,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 - A repository never initialized is not part of it, and none at all exits 1.
 - Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
-- A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
+- A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0. One that GitHub [cannot answer for](/refresh#when-github-cannot-answer) answers from its copy instead, and `stale` is `true`.
 - `as_of` is that of the oldest copy. Without `--owner` the output has neither `repo` nor `failed`.
 - Branches and the other queries do not take `--owner`.
 
@@ -250,7 +250,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
 | `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "hours"}` |
 
-`as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). For example:
+`as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). `"stale": true` stands beside it when a copy could not be refreshed because GitHub [cannot answer](/refresh#when-github-cannot-answer); the field is left out otherwise. For example:
 
 ```json
 {"as_of":"2026-01-15T09:30:00Z","result":[{"number":12,"title":"[PBI] feat: an example","level":"PBI","state":"open","labels":[],"milestone":null}]}
@@ -260,7 +260,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 
 | Code | Meaning |
 | --- | --- |
-| 0 | ok |
+| 0 | ok; also a query answered from the copy because GitHub cannot answer, with `stale` in its JSON. |
 | 1 | Error, with a message on stderr; also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
 | 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 

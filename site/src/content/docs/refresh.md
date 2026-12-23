@@ -9,7 +9,27 @@ GitHub is the only source of truth; pinax never writes through its copy. There i
 
 A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is: it reads the marked issues and pull requests, or everything when the whole repository is marked. A marked number the copy does not know is asked for as an issue and as a pull request.
 
-`pinax refresh` always asks GitHub. When the refresh of a query fails, the query answers nothing.
+`pinax refresh` always asks GitHub, and fails when GitHub cannot answer.
+
+## When GitHub cannot answer
+
+A query answers from the copy as it is when its refresh fails with an outage and the copy was refreshed before:
+
+- GitHub cannot be reached, which includes a name lookup or a connection that takes more than 5 seconds;
+- GitHub answers with a server error (5xx);
+- the quota is spent (403 or 429 for a rate limit, or `RATE_LIMITED` of GraphQL).
+
+The exit code is 0. The JSON has `"stale": true` beside `as_of`, and stderr says why and how old the answer is:
+
+```text
+pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): https://api.github.com/graphql answered 429 API rate limit exceeded
+```
+
+A caller that needs current data has to check `stale`: the exit code does not tell. There is no limit on the age of such an answer. The copy, its age and its stale marks stay as they were, so the next query asks GitHub again.
+
+Every other failure answers nothing and exits 1: no token, an unknown account, a refused token (401), a missing permission (403), a missing repository (404), a store or configuration that cannot be read, and a repository that was never refreshed. The [`gh` wrapper](/gh-wrapper) never answers this way: it runs the real `gh`.
+
+## Concurrent refreshes
 
 When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
 

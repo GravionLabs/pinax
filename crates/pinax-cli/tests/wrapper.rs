@@ -1231,7 +1231,7 @@ mod issue_view {
 
         let config = mirrored.fixture.root.join("pinax").join("config.toml");
         fs::write(&config, "max-age = 0\n")?;
-        fs::write(mirrored.fixture.root.join("broken"), "r\n")?;
+        fs::write(mirrored.fixture.root.join("broken"), "r 500\n")?;
         mirrored.passes_for(&view, &[], "refresh")
     }
 
@@ -1432,6 +1432,22 @@ mod issue_view {
         assert_eq!(printed(&output), ok(TITLE_AND_LABELS));
         assert!(mirrored.fixture.requests().len() > requests);
         assert_eq!(mirrored.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn with_an_unreachable_server_the_call_goes_to_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        let output = mirrored.gh(
+            &["issue", "view", "7", "--json", "title", "-R", "o/r"],
+            // Nothing listens there.
+            &[("PINAX_TEST_API", "http://127.0.0.1:1")],
+        )?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(mirrored.calls(), 1);
+        assert_eq!(mirrored.outcome(), "pass");
         Ok(())
     }
 

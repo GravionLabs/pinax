@@ -1771,6 +1771,28 @@ fn a_certificate_the_system_does_not_trust_is_refused() -> TestResult {
 }
 
 #[test]
+fn a_connection_that_is_not_established_after_5_seconds_is_an_outage() -> TestResult {
+    let root = TempDir::new()?;
+    // The system accepts the connection, but nobody answers the TLS handshake.
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("https://{}", silent.local_addr()?);
+    let mut environment = FakeEnvironment::new(&root.0, &[]).set("GH_TOKEN", "secret-token");
+    environment.servers.insert("github.com".to_owned(), url);
+
+    let started = Instant::now();
+    let result = Mirror::open_in(&root.0, "github.com", "o", "r")?
+        .refresh_in(&environment, &RefreshOptions::default());
+
+    let Err(error) = result else {
+        return Err("a refresh without a connection succeeded".into());
+    };
+    assert!(error.is_outage(), "{error}");
+    // Far from the 30 seconds of a whole request.
+    assert!(started.elapsed() < Duration::from_secs(15), "{error}");
+    Ok(())
+}
+
+#[test]
 fn an_account_without_access_changes_nothing() -> TestResult {
     let mut fixture = Fixture::synced()?;
     fixture.server.data().issues.remove(&2);

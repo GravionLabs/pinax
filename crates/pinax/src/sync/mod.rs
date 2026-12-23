@@ -144,6 +144,26 @@ pub enum Error {
     Log(io::Error),
 }
 
+impl Error {
+    /// Whether GitHub cannot answer at the moment: it cannot be reached, has an
+    /// error of its own (5xx) or the quota is spent. The copy is then as good as
+    /// before; any other error needs the user.
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::Transport { .. } => true,
+            Self::Http {
+                status, message, ..
+            } => match status {
+                429 | 500..=599 => true,
+                403 => github::names_rate_limit(message),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

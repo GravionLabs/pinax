@@ -294,17 +294,29 @@ fn edits(root: &Path) -> BTreeMap<u64, String> {
         .unwrap_or_default()
 }
 
-/// Whether the request is for a repository named in the file `broken` of the
-/// fixture root, one name per line: GitHub answers it with an error.
-fn broken(root: &Path, request: &str, body: &[u8]) -> bool {
+/// The refusal of a request for a repository named in the file `broken` of the
+/// fixture root, with one `<name> <refusal>` per line: the status, the headers
+/// and the body GitHub answers with. The refusal is a status, `403-quota` for a
+/// 403 that only its header tells to be a spent quota, or `RATE_LIMITED` for the
+/// GraphQL queries alone.
+fn broken(root: &Path, request: &str, body: &[u8]) -> Option<(u16, &'static str, Value)> {
     let body = String::from_utf8_lossy(body);
-    fs::read_to_string(root.join("broken"))
-        .unwrap_or_default()
-        .lines()
-        .any(|name| {
-            request.contains(&format!("/repos/o/{name}/"))
-                || body.contains(&format!("\"repo\":\"{name}\""))
-        })
+    let file = fs::read_to_string(root.join("broken")).unwrap_or_default();
+    let refusal = file.lines().find_map(|line| {
+        let (name, refusal) = line.split_once(' ')?;
+        let rest = request.contains(&format!("/repos/o/{name}/")) && refusal != "RATE_LIMITED";
+        (rest || body.contains(&format!("\"repo\":\"{name}\""))).then_some(refusal)
+    })?;
+    let message = json!({ "message": "refused" });
+    Some(match refusal {
+        "403-quota" => (403, "x-ratelimit-remaining: 0\r\n", message),
+        "RATE_LIMITED" => (
+            200,
+            "",
+            json!({ "errors": [{ "type": "RATE_LIMITED", "message": "refused" }] }),
+        ),
+        status => (status.parse().unwrap_or(500), "", message),
+    })
 }
 
 /// Whether the request asks for Projects and the token lacks `read:project`: the
@@ -420,16 +432,16 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
     } else {
         json!([])
     };
-    let status = match (write, access) {
-        _ if broken => 500,
-        (true, _) => 500,
-        (false, true) => 200,
-        (false, false) => 401,
+    let (status, headers, answer) = match (write, access, broken) {
+        (_, _, Some(refusal)) => refusal,
+        (true, _, None) => (500, "", answer),
+        (false, true, None) => (200, "", answer),
+        (false, false, None) => (401, "", answer),
     };
     let answer = answer.to_string();
     write!(
         reader.get_mut(),
-        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
         answer.len()
     )
 }

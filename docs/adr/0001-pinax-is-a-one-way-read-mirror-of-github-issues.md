@@ -165,12 +165,12 @@ gh project delete $PROJECT --owner GravionLabs
 
 ## Open points
 
-Found while writing; each has a recommendation and is not yet decided.
+Found while writing; each has a recommendation and is not yet decided, unless it says so.
 
 1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them.
 2. **`issues/events` has no `since=`.** Recommendation: read pages newest first down to the last event id seen; if it is not within a fixed number of pages, run a full resync.
 3. **An ETag belongs to one URL, and `since=` is part of it.** Recommendation: move the watermark only when a response holds changes, to the newest `updated_at` received.
-4. **A check fails (offline, rate limit).** Recommendation: a normal read answers from the copy and reports its age; a live read fails.
+4. **A check fails (offline, rate limit).** Recommendation: a normal read answers from the copy and reports its age; a live read fails. Decided so in #108 (2026-12-22): a query of the CLI or MCP answers from the copy by default, with `stale` in its JSON and a line on stderr.
 5. **Concurrent access to the store.** Recommendation: SQLite in WAL mode with a busy timeout.
 6. **Letter case in the store key.** GitHub ignores case in owner and repository names. Recommendation: lower-case host, owner and repository.
 7. **Sub-issues and blockers in another repository.** Recommendation: keep them as references; a read that decides a write reads them live.

@@ -22,6 +22,8 @@ use crate::store::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// For the name lookup, and again for the connection with its TLS handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
 /// Changed issues per GraphQL query.
 const BATCH: usize = 50;
@@ -120,6 +122,8 @@ impl<'a> Client<'a> {
             .max_redirects(0)
             .max_redirects_will_error(false)
             .timeout_global(Some(TIMEOUT))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .user_agent(concat!("pinax/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
@@ -214,16 +218,12 @@ impl<'a> Client<'a> {
             301 | 302 | 307 | 404 | 410 | 451 => return Ok(None),
             _ => {}
         }
-        // A spent quota is a failure of the refresh, not a missing permission.
-        let limited = header(&response, "retry-after").is_some()
-            || header(&response, "x-ratelimit-remaining").as_deref() == Some("0");
         let etag = header(&response, "etag");
         let issue = match read_json(&url, status, response) {
-            Err(Error::Http {
-                status: 403,
-                message,
-                ..
-            }) if !limited && !message.contains("rate limit") => return Ok(None),
+            // A spent quota is a failure of the refresh, not a missing permission.
+            Err(error @ Error::Http { status: 403, .. }) if !error.is_outage() => {
+                return Ok(None);
+            }
             answer => answer?,
         };
         let incomplete = || Error::Response(format!("{url} did not return an issue"));
@@ -267,7 +267,7 @@ impl<'a> Client<'a> {
     fn graphql(&mut self, query: &str, variables: &Value) -> Result<(Value, Vec<Value>)> {
         let (data, errors) = self.graphql_answer(query, variables)?;
         if !data["repository"].is_object() {
-            return Err(graphql_error(&errors));
+            return Err(self.graphql_error(&errors));
         }
         Ok((data, errors))
     }
@@ -288,7 +288,7 @@ impl<'a> Client<'a> {
             // GitHub may refuse the whole query, and then sends no issues.
             if !errors.iter().any(is_projects_refusal) {
                 if !data["repository"].is_object() {
-                    return Err(graphql_error(&errors));
+                    return Err(self.graphql_error(&errors));
                 }
                 // What is left names single items, which the answer leaves out.
                 errors.retain(|error| !is_project_forbidden(error));
@@ -321,6 +321,24 @@ impl<'a> Client<'a> {
         Ok((data, errors))
     }
 
+    /// The error of a query; a spent quota, which GitHub answers with status
+    /// 200, is that of REST.
+    fn graphql_error(&self, errors: &[Value]) -> Error {
+        let messages: Vec<_> = errors
+            .iter()
+            .filter_map(|error| error["message"].as_str())
+            .collect();
+        let messages = messages.join("; ");
+        if errors.iter().any(|error| error["type"] == "RATE_LIMITED") {
+            return Error::Http {
+                status: 429,
+                url: self.api.graphql.clone(),
+                message: messages,
+            };
+        }
+        Error::Response(format!("GraphQL: {messages}"))
+    }
+
     /// All issues with their links, and the newest `updatedAt` and the
     /// repository at the start.
     pub(super) fn all_issues(&mut self) -> Result<AllIssues> {
@@ -351,7 +369,7 @@ impl<'a> Client<'a> {
             // of a private repository; the issues are complete all the same.
             errors.retain(|error| !is_repository_field(error));
             if !errors.is_empty() {
-                return Err(graphql_error(&errors));
+                return Err(self.graphql_error(&errors));
             }
             let repository = &data["repository"];
             if after.is_none() {
@@ -394,7 +412,7 @@ impl<'a> Client<'a> {
             let variables = json!({ "owner": self.owner, "repo": self.repo });
             let (data, errors) = self.graphql_of_issues(query, &variables)?;
             if errors.iter().any(|error| error["type"] != "NOT_FOUND") {
-                return Err(graphql_error(&errors));
+                return Err(self.graphql_error(&errors));
             }
             for number in batch {
                 let node = &data["repository"][format!("i{number}")];
@@ -480,7 +498,7 @@ impl<'a> Client<'a> {
             let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
             let (data, errors) = self.graphql(&query, &variables)?;
             if !errors.is_empty() {
-                return Err(graphql_error(&errors));
+                return Err(self.graphql_error(&errors));
             }
             let connection = &data["repository"]["pullRequests"];
             for node in nodes(connection)? {
@@ -516,7 +534,7 @@ impl<'a> Client<'a> {
             let variables = json!({ "owner": self.owner, "repo": self.repo });
             let (data, errors) = self.graphql(&query, &variables)?;
             if errors.iter().any(|error| error["type"] != "NOT_FOUND") {
-                return Err(graphql_error(&errors));
+                return Err(self.graphql_error(&errors));
             }
             for number in batch {
                 let node = &data["repository"][format!("p{number}")];
@@ -606,7 +624,7 @@ impl<'a> Client<'a> {
                 errors.retain(|error| error["type"] != "FORBIDDEN");
             }
             if !errors.is_empty() {
-                return Err(graphql_error(&errors));
+                return Err(self.graphql_error(&errors));
             }
             let page = &data["repository"]["item"]["page"];
             all.extend(nodes(page)?.iter().cloned());
@@ -884,6 +902,11 @@ fn transport(url: &str, error: &ureq::Error) -> Error {
 }
 
 fn read_json(url: &str, status: u16, response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+    // GitHub answers 403 for a spent quota as for a missing permission; the
+    // headers tell them apart when the message does not.
+    let limited = status == 403
+        && (header(&response, "retry-after").is_some()
+            || header(&response, "x-ratelimit-remaining").as_deref() == Some("0"));
     let body = response
         .into_body()
         .with_config()
@@ -892,10 +915,13 @@ fn read_json(url: &str, status: u16, response: ureq::http::Response<ureq::Body>)
         .map_err(|error| transport(url, &error))?;
     let json: std::result::Result<Value, _> = serde_json::from_str(&body);
     if status != 200 {
-        let message = json
+        let mut message = json
             .ok()
             .and_then(|json| json["message"].as_str().map(str::to_owned))
             .unwrap_or_default();
+        if limited && !names_rate_limit(&message) {
+            message.push_str(" (rate limit)");
+        }
         return Err(Error::Http {
             status,
             url: url.to_owned(),
@@ -905,10 +931,7 @@ fn read_json(url: &str, status: u16, response: ureq::http::Response<ureq::Body>)
     json.map_err(|error| Error::Response(format!("{url} did not return JSON: {error}")))
 }
 
-fn graphql_error(errors: &[Value]) -> Error {
-    let messages: Vec<_> = errors
-        .iter()
-        .filter_map(|error| error["message"].as_str())
-        .collect();
-    Error::Response(format!("GraphQL: {}", messages.join("; ")))
+/// Whether the message of a 403 is about a spent quota.
+pub(super) fn names_rate_limit(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("rate limit")
 }

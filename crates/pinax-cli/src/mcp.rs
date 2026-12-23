@@ -14,8 +14,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current, found,
-    milestone_across, milestones_across, open, prs, ready_across, ready_filter, refresh, search,
+    Current, Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current,
+    found, milestone_across, milestones_across, open, prs, ready_across, ready_filter, refresh,
+    search,
 };
 
 /// The protocol revisions this server speaks, the newest first.
@@ -380,9 +381,9 @@ impl Server {
         open(Some(&self.repository))
     }
 
-    fn current(&self) -> Result<Mirror, Failure> {
+    fn current(&self) -> Result<Current, Failure> {
         // The age of the copy that needs a refresh is that of the command line.
-        current(self.open()?, self.account.clone(), None)
+        current(self.open()?, self.account.clone(), None, None)
     }
 
     /// What `ask` reads from the current store; an answer is logged as the
@@ -392,8 +393,11 @@ impl Server {
         name: &str,
         ask: impl FnOnce(&Mirror) -> Result<Value, Failure>,
     ) -> Result<Value, Failure> {
-        let mirror = self.current()?;
-        let answer = ask(&mirror)?;
+        let Current { mirror, stale } = self.current()?;
+        let mut answer = ask(&mirror)?;
+        if stale {
+            answer["stale"] = json!(true);
+        }
         mirror.log_query(Interface::Mcp, name);
         Ok(answer)
     }

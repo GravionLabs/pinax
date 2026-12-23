@@ -17,6 +17,10 @@
       ],
       "description": "When the oldest store the answer read was last refreshed, RFC 3339."
     },
+    "stale": {
+      "type": "boolean",
+      "description": "True when the refresh failed because GitHub could not be reached or the quota is spent, and a store the answer read is older than asked for; else left out."
+    },
     "result": {
       "type": "array",
       "items": {
