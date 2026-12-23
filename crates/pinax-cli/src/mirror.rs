@@ -11,10 +11,11 @@ use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
-    Answer, Blocked, Blocker, Interface, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
-    Milestone, MilestoneInfo, Mirror, Outcome, PullRequest, PullRequestState,
-    PullRequestStateFilter, PullRequestsFilter, ReadyFilter, ReadyOrder, RefreshOptions,
-    SearchFilter, SearchHit, State, StateFilter, Status, TreeNode, query_of_words, report, wrapper,
+    Answer, Blocked, Blocker, Graph, GraphFilter, Interface, IssueDetail, IssueSummary,
+    IssuesFilter, ListedIssue, Milestone, MilestoneInfo, Mirror, Outcome, PullRequest,
+    PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, ReadyOrder,
+    RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode, query_of_words,
+    report, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,8 @@ enum Verb {
         #[command(flatten)]
         query: Query,
     },
+    /// Which open issue blocks which, as a Mermaid flowchart
+    Graph(GraphOptions),
     /// One milestone with its issues, or all milestones without a title
     Milestone {
         /// The title, `M<n>` or the version of the milestone
@@ -212,6 +215,26 @@ struct ReadyOptions {
     /// The order: by number, or what most open issues wait for first
     #[arg(long, value_enum, default_value_t)]
     sort: ReadySort,
+}
+
+/// What `graph` draws and reads; it has no `--json`.
+#[derive(Args)]
+struct GraphOptions {
+    /// Only what blocks the issues of this milestone, taken as by `ready`
+    #[arg(long, value_name = "TITLE")]
+    milestone: Option<String>,
+    /// Only what blocks the issues below this one
+    #[arg(long, value_name = "NR")]
+    parent: Option<u64>,
+    /// Default: the git remote `origin` of the current directory
+    #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
+    repo: Option<Repository>,
+    #[command(flatten)]
+    account: Account,
+    /// Refresh first when the copy is older, in seconds [default: `max-age`
+    /// of the configuration file, else 30]
+    #[arg(long, value_name = "S")]
+    max_age: Option<u64>,
 }
 
 /// The filters of `list` beside its state, Status and limit.
@@ -1263,6 +1286,104 @@ fn milestones_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
     })
 }
 
+/// `graph`; without a dependency it says so on standard error and prints
+/// nothing. An unknown milestone or parent is an error.
+fn graph(options: GraphOptions) -> Result<String, Failure> {
+    let GraphOptions {
+        milestone,
+        parent,
+        repo,
+        account,
+        max_age,
+    } = options;
+    let mirror = current(open(repo.as_ref())?, account.account, max_age)?;
+    if let Some(title) = &milestone {
+        found(mirror.milestone(title)?, || {
+            format!("no milestone {title:?}")
+        })?;
+    }
+    if let Some(nr) = parent
+        && mirror.issue(nr)?.is_none()
+    {
+        return Err(Failure::Error(format!("no issue #{nr}")));
+    }
+    let filter = GraphFilter {
+        milestone,
+        parent,
+        ready: ready_filter(false, None, ReadySort::Number)?,
+    };
+    let graph = mirror.graph(&filter)?.result;
+    mirror.log_query(Interface::Cli, "graph");
+    if graph.edges.is_empty() {
+        eprintln!("pinax: no dependencies between open issues");
+        return Ok(String::new());
+    }
+    Ok(flowchart(&graph))
+}
+
+/// `graph` as a Mermaid flowchart. A node is `i<number>`, one of another
+/// repository `x<index>`: no text of an issue is part of an id.
+fn flowchart(graph: &Graph) -> String {
+    let ids: Vec<String> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| match node.repo {
+            None => format!("i{}", node.number),
+            Some(_) => format!("x{index}"),
+        })
+        .collect();
+    let mut text = String::from("flowchart LR\n");
+    for (node, id) in graph.nodes.iter().zip(&ids) {
+        let mut name = format!("{}#{}", node.repo.as_deref().unwrap_or(""), node.number);
+        if let Some(title) = &node.title {
+            name = format!("{name} {title}");
+        }
+        line(&mut text, &format!("    {id}[\"{}\"]", label(&name)));
+    }
+    for edge in &graph.edges {
+        let (from, to) = (&ids[edge.blocker], &ids[edge.blocked]);
+        line(&mut text, &format!("    {from} --> {to}"));
+    }
+    let ready: Vec<&str> = graph
+        .nodes
+        .iter()
+        .zip(&ids)
+        .filter(|(node, _)| node.ready)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    if !ready.is_empty() {
+        // A fill with its own text color reads on a light and on a dark page.
+        line(
+            &mut text,
+            "    classDef ready fill:#1a7f37,stroke:#4ac26b,color:#ffffff",
+        );
+        line(&mut text, &format!("    class {} ready", ready.join(",")));
+    }
+    text
+}
+
+/// `text` for a label between quotes. What Mermaid reads inside one is written
+/// as an entity code: the quote, HTML, other entity codes, Markdown, math,
+/// icons (`fa:`) and `%%{…}%%` directives, which count anywhere in a diagram.
+fn label(text: &str) -> String {
+    let mut label = String::new();
+    for c in text.chars() {
+        match c {
+            '"' => label.push_str("#quot;"),
+            '<' => label.push_str("#lt;"),
+            '>' => label.push_str("#gt;"),
+            '#' | '&' | '`' | '%' | '$' | ':' | '\\' => {
+                // Writing to a String cannot fail.
+                let _ = write!(label, "#{};", u32::from(c));
+            }
+            c if c.is_control() || c.is_whitespace() => label.push(' '),
+            c => label.push(c),
+        }
+    }
+    label
+}
+
 fn show(query: &Query, nr: u64) -> Result<String, Failure> {
     let answer = asked(query, "show", |mirror| {
         found(mirror.show(nr)?, || format!("no issue #{nr}"))
@@ -1314,6 +1435,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
         },
         Verb::Show { nr, query } => show(&query, nr),
         Verb::Tree { nr, query } => tree(&query, nr),
+        Verb::Graph(options) => graph(options),
         Verb::Milestone {
             title,
             scope,

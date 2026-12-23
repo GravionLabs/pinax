@@ -1536,3 +1536,123 @@ fn ready_and_blocked_ignore_the_project_status() -> TestResult {
     }
     Ok(())
 }
+
+const CLASS: &str = "    classDef ready fill:#1a7f37,stroke:#4ac26b,color:#ffffff\n";
+
+/// Without a dependency `graph` says so and prints nothing.
+fn assert_empty_graph(fixture: &Fixture, args: &[&str]) -> TestResult {
+    let out = fixture.pinax(&[&["graph", "--repo", "o/r"][..], args].concat())?;
+    assert_eq!(out.status.code(), Some(0), "{args:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "pinax: no dependencies between open issues\n",
+        "{args:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_draws_a_chain_and_a_blocker_of_another_repository() -> TestResult {
+    // 1 has no links.
+    let fixture = with_blockers(&json!({ "2": { "blockedBy": [4, "r2#9"] } }))?;
+    let expected = format!(
+        "flowchart LR\n\
+         \x20   i2[\"#35;2 two\"]\n\
+         \x20   i3[\"#35;3 three\"]\n\
+         \x20   i4[\"#35;4 four\"]\n\
+         \x20   x3[\"o/r2#35;9\"]\n\
+         \x20   i2 --> i3\n\
+         \x20   i4 --> i2\n\
+         \x20   x3 --> i2\n\
+         {CLASS}\
+         \x20   class i4 ready\n"
+    );
+    assert_eq!(fixture.text(&["graph", "--repo", "o/r"])?, expected);
+    assert_eq!(fixture.text(&["graph", "--repo", "o/r"])?, expected);
+    Ok(())
+}
+
+#[test]
+fn graph_takes_the_title_of_another_repository_from_its_copy() -> TestResult {
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": ["r2#4"] } }))?;
+    fixture.text(&["refresh", "--repo", "o/r2"])?;
+    assert_eq!(
+        fixture.text(&["graph", "--repo", "o/r"])?,
+        "flowchart LR\n    i3[\"#35;3 three\"]\n    x1[\"o/r2#35;4 four\"]\n    x1 --> i3\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_keeps_the_text_of_a_title_inside_its_label() -> TestResult {
+    let title = "[PBI] \"a\"] <br> #quot; `c` & %%{init: {}}%% $x$ \\n\r\ni9 --> i2";
+    let fixture = with_blockers(&json!({ "2": { "title": title } }))?;
+    let text = fixture.text(&["graph", "--repo", "o/r"])?;
+    assert_eq!(
+        text.lines().nth(1),
+        Some(concat!(
+            "    i2[\"#35;2 #quot;a#quot;] #lt;br#gt; #35;quot; #96;c#96; #38; ",
+            "#37;#37;{init#58; {}}#37;#37; #36;x#36; #92;n  i9 --#gt; i2\"]"
+        ))
+    );
+    assert_eq!(text.lines().count(), 6, "{text}");
+    Ok(())
+}
+
+#[test]
+fn graph_takes_a_milestone_and_a_parent() -> TestResult {
+    // 4 is a sub-issue of 3, which is one of 1.
+    let fixture = with_blockers(&json!({
+        "3": { "subIssues": [4] },
+        "4": { "blockedBy": [2] },
+    }))?;
+    let graph = |args: &[&str]| fixture.text(&[&["graph", "--repo", "o/r"][..], args].concat());
+    let both = format!(
+        "flowchart LR\n    i2[\"#35;2 two\"]\n    i3[\"#35;3 three\"]\n    i4[\"#35;4 four\"]\n    \
+         i2 --> i3\n    i2 --> i4\n{CLASS}    class i2 ready\n"
+    );
+    let only = |number: u64, name: &str| {
+        format!(
+            "flowchart LR\n    i2[\"#35;2 two\"]\n    i{number}[\"#35;{number} {name}\"]\n    \
+             i2 --> i{number}\n{CLASS}    class i2 ready\n"
+        )
+    };
+
+    assert_eq!(graph(&[])?, both);
+    assert_eq!(graph(&["--parent", "1"])?, both, "all levels below");
+    assert_eq!(
+        graph(&["--parent", "3"])?,
+        only(4, "four"),
+        "the blocker is outside"
+    );
+    assert_eq!(graph(&["--milestone", "M2"])?, only(4, "four"));
+    assert_eq!(
+        graph(&["--milestone", "M2", "--parent", "3"])?,
+        only(4, "four")
+    );
+    assert_empty_graph(&fixture, &["--parent", "2"])?;
+    assert_empty_graph(&fixture, &["--milestone", "M2", "--parent", "2"])?;
+    assert_empty_graph(&fixture, &["--milestone", "M3"])?;
+
+    for (args, error) in [
+        (["--milestone", "M9"], "pinax: no milestone \"M9\"\n"),
+        (["--parent", "99"], "pinax: no issue #99\n"),
+    ] {
+        let out = fixture.pinax(&[&["graph", "--repo", "o/r"][..], &args].concat())?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), error);
+    }
+    Ok(())
+}
+
+#[test]
+fn graph_without_a_dependency_prints_nothing_and_has_no_json() -> TestResult {
+    // The only blocker is closed.
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": [5] } }))?;
+    assert_empty_graph(&fixture, &[])?;
+    let out = fixture.pinax(&["graph", "--json", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    Ok(())
+}

@@ -12,6 +12,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax blocked`](#blocked) | Open issues with an open or unknown blocker |
 | [`pinax show <nr>`](#show) | One issue with body, links and comments |
 | [`pinax tree <nr>`](#tree) | An issue and its sub-issues |
+| [`pinax graph`](#graph) | Which open issue blocks which, as a Mermaid flowchart |
 | [`pinax milestone [<title>]`](#milestone) | One milestone with its issues, or all milestones |
 | [`pinax search <terms>...`](#search) | Issues whose title, body or comments match, the best first |
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
@@ -41,12 +42,12 @@ description: Every command and option of pinax, its output and its exit codes.
 | `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
-| `--json` | queries, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
+| `--json` | queries except `graph`, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
 | `--dir <dir>` | `setup-wrapper`, `wrapper-status`, `remove-wrapper` | The directory of the wrapper. |
 
 ## Queries
 
-The queries are `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
+The queries are `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. A query whose refresh fails answers nothing and exits 1.
 
 In the text output, control characters in text from GitHub are replaced by spaces.
 
@@ -129,6 +130,27 @@ The issue and its sub-issues, all levels, with their state.
 ```sh
 pinax tree 12
 ```
+
+### graph
+
+A [Mermaid](https://mermaid.js.org/syntax/flowchart.html) `flowchart LR` of the dependencies between open issues, for an issue, a pull request or a page: one node per open issue that blocks or is blocked by another, one arrow from the blocker to the blocked issue. On GitHub, put it in a code block of the language `mermaid`.
+
+```sh
+pinax graph --milestone M3
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--milestone <title>` | Only what blocks the issues `ready --milestone` looks at; an unknown one exits 1. |
+| `--parent <nr>` | Only what blocks the issues of this repository below issue `<nr>`, at any depth; an unknown number exits 1. |
+
+- With both options an issue has to meet both. A blocker outside of them is shown too, but not what blocks it in turn.
+- A node shows `#<nr>` and the title without its `[Level]` prefix. A blocker of another repository shows `owner/repo#<nr>`, with the title when a local copy has it.
+- A blocker of unknown state counts as open, as in [`blocked`](#blocked).
+- An issue that [`ready`](#ready) lists has the class `ready` and is green.
+- Titles stay text: what Mermaid would read in them is written as entity codes.
+- Without a dependency it prints nothing, says so on stderr and exits 0.
+- There is no `--json`.
 
 ### milestone
 

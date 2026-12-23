@@ -10,6 +10,7 @@ Commands:
   blocked         Open issues with an open or unknown blocker
   show            One issue with body, links and comments
   tree            An issue and its sub-issues
+  graph           Which open issue blocks which, as a Mermaid flowchart
   milestone       One milestone with its issues, or all milestones without a title
   search          Issues whose title, body or comments match the words, the best first
   prs             Pull requests, the most recently updated first
@@ -107,6 +108,19 @@ Arguments:
 Options:
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax graph --help
+Which open issue blocks which, as a Mermaid flowchart
+
+Usage: pinax graph [OPTIONS]
+
+Options:
+      --milestone <TITLE>         Only what blocks the issues of this milestone, taken as by `ready`
+      --parent <NR>               Only what blocks the issues below this one
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --account <NAME>            The `gh` account to use
       --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
   -h, --help                      Print help
