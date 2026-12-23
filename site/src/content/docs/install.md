@@ -12,6 +12,7 @@ Download the archive for your system from the [latest release](https://github.co
 | System | Archive |
 | --- | --- |
 | Linux (x86_64) | `pinax-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (arm64) | `pinax-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS (Apple silicon) | `pinax-aarch64-apple-darwin.tar.gz` |
 | macOS (Intel) | `pinax-x86_64-apple-darwin.tar.gz` |
 | Windows (x86_64) | `pinax-x86_64-pc-windows-msvc.zip` |
