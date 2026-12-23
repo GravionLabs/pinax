@@ -11,6 +11,7 @@ const HELP: &[&str] = &[
     "blocked",
     "show",
     "tree",
+    "graph",
     "milestone",
     "search",
     "prs",

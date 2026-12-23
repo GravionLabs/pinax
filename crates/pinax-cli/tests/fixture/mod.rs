@@ -60,9 +60,10 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// issue has its new body and was updated at [`EDITED`]. A number of
 /// [`added_pull_requests`] is no issue. The file `changed.json` of the fixture
 /// root, `{"<number>": {"title": "<title>", "labels": ["<name>"],
-/// "assignees": ["<login>"], "updatedAt": "<time>", "blockedBy": [<n>]}}`, has
-/// other titles, labels, assignees, times of the last change and blockers in
-/// `r`.
+/// "assignees": ["<login>"], "updatedAt": "<time>", "blockedBy": [<n>],
+/// "subIssues": [<n>]}}`, has other titles, labels, assignees, times of the
+/// last change, blockers and sub-issues. A link is a number in `r`, or
+/// `"<repo>#<n>"` in another repository of `o`.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -92,14 +93,10 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
             if changed["updatedAt"].is_string() {
                 issue["updatedAt"] = changed["updatedAt"].clone();
             }
-            if let Some(numbers) = changed["blockedBy"].as_array() {
-                issue["blockedBy"]["nodes"] = numbers
-                    .iter()
-                    .map(|number| {
-                        json!({ "number": number,
-                                "repository": { "name": "r", "owner": { "login": "o" } } })
-                    })
-                    .collect();
+            for key in ["blockedBy", "subIssues"] {
+                if let Some(links) = changed[key].as_array() {
+                    issue[key]["nodes"] = links.iter().map(link).collect();
+                }
             }
         }
         if let Some(body) = issue["number"]
@@ -111,6 +108,18 @@ fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
         }
     }
     issues
+}
+
+/// A link of `changed.json`, see [`issues`].
+fn link(link: &Value) -> Value {
+    let (name, number) = link
+        .as_str()
+        .and_then(|text| text.split_once('#'))
+        .map_or_else(
+            || ("r", link.clone()),
+            |(name, number)| (name, json!(number.parse::<u64>().ok())),
+        );
+    json!({ "number": number, "repository": { "name": name, "owner": { "login": "o" } } })
 }
 
 fn original_issues() -> Value {
@@ -423,8 +432,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
             "errors": errors,
         })
     } else if let Some(number) = request
-        .strip_prefix("GET /repos/o/r/issues/")
-        .and_then(|number| number.parse::<u64>().ok())
+        .strip_prefix("GET /repos/o/")
+        .and_then(|path| path.split_once("/issues/"))
+        .and_then(|(_, number)| number.parse::<u64>().ok())
     {
         // A blocker, read from the other repositories of the owner.
         json!({ "number": number, "state": "open", "state_reason": null, "updated_at": TIME })

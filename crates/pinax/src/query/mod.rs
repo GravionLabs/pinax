@@ -9,6 +9,7 @@
 //! refresh of this repository; the newer of the two wins. Without either it is
 //! unknown, and an unknown blocker counts as open.
 
+mod graph;
 mod milestone;
 mod pull_request;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+pub use graph::{Graph, GraphEdge, GraphFilter, GraphNode};
 pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{
