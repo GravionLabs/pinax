@@ -307,6 +307,87 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
 }
 
 #[test]
+fn list_answers_as_the_command_with_each_filter_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    let changed = json!({
+        "3": { "labels": ["cli", "ready"], "assignees": ["Octocat"] },
+        "4": { "updatedAt": "2026-12-01T12:00:00Z" },
+    });
+    std::fs::write(fixture.root.join("changed.json"), changed.to_string())?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let list = tools
+        .iter()
+        .find(|tool| tool["name"] == "list")
+        .ok_or("no list")?;
+    let properties = &list["inputSchema"]["properties"];
+    assert_eq!(properties["labels"]["type"], "array");
+    assert_eq!(properties["labels"]["items"]["type"], "string");
+    for name in ["milestone", "assignee", "updated_since"] {
+        assert_eq!(properties[name]["type"], "string", "{name}");
+    }
+    assert_eq!(properties["parent"]["type"], "integer");
+
+    for (arguments, options, expected) in [
+        (
+            json!({ "labels": ["CLI", "ready"] }),
+            &["--label", "CLI", "--label", "ready"][..],
+            &[3][..],
+        ),
+        (json!({ "milestone": "M2" }), &["--milestone", "M2"], &[4]),
+        (
+            json!({ "assignee": "octocat" }),
+            &["--assignee", "octocat"],
+            &[3],
+        ),
+        (json!({ "parent": 1 }), &["--parent", "1"], &[3, 2]),
+        (
+            json!({ "updated_since": "2026-12-01T12:00:00Z" }),
+            &["--updated-since", "2026-12-01T12:00:00Z"],
+            &[4],
+        ),
+    ] {
+        let result = server.call("list", &arguments)?;
+        check(&result["structuredContent"], &list["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["list", "--repo", "o/r", "--json"])
+            .args(options)
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{arguments}"
+        );
+        let numbers: Vec<u64> = result["structuredContent"]["result"]
+            .as_array()
+            .ok_or("no result")?
+            .iter()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, expected, "{arguments}");
+    }
+
+    for (arguments, message) in [
+        (json!({ "milestone": "M9" }), "no milestone \"M9\""),
+        (json!({ "parent": 99 }), "no issue #99"),
+        (
+            json!({ "updated_since": "yesterday" }),
+            "invalid updated_since",
+        ),
+        (json!({ "labels": "cli" }), "invalid type"),
+    ] {
+        let result = server.call("list", &arguments)?;
+        assert_eq!(result["isError"], true, "{arguments}");
+        let text = result["content"][0]["text"].as_str().ok_or("no text")?;
+        assert!(text.contains(message), "{arguments}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;

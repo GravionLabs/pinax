@@ -39,6 +39,11 @@ Options:
       --state <STATE>             [default: open] [possible values: open, closed, all]
       --limit <N>                 At most this many, the most recently updated [default: all]
       --status <NAME>             Only issues with this Project Status, in any case and any Project
+      --label <NAME>              Only issues with this label, in any case; repeat for all of several
+      --milestone <TITLE>         Only issues that have this milestone, found as by `milestone`
+      --assignee <LOGIN>          Only issues assigned to this login, in any case
+      --parent <NR>               Only the direct sub-issues of this issue
+      --updated-since <TIME>      Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use

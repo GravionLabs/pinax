@@ -2,6 +2,7 @@ mod config;
 mod init;
 mod mcp;
 mod mirror;
+mod since;
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write as _};

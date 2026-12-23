@@ -79,6 +79,7 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
         state: StateFilter::All,
         status: Some("In Progress".to_owned()),
         limit: Some(50),
+        ..IssuesFilter::default()
     };
     for issue in mirror.issues(&filter)?.result {
         println!(
@@ -91,6 +92,16 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
 ```
 
 `IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`), the `status` (only issues with a Project item of this [Status](/refresh#project-status), in any case and Project; default `None`) and the `limit`, the number of the newest issues to keep (default `None`: all).
+
+It also holds, each empty or `None` by default:
+
+- `labels`: only issues with every one of these labels, in any case.
+- `milestone`: only issues that have this milestone themselves, found as by `Mirror::milestone`. An unknown one gives an empty list.
+- `assignee`: only issues assigned to this login, in any case.
+- `parent`: only the direct sub-issues of this issue of the repository.
+- `updated_since`: only issues last updated at this `SystemTime` or later.
+
+An issue has to meet every filter that is set, and the `limit` counts those that are left. Name `..IssuesFilter::default()` in a literal, so that new fields do not break it.
 
 Each `ListedIssue` has the fields of an `Issue` without body, comments and details, and:
 

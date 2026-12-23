@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Failure, ListState, Owner, PrState, Refreshed, Repository, blocked_across, current, found,
-    milestone_across, milestones_across, open, prs, ready_across, ready_filter, refresh, search,
+    issues, milestone_across, milestones_across, open, prs, ready_across, ready_filter, refresh,
+    search,
 };
+use crate::since;
 
 /// The protocol revisions this server speaks, the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -99,8 +101,18 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "list",
         description: "All issues with parent and blockers, the most recently updated first; \
-                      state is open unless named",
-        arguments: &[("state", "string", false), ("limit", "integer", false)],
+                      state is open unless named; only those with every one of the labels, \
+                      the milestone, the assignee, the parent issue and a change since \
+                      updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339)",
+        arguments: &[
+            ("state", "string", false),
+            ("limit", "integer", false),
+            ("labels", "array", false),
+            ("milestone", "string", false),
+            ("assignee", "string", false),
+            ("parent", "integer", false),
+            ("updated_since", "string", false),
+        ],
         schema: include_str!("../../../schema/list.schema.json"),
         other: None,
     },
@@ -138,6 +150,9 @@ impl Tool {
             let mut property = json!({ "type": kind });
             if kind == "integer" {
                 property["minimum"] = json!(0);
+            }
+            if kind == "array" {
+                property["items"] = json!({ "type": "string" });
             }
             if name == "state" {
                 property["enum"] = if self.name == "prs" {
@@ -218,6 +233,32 @@ struct ListArguments {
     #[serde(default)]
     state: ListState,
     limit: Option<usize>,
+    #[serde(default)]
+    labels: Vec<String>,
+    milestone: Option<String>,
+    assignee: Option<String>,
+    parent: Option<u64>,
+    updated_since: Option<String>,
+}
+
+impl ListArguments {
+    fn filter(self) -> Result<IssuesFilter, Failure> {
+        let updated_since = self
+            .updated_since
+            .map(|text| since::parse(&text))
+            .transpose()
+            .map_err(|reason| Failure::Usage(format!("invalid updated_since: {reason}")))?;
+        Ok(IssuesFilter {
+            state: self.state.into(),
+            status: None,
+            labels: self.labels,
+            milestone: self.milestone,
+            assignee: self.assignee,
+            parent: self.parent,
+            updated_since,
+            limit: self.limit,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -269,14 +310,9 @@ impl Server {
     /// The answer of one tool; `None` for a tool this server does not have.
     fn call(&self, name: &str, arguments: Value) -> Option<Result<Value, Failure>> {
         Some(match name {
-            "list" => arguments_of(arguments).and_then(|ListArguments { state, limit }| {
-                let filter = IssuesFilter {
-                    state: state.into(),
-                    status: None,
-                    limit,
-                };
-                self.asked(name, |mirror| value(&mirror.issues(&filter)?))
-            }),
+            "list" => arguments_of(arguments)
+                .and_then(ListArguments::filter)
+                .and_then(|filter| self.asked(name, |mirror| value(&issues(mirror, &filter)?))),
             "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
                 self.asked(name, |mirror| value(&prs(mirror, state, limit)?))
             }),

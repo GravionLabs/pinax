@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::SystemTime;
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -16,7 +17,7 @@ use pinax::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{config, init, mcp};
+use crate::{config, init, mcp, since};
 
 // clap is built without color, and without wrapping the help is the same text
 // on every system.
@@ -48,6 +49,8 @@ enum Verb {
         /// Only issues with this Project Status, in any case and any Project
         #[arg(long, value_name = "NAME")]
         status: Option<String>,
+        #[command(flatten)]
+        narrow: Narrow,
         #[command(flatten)]
         query: Query,
     },
@@ -198,6 +201,26 @@ enum Verb {
         #[arg(value_enum)]
         shell: Shell,
     },
+}
+
+/// The filters of `list` beside its state, Status and limit.
+#[derive(Args)]
+struct Narrow {
+    /// Only issues with this label, in any case; repeat for all of several
+    #[arg(long = "label", value_name = "NAME")]
+    labels: Vec<String>,
+    /// Only issues that have this milestone, found as by `milestone`
+    #[arg(long, value_name = "TITLE")]
+    milestone: Option<String>,
+    /// Only issues assigned to this login, in any case
+    #[arg(long, value_name = "LOGIN")]
+    assignee: Option<String>,
+    /// Only the direct sub-issues of this issue
+    #[arg(long, value_name = "NR")]
+    parent: Option<u64>,
+    /// Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
+    #[arg(long, value_name = "TIME", value_parser = since::parse)]
+    updated_since: Option<SystemTime>,
 }
 
 #[derive(Args)]
@@ -645,9 +668,28 @@ fn milestones(query: &Query) -> Result<String, Failure> {
     })
 }
 
+/// The answer of `list` and of the MCP tool; an unknown milestone or parent is
+/// an error.
+pub(crate) fn issues(
+    mirror: &Mirror,
+    filter: &IssuesFilter,
+) -> Result<Answer<Vec<ListedIssue>>, Failure> {
+    if let Some(title) = &filter.milestone {
+        found(mirror.milestone(title)?, || {
+            format!("no milestone {title:?}")
+        })?;
+    }
+    if let Some(nr) = filter.parent
+        && mirror.issue(nr)?.is_none()
+    {
+        return Err(Failure::Error(format!("no issue #{nr}")));
+    }
+    Ok(mirror.issues(filter)?)
+}
+
 /// `list` with its filter.
 fn list(query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
-    let answer = asked(query, "list", |mirror| Ok(mirror.issues(filter)?))?;
+    let answer = asked(query, "list", |mirror| issues(mirror, filter))?;
     render(query.target.json, &answer, || listed(&answer.result))
 }
 
@@ -1205,12 +1247,18 @@ fn answer(command: Verb) -> Result<String, Failure> {
             state,
             limit,
             status,
+            narrow,
             query,
         } => list(
             &query,
             &IssuesFilter {
                 state: state.into(),
                 status,
+                labels: narrow.labels,
+                milestone: narrow.milestone,
+                assignee: narrow.assignee,
+                parent: narrow.parent,
+                updated_since: narrow.updated_since,
                 limit,
             },
         ),
