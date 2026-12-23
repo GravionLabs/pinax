@@ -124,6 +124,22 @@ pub struct SearchFilter {
     pub limit: Option<usize>,
 }
 
+/// The query for [`Mirror::search`] that finds plain words: `words` is split at
+/// white space, and each term is searched as it stands, all of them in one
+/// issue. No character or word has a meaning of its own, so `gh-wrapper` finds
+/// `gh` next to `wrapper`. A term without a letter or digit is left out; `None`
+/// when none is left.
+#[must_use]
+pub fn query_of_words(words: &str) -> Option<String> {
+    let terms: Vec<String> = words
+        // FTS5 ends a query at a NUL.
+        .split(|c: char| c.is_whitespace() || c == '\0')
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
 /// An issue whose text matches a search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchHit {

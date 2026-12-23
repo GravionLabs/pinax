@@ -106,10 +106,12 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "search",
         description: "Issues whose title, body or comments match the query, the best first; \
-                      FTS5 query syntax: words, \"phrases\", OR, NOT, prefixes word*; \
+                      the query is plain words, all of which must occur; with fts true it is \
+                      FTS5 query syntax: \"phrases\", OR, NOT, prefixes word*; \
                       state is open unless named, limit 20 unless named",
         arguments: &[
             ("query", "string", true),
+            ("fts", "boolean", false),
             ("state", "string", false),
             ("limit", "integer", false),
         ],
@@ -230,6 +232,8 @@ struct PrsArguments {
 struct SearchArguments {
     query: String,
     #[serde(default)]
+    fts: bool,
+    #[serde(default)]
     state: ListState,
     #[serde(default = "default_search_limit")]
     limit: usize,
@@ -275,15 +279,7 @@ impl Server {
             "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
                 self.asked(name, |mirror| value(&prs(mirror, state, limit)?))
             }),
-            "search" => arguments_of(arguments).and_then(
-                |SearchArguments {
-                     query,
-                     state,
-                     limit,
-                 }| {
-                    self.asked(name, |mirror| value(&search(mirror, &query, state, limit)?))
-                },
-            ),
+            "search" => arguments_of(arguments).and_then(|asked| self.search(&asked)),
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
                      labeled_ready,
@@ -362,6 +358,18 @@ impl Server {
                 Ok(answer)
             }),
             _ => return None,
+        })
+    }
+
+    fn search(&self, arguments: &SearchArguments) -> Result<Value, Failure> {
+        let &SearchArguments {
+            ref query,
+            fts,
+            state,
+            limit,
+        } = arguments;
+        self.asked("search", |mirror| {
+            value(&search(mirror, query, fts, state, limit)?)
         })
     }
 

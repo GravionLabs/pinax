@@ -142,17 +142,20 @@ pinax milestone M3
 The issues whose title, body or comments contain the terms, without a request to GitHub search and its quota. The best match comes first, ranked by `bm25`.
 
 ```sh
-pinax search '"release PR" NOT draft' --state all
+pinax search gh-wrapper max-age
+pinax search --fts '"release PR" NOT draft' --state all
 ```
 
 | Option | Meaning |
 | --- | --- |
+| `--fts` | Read the terms as [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax) instead of plain words. |
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
 | `--limit <n>` | At most this many, the best matches (default: 20). |
 
 - Each issue has its number, title, state, labels and a snippet of the match with the matched words between `**`.
-- The terms are joined with spaces and passed on in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax): words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Case and diacritics are ignored. Quote the terms for the shell.
-- A query that is no valid FTS5 syntax exits 2 with the reason.
+- The terms are plain words, split at white space. Each one is searched as it stands, and all must occur in an issue: `gh-wrapper` finds the words `gh` and `wrapper` next to each other. `OR`, `NOT`, `AND`, `NEAR`, quotes, `*`, `:` and brackets have no special meaning. Case and diacritics are ignored.
+- A term without a letter or digit is left out. When none is left, the command exits 2 with `no word to search for`.
+- With `--fts` the terms are joined with spaces and passed on in FTS5 query syntax: words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Quote the query for the shell. A query that is no valid FTS5 syntax exits 2 with the reason.
 - Pull requests and the syntax of GitHub search are not supported.
 
 ### prs
@@ -259,6 +262,6 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | --- | --- |
 | 0 | ok |
 | 1 | Error, with a message on stderr; also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
-| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, and a `search` query that is no valid FTS5 syntax. |
+| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

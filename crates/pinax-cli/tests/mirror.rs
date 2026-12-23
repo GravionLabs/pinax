@@ -551,9 +551,10 @@ fn search_finds_a_word_only_in_a_comment_and_an_edited_body_after_a_refresh() ->
 fn search_takes_the_state_the_limit_and_fts5_query_syntax() -> TestResult {
     let fixture = Fixture::new()?;
     let found = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
-        Ok(numbers(
-            &fixture.json("search", &[&["search"][..], args].concat())?,
-        ))
+        Ok(numbers(&fixture.json(
+            "search",
+            &[&["search", "--fts"][..], args].concat(),
+        )?))
     };
 
     // The comments make issue 2 longer: bm25 ranks it below the others.
@@ -576,10 +577,83 @@ fn search_takes_the_state_the_limit_and_fts5_query_syntax() -> TestResult {
 }
 
 #[test]
+fn search_takes_punctuation_and_fts5_syntax_in_a_term_as_text() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({
+            "3": "gh-wrapper max-age #91 wrapper/stale.rs C++ don't ready: say \"hi\"",
+            // The words of two terms above, apart or in another order.
+            "4": "wrapper gh, age max",
+        })
+        .to_string(),
+    )?;
+
+    for term in [
+        "gh-wrapper",
+        "max-age",
+        "#91",
+        "wrapper/stale.rs",
+        "C++",
+        "don't",
+        "ready:",
+        "say \"hi\"",
+    ] {
+        assert_eq!(
+            numbers(&fixture.json("search", &["search", term])?),
+            [3],
+            "{term}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn search_needs_every_word_and_knows_no_operator() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({
+            "1": "beta before alpha",
+            "3": "alpha is not beta",
+            "4": "alpha alone",
+        })
+        .to_string(),
+    )?;
+    let found = |args: &[&str]| -> Result<Vec<u64>, Box<dyn Error>> {
+        let mut found = numbers(&fixture.json("search", &[&["search"][..], args].concat())?);
+        found.sort_unstable();
+        Ok(found)
+    };
+
+    assert_eq!(found(&["alpha", "beta"])?, [1, 3]);
+    assert_eq!(found(&["beta alpha"])?, [1, 3], "split at white space");
+    assert_eq!(found(&["alpha", "NOT", "beta"])?, [3]);
+    assert_eq!(found(&["alpha", "OR", "beta"])?, Vec::<u64>::new());
+    assert_eq!(found(&["alon*"])?, Vec::<u64>::new(), "no prefix");
+    assert_eq!(found(&["+++", "alone"])?, [4], "no word, left out");
+    Ok(())
+}
+
+#[test]
+fn search_without_a_word_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let out = fixture.pinax(&["search", "+++", "\"", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "pinax: no word to search for\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
     let fixture = Fixture::new()?;
 
-    let out = fixture.pinax(&["search", "\"body", "--repo", "o/r", "--json"])?;
+    let out = fixture.pinax(&["search", "--fts", "\"body", "--repo", "o/r", "--json"])?;
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let message = String::from_utf8_lossy(&out.stderr);
