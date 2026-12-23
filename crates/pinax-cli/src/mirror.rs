@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::SystemTime;
@@ -606,34 +607,104 @@ pub(crate) fn refresh(
         .map_err(|error| Failure::Error(error.to_string()))
 }
 
-/// The store, refreshed first when it is older than `--max-age`.
+/// The store a query reads.
+pub(crate) struct Current {
+    pub(crate) mirror: Mirror,
+    /// Its refresh failed because GitHub could not answer.
+    pub(crate) stale: bool,
+}
+
+/// The answer to a query of one repository, as `--json` prints it.
+#[derive(Debug, Serialize)]
+struct Answered<T> {
+    as_of: Option<String>,
+    /// See [`Current::stale`].
+    #[serde(skip_serializing_if = "is_false")]
+    stale: bool,
+    result: T,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// The store, refreshed first when it is older than `--max-age`. During an
+/// outage of GitHub it is the copy as it is, when there is one, and stderr says
+/// so; `repo` names the repository there, for a query over many.
 pub(crate) fn current(
     mut mirror: Mirror,
     account: Option<String>,
     max_age: Option<u64>,
-) -> Result<Mirror, Failure> {
-    mirror
-        .refresh_by_age_in(&Process, account, max_age)
-        .map_err(|error| Failure::Error(error.to_string()))?;
-    Ok(mirror)
+    repo: Option<&str>,
+) -> Result<Current, Failure> {
+    let Err(error) = mirror.refresh_by_age_in(&Process, account, max_age) else {
+        return Ok(Current {
+            mirror,
+            stale: false,
+        });
+    };
+    if error.is_outage() {
+        let status = mirror.status()?;
+        if let (Some(time), Some(seconds)) = (status.last_refresh, status.age_seconds) {
+            let mut text = String::from("pinax: ");
+            if let Some(repo) = repo {
+                text.push_str(repo);
+                text.push_str(": ");
+            }
+            let age = age(seconds);
+            line(
+                &mut text,
+                &format!("answered from the copy of {time} ({age} old): {error}"),
+            );
+            // The MCP server goes on when nobody reads its stderr.
+            let _ = std::io::stderr().write_all(text.as_bytes());
+            return Ok(Current {
+                mirror,
+                stale: true,
+            });
+        }
+    }
+    Err(Failure::Error(error.to_string()))
+}
+
+/// `12 min`, in the largest unit that has at least two of it.
+fn age(seconds: u64) -> String {
+    let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86_400);
+    if days > 1 {
+        format!("{days} d")
+    } else if hours > 1 {
+        format!("{hours} h")
+    } else if minutes > 1 {
+        format!("{minutes} min")
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 /// The store of a query, up to date.
-fn of(query: &Query) -> Result<Mirror, Failure> {
+fn of(query: &Query) -> Result<Current, Failure> {
     let mirror = open(query.target.repo.as_ref())?;
-    current(mirror, query.account.account.clone(), query.max_age)
+    current(mirror, query.account.account.clone(), query.max_age, None)
 }
 
 /// What `ask` reads from the store of a query; an answer is logged as `name`.
 fn asked<T>(
     query: &Query,
     name: &str,
-    ask: impl FnOnce(&Mirror) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let mirror = of(query)?;
-    let answer = ask(&mirror)?;
+    ask: impl FnOnce(&Mirror) -> Result<Answer<T>, Failure>,
+) -> Result<Answered<T>, Failure> {
+    let Current { mirror, stale } = of(query)?;
+    let Answer { as_of, result } = ask(&mirror)?;
     mirror.log_query(Interface::Cli, name);
-    Ok(answer)
+    Ok(Answered {
+        as_of,
+        stale,
+        result,
+    })
 }
 
 /// What `ready` lists by the settings of the user, narrowed and ordered by its
@@ -905,6 +976,9 @@ pub(crate) struct MilestoneAcross {
 #[derive(Debug, Serialize)]
 pub(crate) struct Across<T> {
     as_of: Option<String>,
+    /// Whether [`Current::stale`] holds for at least one repository.
+    #[serde(skip_serializing_if = "is_false")]
+    stale: bool,
     result: T,
     /// The repositories that did not answer, by name.
     failed: Vec<Failed>,
@@ -914,6 +988,7 @@ pub(crate) struct Across<T> {
 struct Gathered<T> {
     parts: Vec<(String, T)>,
     as_of: Option<String>,
+    stale: bool,
     failed: Vec<Failed>,
 }
 
@@ -921,6 +996,7 @@ impl<T> Gathered<T> {
     fn into_answer<R>(self, merge: impl FnOnce(Vec<(String, T)>) -> R) -> Across<R> {
         Across {
             as_of: self.as_of,
+            stale: self.stale,
             result: merge(self.parts),
             failed: self.failed,
         }
@@ -946,13 +1022,17 @@ fn gather<T>(
     }
     let (mut parts, mut failed) = (Vec::new(), Vec::new());
     let mut as_ofs = Vec::new();
+    let mut any_stale = false;
     for mirror in mirrors {
         let repo = mirror.full_name();
-        let answered = current(mirror, account.map(str::to_owned), max_age).and_then(|mirror| {
-            let answer = ask(&mirror)?;
+        let account = account.map(str::to_owned);
+        let answered = current(mirror, account, max_age, Some(&repo)).and_then(|current| {
+            let answer = ask(&current.mirror)?;
             if answer.is_some() {
-                mirror.log_query(interface, name);
+                current.mirror.log_query(interface, name);
             }
+            // Also without an answer: the copy may lack what was added since.
+            any_stale |= current.stale;
             Ok(answer)
         });
         match answered {
@@ -975,6 +1055,7 @@ fn gather<T>(
     Ok(Gathered {
         parts,
         as_of: as_of.flatten(),
+        stale: any_stale,
         failed,
     })
 }
@@ -1109,6 +1190,7 @@ pub(crate) fn milestone_across(
     match merged {
         Some(result) => Ok(Across {
             as_of: answer.as_of,
+            stale: answer.stale,
             result,
             failed: answer.failed,
         }),
@@ -1296,7 +1378,7 @@ fn graph(options: GraphOptions) -> Result<String, Failure> {
         account,
         max_age,
     } = options;
-    let mirror = current(open(repo.as_ref())?, account.account, max_age)?;
+    let mirror = current(open(repo.as_ref())?, account.account, max_age, None)?.mirror;
     if let Some(title) = &milestone {
         found(mirror.milestone(title)?, || {
             format!("no milestone {title:?}")

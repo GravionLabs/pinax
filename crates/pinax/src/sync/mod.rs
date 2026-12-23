@@ -144,6 +144,33 @@ pub enum Error {
     Log(io::Error),
 }
 
+impl Error {
+    /// Whether GitHub could not answer at all: it cannot be reached, has a
+    /// server error or the quota is spent. A caller may then answer from the
+    /// copy, which is unchanged. A refusal (no token, a missing permission, an
+    /// unknown repository) is none.
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::Transport { .. } => true,
+            Self::Http {
+                status, message, ..
+            } => match status {
+                // GitHub refuses a request beyond the quota with either status.
+                403 => names_rate_limit(message),
+                429 | 500..=599 => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Whether the message of a `403` is about the quota, not about a permission.
+fn names_rate_limit(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("rate limit")
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -144,7 +144,7 @@ The store keeps the index in step with every write and fills it when a store of 
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
 
-`Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too.
+`Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too. When it fails, `pinax::sync::Error::is_outage` tells whether GitHub could not answer (no connection, a server error or a spent quota); the copy is unchanged and can still be asked.
 
 ## Token and environment
 
