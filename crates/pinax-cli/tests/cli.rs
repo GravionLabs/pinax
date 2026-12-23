@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
-use std::process::{Command, Output};
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
 
 /// The general help and the help of each command, as `tests/help.txt` keeps
 /// them; `site/tests/docs.spec.ts` reads the names and options from that file.
@@ -27,7 +28,10 @@ const HELP: &[&str] = &[
     "setup-wrapper",
     "remove-wrapper",
     "wrapper-status",
+    "completions",
 ];
+
+const SHELLS: [&str; 5] = ["bash", "zsh", "fish", "powershell", "elvish"];
 
 fn pinax(args: &[&str]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_pinax"))
@@ -120,6 +124,75 @@ fn the_general_help_names_every_command() -> Result<(), Box<dyn std::error::Erro
 fn no_argument_prints_the_general_help_to_stderr() -> Result<(), Box<dyn std::error::Error>> {
     let out = pinax(&[])?;
     assert_eq!(String::from_utf8(out.stderr)?, help(&["--help"])?);
+    Ok(())
+}
+
+#[test]
+fn each_shell_gets_a_script_with_the_commands_and_options() -> Result<(), Box<dyn std::error::Error>>
+{
+    for shell in SHELLS {
+        let script = help(&["completions", shell])?;
+        // fish names a long option without its dashes: `-l labeled-ready`.
+        let option = if shell == "fish" {
+            "-l labeled-ready"
+        } else {
+            "--labeled-ready"
+        };
+        for name in ["ready", "report", option] {
+            assert!(script.contains(name), "{shell}: {name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fixed_values_of_options_are_completed() -> Result<(), Box<dyn std::error::Error>> {
+    let script = help(&["completions", "bash"])?;
+    for values in ["open closed merged all", "claude codex copilot opencode"] {
+        assert!(script.contains(values), "{values}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_shell_is_a_usage_error_that_names_the_shells() -> std::io::Result<()> {
+    let out = pinax(&["completions", "tcsh"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    for shell in SHELLS {
+        assert!(error.contains(shell), "{shell}: {error}");
+    }
+    Ok(())
+}
+
+/// Passes without a check where `bash` does not run.
+#[test]
+fn bash_accepts_the_bash_script() -> Result<(), Box<dyn std::error::Error>> {
+    // On Windows `bash` can be the launcher of WSL without a distribution.
+    let available = Command::new("bash")
+        .args(["-c", "exit 0"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !available {
+        return Ok(());
+    }
+    let script = help(&["completions", "bash"])?;
+    let mut bash = Command::new("bash")
+        .arg("-n")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    bash.stdin
+        .take()
+        .ok_or("no stdin of bash")?
+        .write_all(script.as_bytes())?;
+    let out = bash.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 
