@@ -1,6 +1,14 @@
+mod common;
+mod fixture;
+
+use std::error::Error;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
+
+use fixture::{Fixture, check};
+use serde_json::{Value, json};
 
 /// The general help and the help of each command, as `tests/help.txt` keeps
 /// them; `site/tests/docs.spec.ts` reads the names and options from that file.
@@ -221,4 +229,191 @@ fn help_of_report_and_the_wrapper_commands_changes_nothing() -> std::io::Result<
         assert_eq!(std::fs::read_dir(&root)?.count(), 0, "{command}");
     }
     std::fs::remove_dir_all(&root)
+}
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Not today, which is the default.
+const DAY: &str = "2026-01-15";
+
+fn run(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
+    fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(args)
+        .output()
+}
+
+/// The fixture with a copy of `o/r`.
+fn with_a_copy() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let out = run(&fixture, &["refresh", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(0));
+    Ok(fixture)
+}
+
+/// The call log of `day` with so many reads of each repository without a copy.
+fn log_calls(fixture: &Fixture, day: &str, repositories: &[(&str, usize)]) -> TestResult {
+    let mut text = String::new();
+    for &(repo, calls) in repositories {
+        for _ in 0..calls {
+            writeln!(
+                text,
+                "{day}T10:00:00Z\tzsh\t-\t/w\t-\tclaude\t-\t-\tissue view\tpass\tno-store:{repo}"
+            )?;
+        }
+    }
+    let directory = fixture.root.join("gh-calls");
+    fs::create_dir_all(&directory)?;
+    fs::write(directory.join(format!("{day}.tsv")), text)?;
+    Ok(())
+}
+
+fn has_store(fixture: &Fixture, repo: &str) -> bool {
+    fixture.root.join("pinax/github.com").join(repo).exists()
+}
+
+/// The names at the start of the lines.
+fn named(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(": ").map(|(repo, _)| repo.to_owned()))
+        .collect()
+}
+
+#[test]
+fn missing_creates_those_with_5_calls_the_most_asked_first() -> TestResult {
+    let fixture = with_a_copy()?;
+    log_calls(&fixture, DAY, &[("o/a", 5), ("o/b", 4), ("O/c", 6)])?;
+
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(named(&out), ["o/c", "o/a"]);
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.starts_with("o/c: 6 calls, created: REST calls "),
+        "{text}"
+    );
+    assert!(text.contains(", GraphQL points "), "{text}");
+    assert!(has_store(&fixture, "o/a") && has_store(&fixture, "o/c"));
+    assert!(!has_store(&fixture, "o/b"));
+    assert_eq!(fixture.writes(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn missing_leaves_out_a_copy_and_an_owner_without_one_and_asks_nothing() -> TestResult {
+    let fixture = with_a_copy()?;
+    log_calls(&fixture, DAY, &[("o/r", 9), ("p/x", 5)])?;
+    let before = fixture.requests();
+
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout)?,
+        "p/x: 5 calls, not created: its owner has no copy here; \
+         pinax refresh --repo p/x creates one\n"
+    );
+    assert_eq!(fixture.requests(), before);
+    assert!(!has_store(&fixture, "p/x"));
+    Ok(())
+}
+
+#[test]
+fn missing_names_a_failed_repository_leaves_no_store_and_goes_on() -> TestResult {
+    let fixture = with_a_copy()?;
+    log_calls(&fixture, DAY, &[("o/gone", 7), ("o/a", 5)])?;
+    fs::write(fixture.root.join("broken"), "gone 404\n")?;
+
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.starts_with("pinax: o/gone: 7 calls, failed: "),
+        "{error}"
+    );
+    assert_eq!(named(&out), ["o/a"]);
+    assert!(!has_store(&fixture, "o/gone"));
+    assert!(has_store(&fixture, "o/a"));
+    Ok(())
+}
+
+#[test]
+fn missing_without_a_repository_over_the_limit_says_so_and_asks_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    for calls in [0, 4] {
+        if calls > 0 {
+            log_calls(&fixture, DAY, &[("o/a", calls)])?;
+        }
+        let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+        assert_eq!(out.status.code(), Some(0), "{calls}");
+        assert_eq!(
+            String::from_utf8(out.stdout)?,
+            "nothing to create: no repository without a copy had 5 calls on 2026-01-15 (UTC)\n"
+        );
+    }
+    assert_eq!(fixture.requests(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn missing_reads_the_log_of_the_day_or_of_today() -> TestResult {
+    let fixture = with_a_copy()?;
+    let report = run(&fixture, &["report", "--json"])?;
+    let report: Value = serde_json::from_slice(&report.stdout)?;
+    let today = report["day"].as_str().ok_or("no day")?.to_owned();
+    log_calls(&fixture, DAY, &[("o/a", 5)])?;
+    log_calls(&fixture, &today, &[("o/c", 5)])?;
+
+    let out = run(&fixture, &["refresh", "--missing"])?;
+    assert_eq!(named(&out), ["o/c"]);
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+    assert_eq!(named(&out), ["o/a"]);
+    Ok(())
+}
+
+#[test]
+fn missing_with_an_invalid_day_or_an_excluded_option_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for args in [
+        &["--missing", "--day", "2026-02-30"][..],
+        &["--missing", "--repo", "o/r"],
+        &["--missing", "--full"],
+        &["--day", DAY],
+        &["--day", DAY, "--repo", "o/r"],
+    ] {
+        let out = run(&fixture, &[&["refresh"], args].concat())?;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(fixture.requests(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn missing_as_json_follows_its_schema() -> TestResult {
+    let fixture = with_a_copy()?;
+    log_calls(&fixture, DAY, &[("o/gone", 7), ("o/a", 6), ("p/x", 5)])?;
+    fs::write(fixture.root.join("broken"), "gone 404\n")?;
+
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY, "--json"])?;
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../schema/refresh-missing.schema.json"))?;
+    check(&answer, &schema)?;
+    assert_eq!(answer["created"][0]["repo"], "o/a");
+    assert_eq!(answer["created"][0]["calls"], 6);
+    assert!(answer["created"][0]["rest_calls"].as_u64() > Some(0));
+    assert!(answer["created"][0]["graphql_points"].as_u64() > Some(0));
+    assert_eq!(answer["skipped"], json!([{ "repo": "p/x", "calls": 5 }]));
+    assert_eq!(answer["failed"][0]["repo"], "o/gone");
+    assert_eq!(answer["failed"][0]["calls"], 7);
+    assert!(answer["failed"][0]["error"].is_string());
+    Ok(())
 }

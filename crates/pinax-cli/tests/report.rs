@@ -746,7 +746,7 @@ fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
             "mirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6
 mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
-without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one)
+without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 
 07:00 UTC"
         ),
