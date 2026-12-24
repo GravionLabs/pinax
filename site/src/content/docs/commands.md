@@ -17,6 +17,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax search <terms>...`](#search) | Issues whose title, body or comments match, the best first |
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
 | [`pinax refresh`](#refresh-and-status) | Bring the copy up to date now |
+| [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
 | [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost |
 | [`pinax init`](#init) | First sync, then gh wrapper and MCP server |
 | [`pinax mcp`](/mcp) | Serve the queries over MCP on stdio |
@@ -230,6 +231,26 @@ pinax refresh --full
 
 `status` asks nothing; it prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
 
+### Create the missing copies
+
+The [gh wrapper](/gh-wrapper) never creates a copy. `refresh --missing` creates those that were missed most: it reads the [call log](/gh-wrapper#log) of one UTC day and takes each repository with at least 5 calls of the reason `no-store:<owner>/<repo>`.
+
+```sh
+pinax refresh --missing
+pinax refresh --missing --day 2026-01-15
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--missing` | Create the missing copies; with `--repo` or `--full` it exits 2. |
+| `--day <YYYY-MM-DD>` | The day of the calls (default: today, UTC); without `--missing` it exits 2. |
+
+- A repository that has a copy by now is left out. One whose owner has no copy of any repository on this machine is not created, but named with the command that creates it, so that a look at a large foreign repository does not read it all.
+- The others get their first refresh one after the other, those with the most calls first. Each has one line with its calls and cost as soon as it is done. This can take minutes for large repositories.
+- A repository that fails is named with its error on stderr, leaves no copy behind, and the others go on. The exit code is then 1, else 0, also when there is nothing to do, which one line says.
+- The log has no host: the repositories are taken to be on github.com. One of another host is created with `--repo <host>/<owner>/<repo>`.
+- `--account` applies as for one repository.
+
 ## Init
 
 `pinax init` sets up pinax for one repository. It is optional: a query [syncs by itself](/refresh). It asks GitHub for the repository, which checks the access, and runs the first sync. Then it offers two things that change files outside pinax:
@@ -293,6 +314,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `search` | [`search`](https://github.com/GravionLabs/pinax/blob/main/schema/search.schema.json) | `{"as_of", "result": [{"number", "title", "state", "labels", "snippet"}, …]}` |
 | `prs` | [`prs`](https://github.com/GravionLabs/pinax/blob/main/schema/prs.schema.json) | `{"as_of", "result": [{"number", "title", "state", "is_draft", "head_ref_name", "closes", …}, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
+| `refresh --missing` | [`refresh-missing`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-missing.schema.json) | `{"created": [{"repo", "calls", "rest_calls", "graphql_points"}, …], "skipped": [{"repo", "calls"}, …], "failed": [{"repo", "calls", "error"}, …]}` |
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost", "project_scope_missing"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
@@ -309,7 +331,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | Code | Meaning |
 | --- | --- |
 | 0 | ok; also a query answered from the copy because GitHub [cannot be reached](/refresh#when-github-cannot-be-reached), see `stale`. |
-| 1 | Error, with a message on stderr; also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
+| 1 | Error, with a message on stderr (`refresh --missing --json` names it in `failed`); also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
 | 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

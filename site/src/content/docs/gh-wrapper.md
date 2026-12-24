@@ -22,6 +22,8 @@ description: An optional gh wrapper that answers issue, pull request and reposit
 
 The exact conditions and the special cases are in the sections below.
 
+No `gh` call creates a copy or waits for one: [`pinax refresh --missing`](/commands#create-the-missing-copies) creates those that calls lacked most.
+
 ## Set up
 
 To send every `gh` call through pinax, place a `gh` in front of the real one:
@@ -136,7 +138,7 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `off` | `GITHUB_QUOTA_CACHE=off` |
 | `tty` | the output goes to a terminal |
 | `no-json` | it has no `--json` |
-| `no-store:<owner>/<repo>` | the repository has no copy |
+| `no-store:<owner>/<repo>` | the repository has no copy; [`pinax refresh --missing`](/commands#create-the-missing-copies) creates those asked for often |
 | `field:<name>` | the copy does not serve this field, the first such one, and the call was not read live ([pull request](#pull-request-read-live), [comments](#issue-comments-read-live)) |
 | `flag:<name>` | this flag, or its value, is not supported, the first such one, and the call was not read live |
 | `missing` | the issue or pull request is not in the copy |

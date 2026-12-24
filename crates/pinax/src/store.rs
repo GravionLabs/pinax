@@ -717,31 +717,31 @@ impl Mirror {
     ///
     /// See [`Mirror::all_of`].
     pub fn all_of_in(root: &Path, host: &str, owner: &str) -> Result<Vec<Self>> {
-        let host = path_segment(host)?;
-        let owner = path_segment(owner)?;
-        let entries = match fs::read_dir(root.join(&host).join(&owner)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            // A directory that no repository name could have made is not ours.
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if path_segment(&name).is_ok_and(|segment| segment == name)
-                && entry.path().join(DATABASE_FILE).is_file()
-            {
-                names.push(name);
-            }
-        }
-        names.sort();
-        names
+        store_names(root, host, owner)?
             .iter()
-            .map(|name| Self::open_in(root, &host, &owner, name))
+            .map(|name| Self::open_in(root, host, owner, name))
             .collect()
+    }
+
+    /// Removes the store when no refresh ever filled it, so that a first
+    /// refresh that failed leaves no copy behind.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read or removed.
+    pub fn discard_unfilled(self) -> Result<()> {
+        if self.refresh_state()?.last_refresh.is_some() {
+            return Ok(());
+        }
+        let Self {
+            connection, path, ..
+        } = self;
+        // Windows cannot remove an open file.
+        drop(connection);
+        if let Some(directory) = path.parent() {
+            fs::remove_dir_all(directory)?;
+        }
+        Ok(())
     }
 
     /// `owner/repo`, in lower case.
@@ -1944,6 +1944,33 @@ fn read_links(
 fn sql_number(number: u64) -> Result<i64> {
     i64::try_from(number)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)).into())
+}
+
+/// The names of the repositories of `owner` with a store below `root`, sorted.
+/// Opens none of them.
+pub(crate) fn store_names(root: &Path, host: &str, owner: &str) -> Result<Vec<String>> {
+    let host = path_segment(host)?;
+    let owner = path_segment(owner)?;
+    let entries = match fs::read_dir(root.join(host).join(owner)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        // A directory that no repository name could have made is not ours.
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if path_segment(&name).is_ok_and(|segment| segment == name)
+            && entry.path().join(DATABASE_FILE).is_file()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// A name as one directory of the store path, in lower case.
