@@ -33,3 +33,11 @@ allow_attributes_without_reason = "warn"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Debug builds keep line tables (backtraces with file and line) but no full
+# debuginfo, and none for dependencies: a smaller target/ and less linking.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
