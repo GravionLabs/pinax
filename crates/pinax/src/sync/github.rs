@@ -166,6 +166,9 @@ impl<'a> Client<'a> {
         let response = request.call().map_err(|error| transport(url, &error))?;
         let interval = header(&response, "x-poll-interval").and_then(|value| value.parse().ok());
         self.poll_interval = self.poll_interval.max(interval);
+        if response.status().as_u16() == 304 {
+            self.cost.rest_not_modified += 1;
+        }
         Ok(response)
     }
 
