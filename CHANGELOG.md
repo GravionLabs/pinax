@@ -5,11 +5,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.21.1] — 2026-12-24
+
+### Refactoring
+- **test**: One integration test binary per crate (#173)
+
+
 ## [0.21.0] — 2026-12-24
 
 ### Bug Fixes
 - **report**: The quota counts free rate_limit calls and 304 answers (#163) (#167)
 - **wrapper**: The logged reason names a field that is read live (#164) (#171)
+
+
+### Documentation
+- Update CHANGELOG.md for v0.21.0 [skip ci]
 
 
 ### Features
