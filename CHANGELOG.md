@@ -5,11 +5,27 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.21.0] — 2026-12-24
+
+### Bug Fixes
+- **report**: The quota counts free rate_limit calls and 304 answers (#163) (#167)
+- **wrapper**: The logged reason names a field that is read live (#164) (#171)
+
+
+### Features
+- **sync**: A refresh asks its independent requests at the same time (#165) (#169)
+- **cli**: Pinax refresh --missing creates the copies the wrapper lacked (#166) (#170)
+
+
 ## [0.20.1] — 2026-12-23
 
 ### Bug Fixes
 - **site**: An address with a trailing slash leads to its page (#159) (#160)
 - **release**: The Homebrew formula has no redundant version (#158) (#161)
+
+
+### Documentation
+- Update CHANGELOG.md for v0.20.1 [skip ci]
 
 
 ## [0.20.0] — 2026-12-23
