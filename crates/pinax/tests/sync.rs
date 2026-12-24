@@ -1192,8 +1192,14 @@ fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
         refresh.cost,
         Cost {
             rest_calls: 4,
+            rest_not_modified: 4,
             graphql_points: 0
         }
+    );
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    assert!(
+        log.ends_with("\tgithub.com/o/r\t4\t0\t4\n"),
+        "unexpected log: {log}"
     );
     Ok(())
 }
@@ -1227,8 +1233,14 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         refresh.cost,
         Cost {
             rest_calls: 4,
+            rest_not_modified: 3,
             graphql_points: 1
         }
+    );
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    assert!(
+        log.ends_with("\tgithub.com/o/r\t4\t1\t3\n"),
+        "unexpected log: {log}"
     );
     let mirror = fixture.mirror()?;
     for number in [1, 2] {
@@ -1241,6 +1253,26 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         mirror.sync_state()?.since.as_deref(),
         Some("2026-12-10T00:00:02Z")
     );
+    Ok(())
+}
+
+#[test]
+fn status_reads_the_last_cost_from_a_line_with_four_and_with_five_columns() -> TestResult {
+    let fixture = Fixture::new()?;
+    let directory = fixture.root.0.join("refresh");
+    fs::create_dir_all(&directory)?;
+    let mirror = fixture.mirror()?;
+
+    for (columns, rest_calls) in [("4\t1", 4), ("6\t1\t2", 6)] {
+        fs::write(
+            directory.join("2026-12-20.tsv"),
+            format!("2026-12-20T00:00:00Z\tgithub.com/o/r\t{columns}\n"),
+        )?;
+
+        let cost = mirror.status()?.last_cost.ok_or("no cost")?;
+
+        assert_eq!((cost.rest_calls, cost.graphql_points), (rest_calls, 1));
+    }
     Ok(())
 }
 
@@ -1468,8 +1500,8 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     // three further pages of labels and one page of pull requests.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\n\
-         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\n"
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\n\
+         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\n"
     );
     Ok(())
 }

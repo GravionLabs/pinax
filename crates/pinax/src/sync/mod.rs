@@ -87,6 +87,9 @@ pub enum Interface {
 pub struct Cost {
     /// REST requests, including those answered with `304`.
     pub rest_calls: u64,
+    /// Those of [`Cost::rest_calls`] answered with `304`: GitHub does not
+    /// charge them.
+    pub rest_not_modified: u64,
     pub graphql_points: u64,
 }
 
@@ -638,7 +641,11 @@ impl Mirror {
         if cost == Cost::default() {
             return Ok(());
         }
-        let columns = format!("{}\t{}", cost.rest_calls, cost.graphql_points);
+        // The free requests come last: the columns before keep their meaning.
+        let columns = format!(
+            "{}\t{}\t{}",
+            cost.rest_calls, cost.graphql_points, cost.rest_not_modified
+        );
         self.append_log("refresh", now, &columns)
     }
 

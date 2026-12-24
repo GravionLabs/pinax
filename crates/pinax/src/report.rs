@@ -82,7 +82,7 @@ pub struct Calls {
 }
 
 /// The quota the calls cost, estimated from the call log: a `hit`, `mirror` or
-/// `revalidated` call costs nothing, any other call of a class costs 1. The real GraphQL cost
+/// `revalidated` call and `api rate_limit` cost nothing, any other call of a class costs 1. The real GraphQL cost
 /// of a call is not in the log, so its points are a floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Quota {
@@ -94,7 +94,7 @@ pub struct Quota {
     pub search_requests: u64,
 }
 
-/// The calls that cost no quota.
+/// The calls that cost no quota thanks to the cache or the mirror.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Saved {
     pub calls: u64,
@@ -119,6 +119,9 @@ pub struct CacheResults {
 pub struct Refreshes {
     pub refreshes: u64,
     pub rest_calls: u64,
+    /// Those of `rest_calls` answered with `304`, which cost no quota; 0 for
+    /// the refreshes of an older pinax, which did not log them.
+    pub rest_not_modified: u64,
     pub graphql_points: u64,
 }
 
@@ -410,18 +413,22 @@ impl Report {
         let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
         for line in refresh_log.lines() {
             let values: Vec<&str> = line.split('\t').collect();
-            let [time, _repository, rest, points] = *values.as_slice() else {
-                continue;
+            // A line of an older pinax lacks the free requests.
+            let (time, rest, points, free) = match *values.as_slice() {
+                [time, _repository, rest, points] => (time, rest, points, "0"),
+                [time, _repository, rest, points, free] => (time, rest, points, free),
+                _ => continue,
             };
-            let (Ok(rest), Ok(points)) = (rest.parse(), points.parse()) else {
+            let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
+            else {
                 continue;
             };
             if is_time(time) && time.starts_with(&day) {
-                mirror.add(rest, points);
+                mirror.add(rest, free, points);
                 mirror_hours
                     .entry(two_digits(time, 11))
                     .or_default()
-                    .add(rest, points);
+                    .add(rest, free, points);
             }
         }
         let mut answers = Answers::default();
@@ -510,7 +517,17 @@ impl Calls {
                 "revalidated" => calls.cache.revalidated += 1,
                 _ => {}
             }
+            if is_rate_limit(entry.call) {
+                continue;
+            }
+            match entry.cache {
+                "hit" => calls.saved.cache_hit += 1,
+                "mirror" => calls.saved.mirror += 1,
+                "revalidated" => calls.saved.revalidated += 1,
+                _ => {}
+            }
             if matches!(entry.cache, "hit" | "mirror" | "revalidated") {
+                calls.saved.calls += 1;
                 continue;
             }
             if is_search(entry.call) {
@@ -526,12 +543,6 @@ impl Calls {
                 Class::Other => {}
             }
         }
-        calls.saved = Saved {
-            calls: calls.cache.hit + calls.cache.mirror + calls.cache.revalidated,
-            cache_hit: calls.cache.hit,
-            mirror: calls.cache.mirror,
-            revalidated: calls.cache.revalidated,
-        };
         calls
     }
 }
@@ -603,6 +614,11 @@ impl fmt::Display for NotMirrored {
     }
 }
 
+/// `GET /rate_limit`, which GitHub does not charge.
+fn is_rate_limit(call: &str) -> bool {
+    matches!(call, "api rate_limit" | "api /rate_limit")
+}
+
 /// `api search/…` and `gh search …`: GitHub counts them apart from the core limit.
 fn is_search(call: &str) -> bool {
     let mut words = call.split(' ');
@@ -639,9 +655,10 @@ impl Calls {
 }
 
 impl Refreshes {
-    fn add(&mut self, rest_calls: u64, graphql_points: u64) {
+    fn add(&mut self, rest_calls: u64, rest_not_modified: u64, graphql_points: u64) {
         self.refreshes += 1;
         self.rest_calls = self.rest_calls.saturating_add(rest_calls);
+        self.rest_not_modified = self.rest_not_modified.saturating_add(rest_not_modified);
         self.graphql_points = self.graphql_points.saturating_add(graphql_points);
     }
 }
@@ -666,8 +683,8 @@ fn write_balance(
     let plural = if total == 1 { "" } else { "s" };
     writeln!(
         f,
-        "{indent}mirror: {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp}) for REST calls {}, GraphQL points {}",
-        cost.rest_calls, cost.graphql_points
+        "{indent}mirror: {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp}) for REST calls {} ({} free), GraphQL points {}",
+        cost.rest_calls, cost.rest_not_modified, cost.graphql_points
     )
 }
 
@@ -794,8 +811,8 @@ impl fmt::Display for Refreshes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "mirror refreshes: {}, REST calls {}, GraphQL points {}",
-            self.refreshes, self.rest_calls, self.graphql_points
+            "mirror refreshes: {}, REST calls {} ({} free), GraphQL points {}",
+            self.refreshes, self.rest_calls, self.rest_not_modified, self.graphql_points
         )
     }
 }

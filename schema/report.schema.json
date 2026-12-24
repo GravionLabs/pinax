@@ -28,7 +28,7 @@
       "properties": {
         "quota": {
           "type": "object",
-          "description": "The quota the calls cost, estimated from the call log: a hit, mirror or revalidated call costs 0, any other call of a class 1. The mirror's refreshes are not in it.",
+          "description": "The quota the calls cost, estimated from the call log: a hit, mirror or revalidated call and api rate_limit cost 0, any other call of a class 1. The mirror's refreshes are not in it.",
           "required": ["rest_requests", "graphql_points", "search_requests"],
           "additionalProperties": false,
           "properties": {
@@ -48,7 +48,7 @@
         },
         "saved": {
           "type": "object",
-          "description": "Calls that cost no quota.",
+          "description": "Calls that cost no quota thanks to the cache or the mirror, without api rate_limit.",
           "required": ["calls", "cache_hit", "mirror", "revalidated"],
           "additionalProperties": false,
           "properties": {
@@ -85,11 +85,15 @@
     "refreshes": {
       "type": "object",
       "description": "What the refreshes of the mirror used.",
-      "required": ["refreshes", "rest_calls", "graphql_points"],
+      "required": ["refreshes", "rest_calls", "rest_not_modified", "graphql_points"],
       "additionalProperties": false,
       "properties": {
         "refreshes": { "$ref": "#/$defs/count" },
         "rest_calls": { "$ref": "#/$defs/count" },
+        "rest_not_modified": {
+          "$ref": "#/$defs/count",
+          "description": "Those of rest_calls answered with 304, which cost no quota; 0 for the refreshes of an older pinax, which did not log them."
+        },
         "graphql_points": { "$ref": "#/$defs/count" }
       }
     },
