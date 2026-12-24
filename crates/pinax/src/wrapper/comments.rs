@@ -17,7 +17,7 @@ use super::pull::is_name;
 use super::{Gh, cache, stale};
 use crate::sync::Environment;
 
-const COMMENTS: &str = "comments";
+pub(super) const COMMENTS: &str = "comments";
 /// The most comments one page has. A full page may have a second one.
 const PAGE: usize = 100;
 
