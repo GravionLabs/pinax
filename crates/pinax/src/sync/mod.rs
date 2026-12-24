@@ -7,6 +7,9 @@
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
 //!
+//! The four lists of an incremental refresh are asked at the same time, in
+//! threads that end before the refresh does. The GraphQL queries follow them.
+//!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
 //!
@@ -28,7 +31,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{fmt, io};
+use std::{fmt, io, panic, thread};
 
 use serde_json::Value;
 
@@ -358,11 +361,11 @@ impl Mirror {
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
                     update.blockers = self.read_blockers(&mut client, &update)?;
-                    update.milestones = self.read_milestones(
-                        &mut client,
-                        update.replace_all,
-                        &mut update.state.etags,
-                    )?;
+                    if update.replace_all {
+                        let etags = &mut update.state.etags;
+                        update.milestones =
+                            read_milestones(&mut client, &BTreeMap::new(), 0, etags)?;
+                    }
                     Ok((outcome, update))
                 });
         // A failed refresh used quota too; its own error matters more.
@@ -406,40 +409,30 @@ impl Mirror {
         now: SystemTime,
     ) -> Result<(Outcome, Update)> {
         let state = self.sync_state()?;
-        let mut refresh = self.refresh_state()?;
-        let full = full || marks.all || is_full_resync_due(state.last_full_resync.as_deref(), now);
-        let mut etags = BTreeMap::new();
-
-        // Before the issues, so that a change in between is seen next time.
-        let events = read_events(client, &state, refresh.last_event_id, full, &mut etags)?;
-        refresh.last_event_id = events.last_id;
-
-        if full || !events.complete {
-            let all = client.all_issues()?;
-            let pull_requests = client.all_pull_requests()?;
-            let (comments, comments_since) = all_comments(client)?;
-            refresh.comments_since = comments_since;
-            let update = Update {
-                issues: all.issues,
-                comments,
-                pull_requests,
-                milestones: None,
-                repository: all.repository,
-                blockers: BTreeMap::new(),
-                replace_all: true,
-                state: SyncState {
-                    since: all.newest,
-                    etags,
-                    last_full_resync: Some(rfc3339(now)),
-                },
-                refresh,
-                stale: marks,
-            };
-            return Ok((Outcome::Full, update));
+        let refresh = self.refresh_state()?;
+        if full || marks.all || is_full_resync_due(state.last_full_resync.as_deref(), now) {
+            let events = ask(client, |client, etags| {
+                read_events(client, &state, refresh.last_event_id, true, etags)
+            });
+            client.join(&events.client);
+            return fetch_all(client, &events.answer?, events.etags, &refresh, marks, now);
+        }
+        let known_milestones = self.stored_milestones()?.len();
+        let lists = read_lists(client, &state, &refresh, known_milestones)?;
+        if !lists.events.complete {
+            // The other lists are read again, in full.
+            return fetch_all(
+                client,
+                &lists.events,
+                lists.event_etags,
+                &refresh,
+                marks,
+                now,
+            );
         }
 
-        let mut changed = events.changed;
-        let since = self.read_changed(client, &state, &mut changed, &mut etags)?;
+        let mut changed = lists.events.changed;
+        self.add_differing(&lists.issues.items, &mut changed)?;
         // A marked number is read even when neither request names it. One the
         // store does not know may be a new issue or a new pull request.
         for &number in &marks.numbers {
@@ -471,21 +464,26 @@ impl Mirror {
             .map(|issue| issue.number)
             .collect();
         issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
-        let comments = read_changed_comments(client, &state, &mut refresh, &mut etags)?;
+        let mut etags = lists.event_etags;
+        etags.extend(lists.other_etags);
         let update = Update {
             issues,
-            comments,
+            comments: lists.comments,
             pull_requests,
-            milestones: None,
+            milestones: lists.milestones,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
             state: SyncState {
-                since,
+                since: lists.issues.since,
                 etags,
                 last_full_resync: state.last_full_resync,
             },
-            refresh,
+            refresh: RefreshState {
+                last_event_id: lists.events.last_id,
+                comments_since: lists.comments_since,
+                ..refresh
+            },
             stale: marks,
         };
         Ok((Outcome::Incremental, update))
@@ -522,107 +520,19 @@ impl Mirror {
         Ok(states)
     }
 
-    /// All milestones, or `None` when every page of the stored ones is
-    /// unchanged; with `full` they are read without `ETag`s.
-    fn read_milestones(
-        &self,
-        client: &mut Client<'_>,
-        full: bool,
-        etags: &mut BTreeMap<String, String>,
-    ) -> Result<Option<Vec<MilestoneInfo>>> {
-        let stored = self.sync_state()?.etags;
-        // A full page is followed by another one, so that one added after it is
-        // seen although no earlier page changes.
-        let pages = self.stored_milestones()?.len() / MILESTONE_PAGE + 1;
-        let mut conditional = !full;
-        let mut items = Vec::new();
-        let mut page = 1;
-        loop {
-            let url = client.repository_url(&format!(
-                "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
-            ));
-            let etag = stored.get(&url).filter(|_| conditional);
-            match client.get(&url, etag.map(String::as_str))? {
-                Page::NotModified => {
-                    let Some(etag) = etag else {
-                        return Err(Error::Response(format!("{url} answered 304 unasked")));
-                    };
-                    etags.insert(url, etag.clone());
-                    if page >= pages {
-                        return Ok(None);
-                    }
+    /// Adds the listed issues and pull requests that differ from their copy.
+    fn add_differing(&self, listed: &[Listed], changed: &mut Changed) -> Result<()> {
+        for item in listed {
+            let updated_at = Some(item.updated_at.as_str());
+            if item.pull_request {
+                if self.pull_request_updated_at(item.number)?.as_deref() != updated_at {
+                    changed.pull_requests.insert(item.number);
                 }
-                // The unchanged pages before this one are needed too.
-                Page::Modified { .. } if conditional && page > 1 => {
-                    conditional = false;
-                    page = 1;
-                    continue;
-                }
-                Page::Modified {
-                    items: more, etag, ..
-                } => {
-                    conditional = false;
-                    etags.extend(etag.map(|etag| (url, etag)));
-                    let last = more.len() < MILESTONE_PAGE;
-                    items.extend(more);
-                    if last {
-                        let milestones = items.iter().map(github::milestone).collect::<Result<_>>();
-                        return milestones.map(Some);
-                    }
-                }
-            }
-            page += 1;
-        }
-    }
-
-    /// Adds the issues and pull requests listed since the watermark that differ
-    /// from their copy, and returns the new watermark.
-    fn read_changed(
-        &self,
-        client: &mut Client<'_>,
-        state: &SyncState,
-        changed: &mut Changed,
-        etags: &mut BTreeMap<String, String>,
-    ) -> Result<Option<String>> {
-        // Newest first: any change shows on the first page, which has the ETag.
-        let mut path = "issues?state=all&sort=updated&direction=desc&per_page=100".to_owned();
-        if let Some(since) = &state.since {
-            path.push_str("&since=");
-            path.push_str(since);
-        }
-        let url = client.repository_url(&path);
-        let stored = state.etags.get(&url);
-        let mut since = state.since.clone();
-        let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-            Page::NotModified => {
-                etags.extend(stored.map(|etag| (url, etag.clone())));
-                return Ok(since);
-            }
-            Page::Modified { items, etag, next } => (items, etag, next),
-        };
-        client.rest_of(&mut items, next)?;
-        for item in &items {
-            let (Some(number), Some(updated_at)) =
-                (item["number"].as_u64(), item["updated_at"].as_str())
-            else {
-                return Err(Error::Response(format!("{url} listed an incomplete issue")));
-            };
-            if is_pull_request(item) {
-                if self.pull_request_updated_at(number)?.as_deref() != Some(updated_at) {
-                    changed.pull_requests.insert(number);
-                }
-            } else if self.updated_at(number)?.as_deref() != Some(updated_at) {
-                changed.issues.insert(number);
-            }
-            if since.as_deref().is_none_or(|since| since < updated_at) {
-                since = Some(updated_at.to_owned());
+            } else if self.updated_at(item.number)?.as_deref() != updated_at {
+                changed.issues.insert(item.number);
             }
         }
-        // An ETag belongs to one URL: a moved watermark asks another one.
-        if since == state.since {
-            etags.extend(etag.map(|etag| (url, etag)));
-        }
-        Ok(since)
+        Ok(())
     }
 
     /// Appends the query `name`, answered through `interface`, to
@@ -672,12 +582,159 @@ struct Changed {
     pull_requests: BTreeSet<u64>,
 }
 
+/// An issue or pull request of the REST list.
+struct Listed {
+    number: u64,
+    updated_at: String,
+    pull_request: bool,
+}
+
+struct ChangedIssues {
+    items: Vec<Listed>,
+    /// The new watermark.
+    since: Option<String>,
+}
+
 struct Events {
     /// The issues and pull requests the new events name.
     changed: Changed,
     last_id: Option<u64>,
     /// Whether every event since the last refresh was read.
     complete: bool,
+}
+
+/// What the four requests of an incremental refresh answered.
+struct Lists {
+    events: Events,
+    event_etags: BTreeMap<String, String>,
+    issues: ChangedIssues,
+    comments: Vec<Comment>,
+    comments_since: Option<String>,
+    /// `None` when they did not change.
+    milestones: Option<Vec<MilestoneInfo>>,
+    /// Of every list but the events.
+    other_etags: BTreeMap<String, String>,
+}
+
+/// Reads the events, the changed issues, the changed comments and the milestones
+/// at the same time. When some fail, all are waited for and the first error in
+/// this order is returned; `client` has the cost of all.
+///
+/// A change made while they run may be in one answer and not in another. None is
+/// lost: each watermark comes from the answer of its own list alone, so what a
+/// list did not have yet, the next refresh gets from it.
+fn read_lists(
+    client: &mut Client<'_>,
+    state: &SyncState,
+    refresh: &RefreshState,
+    known_milestones: usize,
+) -> Result<Lists> {
+    let shared = &*client;
+    let (events, issues, comments, milestones) = thread::scope(|scope| {
+        let issues =
+            scope.spawn(|| ask(shared, |client, etags| read_changed(client, state, etags)));
+        let comments = scope.spawn(|| {
+            ask(shared, |client, etags| {
+                read_changed_comments(client, state, refresh.comments_since.as_deref(), etags)
+            })
+        });
+        let milestones = scope.spawn(|| {
+            ask(shared, |client, etags| {
+                read_milestones(client, &state.etags, known_milestones, etags)
+            })
+        });
+        let events = ask(shared, |client, etags| {
+            read_events(client, state, refresh.last_event_id, false, etags)
+        });
+        (events, joined(issues), joined(comments), joined(milestones))
+    });
+    // The cost of all counts, also when one of them failed.
+    client.join(&events.client);
+    client.join(&issues.client);
+    client.join(&comments.client);
+    client.join(&milestones.client);
+
+    let event_answer = events.answer?;
+    let issue_answer = issues.answer?;
+    let (comment_answer, comments_since) = comments.answer?;
+    let milestone_answer = milestones.answer?;
+    let mut other_etags = issues.etags;
+    other_etags.extend(comments.etags);
+    other_etags.extend(milestones.etags);
+    Ok(Lists {
+        events: event_answer,
+        event_etags: events.etags,
+        issues: issue_answer,
+        comments: comment_answer,
+        comments_since,
+        milestones: milestone_answer,
+        other_etags,
+    })
+}
+
+/// The answer to one read, with its `ETag`s and the client that has its cost.
+struct Asked<'a, T> {
+    answer: Result<T>,
+    etags: BTreeMap<String, String>,
+    client: Client<'a>,
+}
+
+/// Runs `read` with a client and `ETag`s of its own.
+fn ask<'a, T>(
+    client: &Client<'a>,
+    read: impl FnOnce(&mut Client<'a>, &mut BTreeMap<String, String>) -> Result<T>,
+) -> Asked<'a, T> {
+    let mut client = client.sibling();
+    let mut etags = BTreeMap::new();
+    let answer = read(&mut client, &mut etags);
+    Asked {
+        answer,
+        etags,
+        client,
+    }
+}
+
+/// The result of a thread; a panic in it goes on in this one.
+fn joined<T>(thread: thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|payload| panic::resume_unwind(payload))
+}
+
+/// Reads all issues, pull requests and comments. The `events` were read before
+/// them, so that a change in between is seen next time.
+fn fetch_all(
+    client: &mut Client<'_>,
+    events: &Events,
+    etags: BTreeMap<String, String>,
+    refresh: &RefreshState,
+    marks: Stale,
+    now: SystemTime,
+) -> Result<(Outcome, Update)> {
+    let all = client.all_issues()?;
+    let pull_requests = client.all_pull_requests()?;
+    let (comments, comments_since) = all_comments(client)?;
+    let update = Update {
+        issues: all.issues,
+        comments,
+        pull_requests,
+        milestones: None,
+        repository: all.repository,
+        blockers: BTreeMap::new(),
+        replace_all: true,
+        state: SyncState {
+            since: all.newest,
+            etags,
+            last_full_resync: Some(rfc3339(now)),
+        },
+        refresh: RefreshState {
+            last_event_id: events.last_id,
+            comments_since,
+            ..*refresh
+        },
+        stale: marks,
+    };
+    Ok((Outcome::Full, update))
 }
 
 /// Reads the events newer than `last_id`; for a full resync only the first
@@ -739,6 +796,110 @@ fn read_events(
     Ok(events)
 }
 
+/// The issues and pull requests listed since the watermark, and the new one.
+fn read_changed(
+    client: &mut Client<'_>,
+    state: &SyncState,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<ChangedIssues> {
+    // Newest first: any change shows on the first page, which has the ETag.
+    let mut path = "issues?state=all&sort=updated&direction=desc&per_page=100".to_owned();
+    if let Some(since) = &state.since {
+        path.push_str("&since=");
+        path.push_str(since);
+    }
+    let url = client.repository_url(&path);
+    let stored = state.etags.get(&url);
+    let mut changed = ChangedIssues {
+        items: Vec::new(),
+        since: state.since.clone(),
+    };
+    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
+        Page::NotModified => {
+            etags.extend(stored.map(|etag| (url, etag.clone())));
+            return Ok(changed);
+        }
+        Page::Modified { items, etag, next } => (items, etag, next),
+    };
+    client.rest_of(&mut items, next)?;
+    for item in &items {
+        let (Some(number), Some(updated_at)) =
+            (item["number"].as_u64(), item["updated_at"].as_str())
+        else {
+            return Err(Error::Response(format!("{url} listed an incomplete issue")));
+        };
+        if changed
+            .since
+            .as_deref()
+            .is_none_or(|since| since < updated_at)
+        {
+            changed.since = Some(updated_at.to_owned());
+        }
+        changed.items.push(Listed {
+            number,
+            updated_at: updated_at.to_owned(),
+            pull_request: is_pull_request(item),
+        });
+    }
+    // An ETag belongs to one URL: a moved watermark asks another one.
+    if changed.since == state.since {
+        etags.extend(etag.map(|etag| (url, etag)));
+    }
+    Ok(changed)
+}
+
+/// All milestones, or `None` when every page of the stored ones is
+/// unchanged since the `ETag`s `stored`, when the copy had `known` of them.
+fn read_milestones(
+    client: &mut Client<'_>,
+    stored: &BTreeMap<String, String>,
+    known: usize,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<MilestoneInfo>>> {
+    // A full page is followed by another one, so that one added after it is
+    // seen although no earlier page changes.
+    let pages = known / MILESTONE_PAGE + 1;
+    let mut conditional = true;
+    let mut items = Vec::new();
+    let mut page = 1;
+    loop {
+        let url = client.repository_url(&format!(
+            "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
+        ));
+        let etag = stored.get(&url).filter(|_| conditional);
+        match client.get(&url, etag.map(String::as_str))? {
+            Page::NotModified => {
+                let Some(etag) = etag else {
+                    return Err(Error::Response(format!("{url} answered 304 unasked")));
+                };
+                etags.insert(url, etag.clone());
+                if page >= pages {
+                    return Ok(None);
+                }
+            }
+            // The unchanged pages before this one are needed too.
+            Page::Modified { .. } if conditional && page > 1 => {
+                conditional = false;
+                page = 1;
+                continue;
+            }
+            Page::Modified {
+                items: more, etag, ..
+            } => {
+                conditional = false;
+                etags.extend(etag.map(|etag| (url, etag)));
+                let last = more.len() < MILESTONE_PAGE;
+                items.extend(more);
+                if last {
+                    let milestones = items.iter().map(github::milestone).collect::<Result<_>>();
+                    return milestones.map(Some);
+                }
+            }
+        }
+        page += 1;
+    }
+}
+
 /// All comments of the issues, and the watermark for the next refresh.
 fn all_comments(client: &mut Client<'_>) -> Result<(Vec<Comment>, Option<String>)> {
     // Newest first, so that a comment written meanwhile shifts none past a page.
@@ -756,16 +917,16 @@ fn all_comments(client: &mut Client<'_>) -> Result<(Vec<Comment>, Option<String>
     Ok((issue_comments(&items)?, since))
 }
 
-/// The comments written or edited since the watermark, which it moves.
+/// The comments written or edited since the watermark `since`, and the new one.
 fn read_changed_comments(
     client: &mut Client<'_>,
     state: &SyncState,
-    refresh: &mut RefreshState,
+    since: Option<&str>,
     etags: &mut BTreeMap<String, String>,
-) -> Result<Vec<Comment>> {
+) -> Result<(Vec<Comment>, Option<String>)> {
     // Newest first: any change shows on the first page, which has the ETag.
     let mut path = "issues/comments?sort=updated&direction=desc&per_page=100".to_owned();
-    if let Some(since) = &refresh.comments_since {
+    if let Some(since) = since {
         path.push_str("&since=");
         path.push_str(since);
     }
@@ -774,19 +935,17 @@ fn read_changed_comments(
     let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
         Page::NotModified => {
             etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok(Vec::new());
+            return Ok((Vec::new(), since.map(str::to_owned)));
         }
         Page::Modified { items, etag, next } => (items, etag, next),
     };
     client.rest_of(&mut items, next)?;
-    let newest = newest_update(&items);
-    if newest > refresh.comments_since.as_deref() {
+    let newest = newest_update(&items).max(since);
+    if newest == since {
         // An ETag belongs to one URL: a moved watermark asks another one.
-        refresh.comments_since = newest.map(str::to_owned);
-    } else {
         etags.extend(etag.map(|etag| (url, etag)));
     }
-    issue_comments(&items)
+    Ok((issue_comments(&items)?, newest.map(str::to_owned)))
 }
 
 fn newest_update(items: &[Value]) -> Option<&str> {
