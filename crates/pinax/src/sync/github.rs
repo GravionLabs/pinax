@@ -140,6 +140,27 @@ impl<'a> Client<'a> {
         }
     }
 
+    /// A client for another thread, with the connections of this one and a cost
+    /// of its own; [`Client::join`] adds it up.
+    pub(super) fn sibling(&self) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            api: self.api.clone(),
+            token: self.token.clone(),
+            cost: Cost::default(),
+            poll_interval: None,
+            ..*self
+        }
+    }
+
+    /// Takes over what a [`Client::sibling`] spent, and the longest interval.
+    pub(super) fn join(&mut self, sibling: &Self) {
+        self.cost.rest_calls += sibling.cost.rest_calls;
+        self.cost.rest_not_modified += sibling.cost.rest_not_modified;
+        self.cost.graphql_points += sibling.cost.graphql_points;
+        self.poll_interval = self.poll_interval.max(sibling.poll_interval);
+    }
+
     /// The URL of `path` below the repository.
     pub(super) fn repository_url(&self, path: &str) -> String {
         format!(
@@ -166,6 +187,9 @@ impl<'a> Client<'a> {
         let response = request.call().map_err(|error| transport(url, &error))?;
         let interval = header(&response, "x-poll-interval").and_then(|value| value.parse().ok());
         self.poll_interval = self.poll_interval.max(interval);
+        if response.status().as_u16() == 304 {
+            self.cost.rest_not_modified += 1;
+        }
         Ok(response)
     }
 

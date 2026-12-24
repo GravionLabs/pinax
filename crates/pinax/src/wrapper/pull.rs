@@ -17,7 +17,7 @@ use super::{Gh, cache, stale};
 /// The fields of `gh pr view --json` the REST answer has as `gh` prints them.
 /// `mergeable` and `mergeStateStatus` are left out: GitHub computes them later,
 /// and a merge is decided with them.
-const FIELDS: [&str; 14] = [
+pub(super) const FIELDS: [&str; 14] = [
     "number",
     "title",
     "state",
@@ -38,7 +38,7 @@ const FIELDS: [&str; 14] = [
 pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<cache::Answer> {
     cache::may_answer().ok()?;
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
-    let call = parse_pull(&args, &FIELDS).ok()?;
+    let call = parse_pull(&args, |field| FIELDS.contains(&field)).ok()?;
     let Target::PullView(Selector::Number(number)) = call.target else {
         return None;
     };

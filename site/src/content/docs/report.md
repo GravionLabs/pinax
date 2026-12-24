@@ -21,7 +21,7 @@ Per UTC hour it shows:
 Under the calls of the day and of each hour, one line sets all answers of the mirror against the cost of its refreshes:
 
 ```text
-mirror: 212 answers (gh 69, cli 120, mcp 23) for REST calls 576, GraphQL points 1163
+mirror: 212 answers (gh 69, cli 120, mcp 23) for REST calls 576 (502 free), GraphQL points 1163
 ```
 
 `gh` are the calls the wrapper answered from the mirror, `cli` the queries of the command line and `mcp` the tool calls of the MCP server. An hour or day with neither an answer nor a refresh has no such line. `--json` has the counts as `answers` (`gh`, `cli`, `mcp`, `total`).
@@ -34,10 +34,10 @@ Under the totals of the day, not of each hour, the report says why `gh issue vie
 
 ```text
 not from the mirror: 104 calls: no-store 41, no-json 30, field:comments 21, tty 12
-without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --repo <owner/repo> creates one)
+without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 ```
 
-The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the second. A day without reasons has neither line. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`) and `without_mirror` (`repo`, `calls`), with empty lists on such a day.
+The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the second. [`pinax refresh --missing`](/commands#create-the-missing-copies) creates the copies of the repositories with 5 calls or more. A day without reasons has neither line. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`) and `without_mirror` (`repo`, `calls`), with empty lists on such a day.
 
 ## Estimated quota
 
@@ -50,12 +50,18 @@ saved: 3 calls (cache hit 2, mirror 1, revalidated 0)
 
 The numbers come from the call log, not from GitHub, so they are estimates:
 
-- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. A `pr view` or `issue view` with `miss` was read live ([pull request](/gh-wrapper#pull-request-read-live), [comments](/gh-wrapper#issue-comments-read-live)) and costs 1 here. Search calls are not in it.
+- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. A `pr view` or `issue view` with `miss` was read live ([pull request](/gh-wrapper#pull-request-read-live), [comments](/gh-wrapper#issue-comments-read-live)) and costs 1 here. Search calls are not in it, and neither is `api rate_limit`, which GitHub does not charge.
 - **GraphQL points**: 1 per GraphQL call that is not a `miss`, a floor. GitHub charges by the size of the query, and the log does not know it, so the real cost is higher or equal. A call served from the cache (`hit`) or the mirror costs 0.
 - **search**: calls of `api search/…` and `gh search`, which GitHub counts against a separate limit; a `hit` or `revalidated` costs 0.
-- **saved**: the calls that cost no quota: the cache `hit`s, the calls answered from the `mirror` and the `revalidated` ones, which [asked GitHub and got a `304`](/gh-wrapper#conditional-reads-of-the-caller).
+- **saved**: the calls that cost no quota thanks to the cache or the mirror (`api rate_limit` is never in it): the cache `hit`s, the calls answered from the `mirror` and the `revalidated` ones, which [asked GitHub and got a `304`](/gh-wrapper#conditional-reads-of-the-caller).
 
-The refreshes of the mirror are the exception: their REST calls and GraphQL points are the real cost, as the refresh logs them.
+The refreshes of the mirror are the exception: their numbers are those the refresh logs, not estimates. Of their REST calls, GitHub charges only those not answered with `304`, which the report shows as free:
+
+```text
+mirror refreshes: 3, REST calls 15 (12 free), GraphQL points 9
+```
+
+A refresh logged by an older pinax has no count of free requests, so they count as 0. `--json` has the free requests as `mirror.rest_not_modified`.
 
 The refreshes of the mirror, with their REST calls and GraphQL points, are a row of their own and not part of the calls.
 

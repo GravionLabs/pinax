@@ -35,6 +35,8 @@ Every other failure exits 1 without an answer: no token, an unknown account, HTT
 
 The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL.
 
+The four lists are asked for at the same time; the further pages of one list follow each other, and the GraphQL queries come after the lists. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others, and its cost has all of them.
+
 ## Pull requests
 
 GitHub lists pull requests among the changed issues and names them in the issue events. A refresh reads those with a GraphQL query of their own, one per 50 pull requests, whose points count in the cost like those of the issues: number, title, state (open, closed or merged), draft flag, head and base branch, author, review decision, URL, node id, the times of creation, update, close and merge, labels, and the issues it closes. A full resync reads all of them with one more query per 100.
@@ -71,4 +73,4 @@ A read that decides a write, for example claiming an issue, should read GitHub l
 
 ## Cost
 
-Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, and the REST calls answered with `304`, which GitHub does not charge. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.

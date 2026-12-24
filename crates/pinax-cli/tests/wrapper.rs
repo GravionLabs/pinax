@@ -2404,10 +2404,43 @@ mod live_pull {
         let sandbox = Sandbox::new()?;
         sandbox.upstream(ROUTE, "W/\"1\"", &pull("c1").to_string());
         for (args, variables, reason, reads) in [
+            // Neither the copy nor the live read serves `mergeable`.
             (
                 &["pr", "view", "10", "--json", "headRefOid,mergeable"][..],
                 &[][..],
+                "field:mergeable",
+                0,
+            ),
+            (
+                &["pr", "view", "10", "--json", "headRefOid,statusCheckRollup"][..],
+                &[][..],
+                "field:statusCheckRollup",
+                0,
+            ),
+            (
+                &["pr", "view", "10", "--json", "body,mergeable,headRefOid"][..],
+                &[][..],
+                "field:mergeable",
+                0,
+            ),
+            // Each field is served by one of the two, but no read answers both.
+            (
+                &["pr", "view", "10", "--json", "headRefOid,labels"][..],
+                &[][..],
                 "field:headRefOid",
+                0,
+            ),
+            // The branch and the current branch are never read live.
+            (
+                &["pr", "view", "--json", "headRefOid,mergeable"][..],
+                &[][..],
+                "field:headRefOid",
+                0,
+            ),
+            (
+                &["pr", "list", "--json", "body,mergeable"][..],
+                &[][..],
+                "field:body",
                 0,
             ),
             (
@@ -2770,11 +2803,18 @@ mod live_comments {
                 "flag:--comments",
             ),
             (three(), &["--comments"], &[], "flag:--comments"),
+            // Neither the copy nor the comments serve `parent` or `projectItems`.
             (
                 three(),
                 &["7", "--json", "comments,parent"],
                 &[],
-                "field:comments",
+                "field:parent",
+            ),
+            (
+                three(),
+                &["7", "--json", "comments,projectItems"],
+                &[],
+                "field:projectItems",
             ),
             // No copy for the further field.
             (

@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 
-use crate::store::state_directory;
+use crate::store::{Mirror, state_directory, store_names};
 use crate::sync::rfc3339;
 use crate::wrapper;
 
@@ -28,6 +28,11 @@ const GRAPHQL_CALLS: [&str; 6] = [
 const REST_GROUPS: [&str; 3] = ["run", "release", "label"];
 /// What the call log writes for an empty column: no agent, no process name.
 const EMPTY: &str = "-";
+
+/// From how many calls of one day without a copy a repository gets one.
+pub const MISSING_CALLS: u64 = 5;
+/// The call log has no host: its repositories are taken to be of this one.
+const MISSING_HOST: &str = "github.com";
 
 /// Why there is no report.
 #[derive(Debug)]
@@ -82,7 +87,7 @@ pub struct Calls {
 }
 
 /// The quota the calls cost, estimated from the call log: a `hit`, `mirror` or
-/// `revalidated` call costs nothing, any other call of a class costs 1. The real GraphQL cost
+/// `revalidated` call and `api rate_limit` cost nothing, any other call of a class costs 1. The real GraphQL cost
 /// of a call is not in the log, so its points are a floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Quota {
@@ -94,7 +99,7 @@ pub struct Quota {
     pub search_requests: u64,
 }
 
-/// The calls that cost no quota.
+/// The calls that cost no quota thanks to the cache or the mirror.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Saved {
     pub calls: u64,
@@ -119,6 +124,9 @@ pub struct CacheResults {
 pub struct Refreshes {
     pub refreshes: u64,
     pub rest_calls: u64,
+    /// Those of `rest_calls` answered with `304`, which cost no quota; 0 for
+    /// the refreshes of an older pinax, which did not log them.
+    pub rest_not_modified: u64,
     pub graphql_points: u64,
 }
 
@@ -363,7 +371,7 @@ fn is_day(day: &str) -> bool {
 /// Fails for a day that is not a date and for a log that cannot be read.
 pub fn report(day: Option<&str>) -> Result<Report, Error> {
     let now = SystemTime::now();
-    let day = day.map_or_else(|| rfc3339(now)[..10].to_owned(), str::to_owned);
+    let day = day.map_or_else(|| today(now), str::to_owned);
     if !is_day(&day) {
         return Err(Error::NotADate(day));
     }
@@ -380,6 +388,84 @@ pub fn report(day: Option<&str>) -> Result<Report, Error> {
     Ok(Report::new(day, &call_log, &refresh_log, &query_log))
 }
 
+/// The repositories of one UTC day that were asked for at least
+/// [`MISSING_CALLS`] times without a copy, and still have none. Both lists have
+/// the most calls first, then by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Missing {
+    pub day: String,
+    /// Those of an owner with a copy of another repository.
+    pub create: Vec<RepoCount>,
+    /// Those of an owner without any copy.
+    pub skipped: Vec<RepoCount>,
+}
+
+/// The repositories of github.com that lack a copy, by the call log of `day`
+/// (`None`: today, UTC). Asks GitHub nothing.
+///
+/// # Errors
+///
+/// Fails for a day that is not a date, and when the call log or the stores
+/// cannot be read.
+pub fn missing(day: Option<&str>) -> Result<Missing, Error> {
+    let day = day.map_or_else(|| today(SystemTime::now()), str::to_owned);
+    if !is_day(&day) {
+        return Err(Error::NotADate(day));
+    }
+    let other = |error: crate::store::Error| Error::Io(io::Error::other(error.to_string()));
+    let call_log = read_day(wrapper::log_directory().as_deref(), &day).map_err(Error::Io)?;
+    // GitHub ignores case in these names, so its spellings count as one.
+    let mut calls: BTreeMap<String, u64> = BTreeMap::new();
+    for count in NotMirrored::of(&entries(&call_log, &day)).without_mirror {
+        *calls.entry(count.repo.to_ascii_lowercase()).or_default() += count.calls;
+    }
+    let mut wanted: Vec<RepoCount> = calls
+        .into_iter()
+        .filter(|&(_, calls)| calls >= MISSING_CALLS)
+        .map(|(repo, calls)| RepoCount { repo, calls })
+        .collect();
+    // Stable: equal counts stay by name.
+    wanted.sort_by_key(|count| std::cmp::Reverse(count.calls));
+    let mut missing = Missing {
+        day,
+        ..Missing::default()
+    };
+    if wanted.is_empty() {
+        return Ok(missing);
+    }
+    let root = state_directory().map_err(other)?;
+    for count in wanted {
+        let Some((owner, repo)) = count.repo.split_once('/') else {
+            continue;
+        };
+        if Mirror::exists_in(&root, MISSING_HOST, owner, repo) {
+            continue;
+        }
+        if store_names(&root, MISSING_HOST, owner)
+            .map_err(other)?
+            .is_empty()
+        {
+            missing.skipped.push(count);
+        } else {
+            missing.create.push(count);
+        }
+    }
+    Ok(missing)
+}
+
+fn today(now: SystemTime) -> String {
+    rfc3339(now)[..10].to_owned()
+}
+
+/// The calls of `day` in a call log.
+fn entries<'a>(call_log: &'a str, day: &str) -> Vec<Entry<'a>> {
+    call_log
+        .split('\n')
+        .filter_map(Entry::parse)
+        .filter(|entry| entry.time.starts_with(day))
+        .collect()
+}
+
 /// The file of a day, empty when there is none.
 fn read_day(directory: Option<&Path>, day: &str) -> io::Result<String> {
     let Some(directory) = directory else {
@@ -394,11 +480,7 @@ fn read_day(directory: Option<&Path>, day: &str) -> io::Result<String> {
 
 impl Report {
     fn new(day: String, call_log: &str, refresh_log: &str, query_log: &str) -> Self {
-        let entries: Vec<Entry> = call_log
-            .split('\n')
-            .filter_map(Entry::parse)
-            .filter(|entry| entry.time.starts_with(&day))
-            .collect();
+        let entries = entries(call_log, &day);
         let mut hours: BTreeMap<u8, Vec<&Entry>> = BTreeMap::new();
         for entry in &entries {
             hours
@@ -410,18 +492,22 @@ impl Report {
         let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
         for line in refresh_log.lines() {
             let values: Vec<&str> = line.split('\t').collect();
-            let [time, _repository, rest, points] = *values.as_slice() else {
-                continue;
+            // A line of an older pinax lacks the free requests.
+            let (time, rest, points, free) = match *values.as_slice() {
+                [time, _repository, rest, points] => (time, rest, points, "0"),
+                [time, _repository, rest, points, free] => (time, rest, points, free),
+                _ => continue,
             };
-            let (Ok(rest), Ok(points)) = (rest.parse(), points.parse()) else {
+            let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
+            else {
                 continue;
             };
             if is_time(time) && time.starts_with(&day) {
-                mirror.add(rest, points);
+                mirror.add(rest, free, points);
                 mirror_hours
                     .entry(two_digits(time, 11))
                     .or_default()
-                    .add(rest, points);
+                    .add(rest, free, points);
             }
         }
         let mut answers = Answers::default();
@@ -510,7 +596,17 @@ impl Calls {
                 "revalidated" => calls.cache.revalidated += 1,
                 _ => {}
             }
+            if is_rate_limit(entry.call) {
+                continue;
+            }
+            match entry.cache {
+                "hit" => calls.saved.cache_hit += 1,
+                "mirror" => calls.saved.mirror += 1,
+                "revalidated" => calls.saved.revalidated += 1,
+                _ => {}
+            }
             if matches!(entry.cache, "hit" | "mirror" | "revalidated") {
+                calls.saved.calls += 1;
                 continue;
             }
             if is_search(entry.call) {
@@ -526,12 +622,6 @@ impl Calls {
                 Class::Other => {}
             }
         }
-        calls.saved = Saved {
-            calls: calls.cache.hit + calls.cache.mirror + calls.cache.revalidated,
-            cache_hit: calls.cache.hit,
-            mirror: calls.cache.mirror,
-            revalidated: calls.cache.revalidated,
-        };
         calls
     }
 }
@@ -597,10 +687,16 @@ impl fmt::Display for NotMirrored {
             .collect();
         writeln!(
             f,
-            "without a mirror: {} (pinax refresh --repo <owner/repo> creates one)",
+            "without a mirror: {} (pinax refresh --repo <owner/repo> creates one, \
+             pinax refresh --missing those with {MISSING_CALLS} calls or more)",
             repositories.join(", ")
         )
     }
+}
+
+/// `GET /rate_limit`, which GitHub does not charge.
+fn is_rate_limit(call: &str) -> bool {
+    matches!(call, "api rate_limit" | "api /rate_limit")
 }
 
 /// `api search/…` and `gh search …`: GitHub counts them apart from the core limit.
@@ -639,9 +735,10 @@ impl Calls {
 }
 
 impl Refreshes {
-    fn add(&mut self, rest_calls: u64, graphql_points: u64) {
+    fn add(&mut self, rest_calls: u64, rest_not_modified: u64, graphql_points: u64) {
         self.refreshes += 1;
         self.rest_calls = self.rest_calls.saturating_add(rest_calls);
+        self.rest_not_modified = self.rest_not_modified.saturating_add(rest_not_modified);
         self.graphql_points = self.graphql_points.saturating_add(graphql_points);
     }
 }
@@ -666,8 +763,8 @@ fn write_balance(
     let plural = if total == 1 { "" } else { "s" };
     writeln!(
         f,
-        "{indent}mirror: {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp}) for REST calls {}, GraphQL points {}",
-        cost.rest_calls, cost.graphql_points
+        "{indent}mirror: {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp}) for REST calls {} ({} free), GraphQL points {}",
+        cost.rest_calls, cost.rest_not_modified, cost.graphql_points
     )
 }
 
@@ -794,8 +891,8 @@ impl fmt::Display for Refreshes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "mirror refreshes: {}, REST calls {}, GraphQL points {}",
-            self.refreshes, self.rest_calls, self.graphql_points
+            "mirror refreshes: {}, REST calls {} ({} free), GraphQL points {}",
+            self.refreshes, self.rest_calls, self.rest_not_modified, self.graphql_points
         )
     }
 }

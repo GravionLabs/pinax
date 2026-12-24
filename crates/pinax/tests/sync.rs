@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
@@ -147,9 +147,14 @@ struct Data {
     /// By id, which also gives the order of creation.
     comments: BTreeMap<u64, FakeComment>,
     comments_per_page: usize,
-    poll_interval: Option<u64>,
-    /// Replaces the `Link` header of the events.
-    events_link: Option<String>,
+    /// By the route of the list.
+    poll_intervals: BTreeMap<&'static str, u64>,
+    /// Replaces the `Link` header of the list with this route.
+    next_link: Option<(&'static str, String)>,
+    /// The lists that answer `500`, by their route.
+    broken: Vec<&'static str>,
+    /// Holds back some of the answers.
+    pace: Option<Arc<Pace>>,
     requests: Vec<Request>,
     /// Issues of other repositories by their route, `owner/repo/issues/n`, with
     /// the state and its reason; any other one answers 404.
@@ -170,6 +175,82 @@ struct Data {
     delay: Duration,
 }
 
+/// The lists an incremental refresh asks for, by their route.
+const LISTS: [&str; 4] = ["events", "issues", "comments", "milestones"];
+
+/// The list a path asks for; `None` for any other request.
+fn list(path: &str) -> Option<&'static str> {
+    let route = path.strip_prefix("/repos/o/r/")?.split_once('?')?.0;
+    LISTS
+        .into_iter()
+        .find(|list| route.trim_start_matches("issues/") == *list)
+}
+
+/// In which order the lists are answered.
+enum Order {
+    /// None before all four have been asked for.
+    Together,
+    /// The second list only after the first, with this change in between.
+    ChangeBetween(&'static str, &'static str, fn(&mut Data)),
+}
+
+struct Pace {
+    order: Order,
+    /// The lists that were asked for, or answered with `ChangeBetween`.
+    seen: Mutex<Vec<&'static str>>,
+    more: Condvar,
+}
+
+impl Pace {
+    fn new(order: Order) -> Arc<Self> {
+        Arc::new(Self {
+            order,
+            seen: Mutex::default(),
+            more: Condvar::new(),
+        })
+    }
+
+    fn add(&self, list: &'static str) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.push(list);
+        self.more.notify_all();
+    }
+
+    /// Waits until `list` may be answered; an error when that takes too long,
+    /// which breaks the connection.
+    fn wait(&self, list: &'static str) -> std::io::Result<()> {
+        let needed: &[_] = match &self.order {
+            Order::Together => {
+                self.add(list);
+                &LISTS
+            }
+            Order::ChangeBetween(first, second, _) if *second == list => &[*first],
+            Order::ChangeBetween(..) => return Ok(()),
+        };
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_seen, waited) = self
+            .more
+            .wait_timeout_while(seen, Duration::from_secs(5), |seen| {
+                !needed.iter().all(|list| seen.contains(list))
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
+    /// `list` has its answer: makes the change that follows it.
+    fn answered(&self, list: &'static str, data: &mut Data) {
+        if let Order::ChangeBetween(first, _, change) = &self.order
+            && *first == list
+        {
+            change(data);
+            self.add(list);
+        }
+    }
+}
+
 struct FakeGitHub {
     url: String,
     data: Arc<Mutex<Data>>,
@@ -188,8 +269,9 @@ impl FakeGitHub {
         let (base, shared) = (url.clone(), Arc::clone(&data));
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let (base, shared) = (base.clone(), Arc::clone(&shared));
                 // A broken connection shows as a failed request in the test.
-                let _ = serve(stream, &base, &shared);
+                thread::spawn(move || serve(stream, &base, &shared));
             }
         });
         Ok(Self { url, data })
@@ -199,8 +281,19 @@ impl FakeGitHub {
         self.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// In the order they came, but those for the four lists, which come at the
+    /// same time, in the order of [`LISTS`].
     fn take_requests(&self) -> Vec<Request> {
-        std::mem::take(&mut self.data().requests)
+        let mut requests = std::mem::take(&mut self.data().requests);
+        let lists = requests
+            .iter()
+            .take_while(|request| list(&request.path).is_some())
+            .count();
+        requests[..lists].sort_by_key(|request| {
+            let asked = list(&request.path);
+            LISTS.iter().position(|list| Some(*list) == asked)
+        });
+        requests
     }
 }
 
@@ -229,7 +322,13 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
 
-    let mut data = data.lock().unwrap_or_else(PoisonError::into_inner);
+    let list = list(&path);
+    let locked = || data.lock().unwrap_or_else(PoisonError::into_inner);
+    let pacing = locked().pace.clone();
+    if let (Some(pace), Some(list)) = (&pacing, list) {
+        pace.wait(list)?;
+    }
+    let mut data = locked();
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     let if_none_match = headers.get("if-none-match").cloned();
     let access = authorization == format!("Bearer {}", data.token);
@@ -238,11 +337,11 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         (200, graphql(&data, access, &body).to_string())
     } else if !access {
         (404, json!({ "message": "Not Found" }).to_string())
+    } else if list.is_some_and(|list| data.broken.contains(&list)) {
+        (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
         let (items, next) = events(&data, &path);
-        if let Some(link) = &data.events_link {
-            extra = format!("Link: {link}\r\n");
-        } else if let Some(page) = next {
+        if let Some(page) = next {
             extra = format!(
                 "Link: <{base}/repos/o/r/issues/events?per_page=100&page={page}>; rel=\"next\"\r\n"
             );
@@ -267,6 +366,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     } else {
         (200, listed(&data, &path).to_string())
     };
+    if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
+        extra = format!("Link: {link}\r\n");
+    }
     if method == "GET" && status == 200 {
         let etag = format!("\"{}\"", checksum(&answer));
         extra = format!("{extra}ETag: {etag}\r\n");
@@ -275,7 +377,7 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
             answer.clear();
         }
     }
-    if let Some(interval) = data.poll_interval {
+    if let Some(interval) = list.and_then(|list| data.poll_intervals.get(list)) {
         extra = format!("{extra}X-Poll-Interval: {interval}\r\n");
     }
     data.requests.push(Request {
@@ -286,6 +388,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         status,
         body: String::from_utf8_lossy(&body).into_owned(),
     });
+    if let (Some(pace), Some(list)) = (&pacing, list) {
+        pace.answered(list, &mut data);
+    }
     let delay = data.delay;
     drop(data);
     thread::sleep(delay);
@@ -1192,8 +1297,14 @@ fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
         refresh.cost,
         Cost {
             rest_calls: 4,
+            rest_not_modified: 4,
             graphql_points: 0
         }
+    );
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    assert!(
+        log.ends_with("\tgithub.com/o/r\t4\t0\t4\n"),
+        "unexpected log: {log}"
     );
     Ok(())
 }
@@ -1218,17 +1329,23 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         [
             ("GET", 304),
             ("GET", 200),
-            ("POST", 200),
             ("GET", 304),
-            ("GET", 304)
+            ("GET", 304),
+            ("POST", 200)
         ]
     );
     assert_eq!(
         refresh.cost,
         Cost {
             rest_calls: 4,
+            rest_not_modified: 3,
             graphql_points: 1
         }
+    );
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    assert!(
+        log.ends_with("\tgithub.com/o/r\t4\t1\t3\n"),
+        "unexpected log: {log}"
     );
     let mirror = fixture.mirror()?;
     for number in [1, 2] {
@@ -1241,6 +1358,26 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         mirror.sync_state()?.since.as_deref(),
         Some("2026-12-10T00:00:02Z")
     );
+    Ok(())
+}
+
+#[test]
+fn status_reads_the_last_cost_from_a_line_with_four_and_with_five_columns() -> TestResult {
+    let fixture = Fixture::new()?;
+    let directory = fixture.root.0.join("refresh");
+    fs::create_dir_all(&directory)?;
+    let mirror = fixture.mirror()?;
+
+    for (columns, rest_calls) in [("4\t1", 4), ("6\t1\t2", 6)] {
+        fs::write(
+            directory.join("2026-12-20.tsv"),
+            format!("2026-12-20T00:00:00Z\tgithub.com/o/r\t{columns}\n"),
+        )?;
+
+        let cost = mirror.status()?.last_cost.ok_or("no cost")?;
+
+        assert_eq!((cost.rest_calls, cost.graphql_points), (rest_calls, 1));
+    }
     Ok(())
 }
 
@@ -1363,11 +1500,179 @@ fn too_many_new_events_cause_a_full_resync() -> TestResult {
     let fixture = Fixture::synced()?;
     {
         let mut data = fixture.server.data();
+        change_everything(&mut data);
+        data.issues.remove(&3);
         data.events_per_page = 1;
-        data.events.extend((11..=30).map(|id| (id, 1)));
+        data.events.extend((12..=30).map(|id| (id, 1)));
     }
 
-    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    // Ten pages of events and the three lists that are dropped, then the
+    // comments and the milestones in full.
+    assert_eq!(refresh.cost.rest_calls, 15);
+    assert_changed(&fixture)?;
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(3)?, None);
+    let state = mirror.sync_state()?;
+    assert_eq!(state.since.as_deref(), Some("2026-12-10T00:00:00Z"));
+    assert_eq!(
+        state.last_full_resync.as_deref(),
+        Some("2026-12-20T00:01:33Z")
+    );
+    Ok(())
+}
+
+/// Issue 1 is edited and gets a comment, issue 2 gets a sub-issue, which only
+/// an event tells, and there is a first milestone.
+fn change_everything(data: &mut Data) {
+    if let Some(issue) = data.issues.get_mut(&1) {
+        "edited".clone_into(&mut issue.body);
+        "2026-12-10T00:00:00Z".clone_into(&mut issue.updated_at);
+    }
+    if let Some(issue) = data.issues.get_mut(&2) {
+        issue.sub_issues = vec![("r".to_owned(), 1)];
+    }
+    data.events.push((11, 2));
+    data.comments.insert(1, fake_comment(1, 4));
+    data.milestones = vec![fake_milestone(1, "M001")];
+}
+
+/// The copy has all of [`change_everything`].
+fn assert_changed(fixture: &Fixture) -> TestResult {
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(1)?.ok_or("no issue 1")?.body, "edited");
+    let parent = mirror.issue(2)?.ok_or("no issue 2")?;
+    assert_eq!(parent.sub_issues, [reference("r", 1)]);
+    assert_eq!(bodies(fixture, 1)?, ["comment 4"]);
+    assert_eq!(milestones(fixture)?, [(1, "M001".to_owned(), State::Open)]);
+    Ok(())
+}
+
+#[test]
+fn an_incremental_refresh_asks_for_its_four_lists_at_the_same_time() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        change_everything(&mut data);
+        data.pace = Some(Pace::new(Order::Together));
+    }
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(refresh.cost.rest_calls, 4);
+    assert_changed(&fixture)
+}
+
+#[test]
+fn a_change_between_two_of_the_lists_is_read_now_or_by_the_next_refresh() -> TestResult {
+    for first in LISTS {
+        for second in LISTS.into_iter().filter(|second| *second != first) {
+            let fixture = Fixture::synced()?;
+            let order = Order::ChangeBetween(first, second, change_everything);
+            fixture.server.data().pace = Some(Pace::new(order));
+
+            fixture
+                .refresh()
+                .map_err(|error| format!("{first}, {second}: {error}"))?;
+            fixture.server.data().pace = None;
+            let next = fixture.refresh()?;
+
+            assert_eq!(next.outcome, Outcome::Incremental);
+            assert_changed(&fixture).map_err(|error| format!("{first}, {second}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_issue_keeps_a_milestone_that_the_list_did_not_have_yet() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.milestones = vec![fake_milestone(2, "M002")];
+        let order = Order::ChangeBetween("milestones", "issues", |data| {
+            change_everything(data);
+            data.milestones.push(fake_milestone(2, "M002"));
+        });
+        data.pace = Some(Pace::new(order));
+    }
+    let milestone = || -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        Ok(fixture.mirror()?.issue(1)?.ok_or("no issue 1")?.milestone)
+    };
+    let (one, two) = (
+        (1, "M001".to_owned(), State::Open),
+        (2, "M002".to_owned(), State::Open),
+    );
+
+    fixture.refresh()?;
+    assert_eq!(milestones(&fixture)?, std::slice::from_ref(&two));
+    assert_eq!(milestone()?.as_deref(), Some("M001"));
+
+    fixture.server.data().pace = None;
+    fixture.refresh()?;
+    assert_eq!(milestones(&fixture)?, [one, two]);
+    assert_eq!(milestone()?.as_deref(), Some("M001"));
+    Ok(())
+}
+
+#[test]
+fn one_list_that_fails_leaves_the_copy_and_logs_all_four_requests() -> TestResult {
+    for broken in LISTS {
+        let fixture = Fixture::synced()?;
+        {
+            let mut data = fixture.server.data();
+            change_everything(&mut data);
+            data.broken = vec![broken];
+        }
+        let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let mirror = fixture.mirror()?;
+            Ok((
+                mirror.sync_state()?,
+                mirror.issue(1)?,
+                mirror.issue(2)?,
+                bodies(&fixture, 1)?,
+                mirror.milestones()?.result,
+            ))
+        };
+        let before = copy()?;
+
+        assert!(fixture.refresh().is_err(), "{broken}");
+
+        assert_eq!(copy()?, before, "{broken}");
+        assert_eq!(fixture.server.take_requests().len(), 4, "{broken}");
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        assert!(log.ends_with("\tgithub.com/o/r\t4\t0\t0\n"), "{log}");
+        // The watermarks of the events and the comments did not move either.
+        fixture.server.data().broken.clear();
+        fixture.refresh()?;
+        assert_changed(&fixture)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn of_several_failed_lists_the_first_one_is_reported() -> TestResult {
+    let fixture = Fixture::synced()?;
+    for (first, path) in [
+        "/issues/events?",
+        "/issues?",
+        "/issues/comments?",
+        "/milestones?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.server.data().broken = LISTS[first..].to_vec();
+
+        let Err(error) = fixture.refresh() else {
+            return Err("a refresh with a broken list succeeded".into());
+        };
+
+        assert!(error.to_string().contains(path), "{path}: {error}");
+    }
     Ok(())
 }
 
@@ -1447,7 +1752,7 @@ fn force_and_a_shorter_n_ask_again_at_once() -> TestResult {
 #[test]
 fn the_poll_interval_of_github_is_respected() -> TestResult {
     let fixture = Fixture::synced()?;
-    fixture.server.data().poll_interval = Some(120);
+    fixture.server.data().poll_intervals = BTreeMap::from([("issues", 60), ("comments", 120)]);
     fixture.refresh()?;
 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Skipped);
@@ -1468,8 +1773,8 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     // three further pages of labels and one page of pull requests.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\n\
-         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\n"
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\n\
+         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\n"
     );
     Ok(())
 }
@@ -1698,18 +2003,20 @@ fn a_token_of_one_host_is_never_sent_to_another() -> TestResult {
 
 #[test]
 fn a_next_page_on_another_server_gets_no_request() -> TestResult {
-    let fixture = Fixture::synced()?;
-    let other = FakeGitHub::start("secret-token")?;
-    {
-        let mut data = fixture.server.data();
-        data.events.push((11, 1));
-        data.events_link = Some(format!("<{}/more>; rel=\"next\"", other.url));
+    for list in LISTS {
+        let fixture = Fixture::synced()?;
+        let other = FakeGitHub::start("secret-token")?;
+        {
+            let mut data = fixture.server.data();
+            change_everything(&mut data);
+            data.next_link = Some((list, format!("<{}/more>; rel=\"next\"", other.url)));
+        }
+
+        let result = fixture.refresh();
+
+        assert!(result.is_err(), "{list}");
+        assert!(other.take_requests().is_empty(), "{list}");
     }
-
-    let result = fixture.refresh();
-
-    assert!(result.is_err());
-    assert!(other.take_requests().is_empty());
     Ok(())
 }
 
@@ -2382,10 +2689,10 @@ fn a_listed_pull_request_is_stored_with_its_closing_issues_and_later_as_merged()
         [
             ("GET", 304),
             ("GET", 200),
-            ("POST", 200),
-            ("POST", 200),
             ("GET", 304),
-            ("GET", 304)
+            ("GET", 304),
+            ("POST", 200),
+            ("POST", 200)
         ]
     );
     // The batch of pull requests and the further page of its second label.
