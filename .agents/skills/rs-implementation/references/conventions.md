@@ -6,6 +6,13 @@
 - Re-export the public API from `lib.rs`; keep everything else `pub(crate)`
 - Workspaces: shared dependency versions in `[workspace.dependencies]`
 
+## Build time and size
+
+- Workspace root `Cargo.toml` of a new project: `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = false`
+- A new dependency gets only the features in use (`default-features = false` where the defaults pull more)
+- Integration tests: one binary per crate (`rs-test`)
+- Removing a worktree removes its `target/`; Cargo never deletes old build variants by itself (`cargo clean`)
+
 ## Errors
 
 - Library: one `thiserror` enum per module or crate; never return `Box<dyn Error>` from a library API

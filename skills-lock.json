@@ -1,17 +1,17 @@
 {
   "skills": {
     "rs-implementation": {
-      "commit": "2f87c0129b33ee3db6d1112596d2d439002140d0",
-      "computedHash": "9006df9b43d23432a91cd86238d5b381930f767e8331958dc7e959d205246d8d",
-      "ref": "v7.0.0",
+      "commit": "ccdc4bfedb469d8212d1b41c68ea0bf44a380c78",
+      "computedHash": "b5d8ed9ddf80ba0a623b168bd4192518e3338475018e4fd4a74d9ad95b0f89ef",
+      "ref": "v7.1.1",
       "skillPath": "skills/rs/rs-implementation/SKILL.md",
       "source": "GravionLabs/skills",
       "sourceType": "github"
     },
     "rs-test": {
-      "commit": "2f87c0129b33ee3db6d1112596d2d439002140d0",
-      "computedHash": "38463826087ee90fed576ba78cd9b5ef08cc3cd5a792a991b33b31d9d47c3ccc",
-      "ref": "v7.0.0",
+      "commit": "ccdc4bfedb469d8212d1b41c68ea0bf44a380c78",
+      "computedHash": "43eb1ee1ce5ee70bc7e6087f5bc223f71d48449bd01c2ed11ba3e4cf4693f2fb",
+      "ref": "v7.1.1",
       "skillPath": "skills/rs/rs-test/SKILL.md",
       "source": "GravionLabs/skills",
       "sourceType": "github"
