@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use super::{Gh, cache, stale};
+use super::{Gh, cache, comments, pull, stale};
 use crate::store::{self, Actor, Issue, Label, Mirror, PullRequest, PullRequestState, State};
 use crate::store::{MilestoneInfo, RepositoryInfo, Snapshot};
 use crate::sync::{Api, Environment, Token, gh_token_of};
@@ -235,9 +235,9 @@ pub(super) fn holds(field: &str) -> bool {
     FIELDS.contains(&field)
 }
 
-/// The error of the first field the copy does not serve.
-fn served(fields: &[&str], known: &[&str]) -> Result<(), Reason> {
-    match fields.iter().find(|field| !known.contains(field)) {
+/// The error of the first field `known` does not serve.
+fn served(fields: &[&str], known: impl Fn(&str) -> bool) -> Result<(), Reason> {
+    match fields.iter().find(|field| !known(field)) {
         Some(field) => Err(Reason::field(field)),
         None => Ok(()),
     }
@@ -249,9 +249,50 @@ fn served(fields: &[&str], known: &[&str]) -> Result<(), Reason> {
 /// [`FIELDS`].
 fn parse<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     match args {
-        ["pr", ..] => parse_pull(args, &PULL_FIELDS),
+        ["pr", ..] => parse_pull(args, |field| PULL_FIELDS.contains(&field)),
         ["repo", ..] => parse_repository(args).ok_or(Reason::Other),
         _ => parse_issue(args, holds),
+    }
+}
+
+/// The reason of a call the copy does not answer. A view of one number is read
+/// live by its command as well (the pull request of [`pull::FIELDS`], the
+/// comments of an issue): then the reason is the first field that neither the
+/// copy nor that read serves. When each field is served by one of the two, it
+/// stays the first field the copy does not hold.
+fn view_reason(args: &[&str], reason: Reason) -> Reason {
+    if !matches!(reason, Reason::Field(_)) {
+        return reason;
+    }
+    let (number, served_by_both) = match args {
+        ["pr", ..] => (
+            matches!(
+                parse_pull(args, |_| true),
+                Ok(Call {
+                    target: Target::PullView(Selector::Number(_)),
+                    ..
+                })
+            ),
+            parse_pull(args, |field| {
+                PULL_FIELDS.contains(&field) || pull::FIELDS.contains(&field)
+            })
+            .err(),
+        ),
+        ["issue", ..] => (
+            matches!(
+                parse_issue(args, |_| true),
+                Ok(Call {
+                    target: Target::View(_),
+                    ..
+                })
+            ),
+            parse_issue(args, |field| holds(field) || field == comments::COMMENTS).err(),
+        ),
+        _ => return reason,
+    };
+    match served_by_both {
+        Some(named @ Reason::Field(_)) if number => named,
+        _ => reason,
     }
 }
 
@@ -354,9 +395,11 @@ pub(super) fn parse_issue<'a>(
 
 /// The call, when it is `gh pr view [<n>|<branch>] --json <fields>` or `gh pr
 /// list --json <fields>` with only the filters of the list, `--jq` and `-R`
-/// beside, each once (`--label` as often as wanted), and every field one of
-/// `known`.
-pub(super) fn parse_pull<'a>(args: &[&'a str], known: &[&str]) -> Result<Call<'a>, Reason> {
+/// beside, each once (`--label` as often as wanted), and every field `known`.
+pub(super) fn parse_pull<'a>(
+    args: &[&'a str],
+    known: impl Fn(&str) -> bool,
+) -> Result<Call<'a>, Reason> {
     let ["pr", command @ ("view" | "list"), rest @ ..] = args else {
         return Err(Reason::Other);
     };
@@ -566,7 +609,7 @@ pub(super) fn answer(
         .map(|arg| arg.to_str())
         .collect::<Option<_>>()
         .ok_or(Reason::Other)?;
-    let call = parse(&args)?;
+    let call = parse(&args).map_err(|reason| view_reason(&args, reason))?;
     // Asked before the refresh, so a missing `jq` costs nothing.
     let jq = match call.jq {
         Some(filter) => Some((cache::find_jq().ok_or(Reason::Other)?, filter)),
