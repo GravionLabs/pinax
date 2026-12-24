@@ -1,37 +1,4 @@
 {
-  "skills": {
-    "rs-implementation": {
-      "commit": "ccdc4bfedb469d8212d1b41c68ea0bf44a380c78",
-      "computedHash": "b5d8ed9ddf80ba0a623b168bd4192518e3338475018e4fd4a74d9ad95b0f89ef",
-      "ref": "v7.1.1",
-      "skillPath": "skills/rs/rs-implementation/SKILL.md",
-      "source": "GravionLabs/skills",
-      "sourceType": "github"
-    },
-    "rs-test": {
-      "commit": "ccdc4bfedb469d8212d1b41c68ea0bf44a380c78",
-      "computedHash": "43eb1ee1ce5ee70bc7e6087f5bc223f71d48449bd01c2ed11ba3e4cf4693f2fb",
-      "ref": "v7.1.1",
-      "skillPath": "skills/rs/rs-test/SKILL.md",
-      "source": "GravionLabs/skills",
-      "sourceType": "github"
-    },
-    "ts-implementation": {
-      "commit": "2f87c0129b33ee3db6d1112596d2d439002140d0",
-      "computedHash": "bb9138838b9da62f6af34544e5391bcf5e3f2d1dd23c408acce4bc805585db3c",
-      "ref": "v7.0.0",
-      "skillPath": "skills/ts/ts-implementation/SKILL.md",
-      "source": "GravionLabs/skills",
-      "sourceType": "github"
-    },
-    "ts-test": {
-      "commit": "2f87c0129b33ee3db6d1112596d2d439002140d0",
-      "computedHash": "d34fadb057757123f6a9a9d7aef21f822ff59ec3e72ff6543d976b02a4b31b27",
-      "ref": "v7.0.0",
-      "skillPath": "skills/ts/ts-test/SKILL.md",
-      "source": "GravionLabs/skills",
-      "sourceType": "github"
-    }
-  },
+  "skills": {},
   "version": 2
 }
