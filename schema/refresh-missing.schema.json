@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/refresh-missing.schema.json",
+  "title": "pinax refresh --missing --json",
+  "description": "The copies created, left out and failed, the most calls first.",
+  "type": "object",
+  "required": [
+    "created",
+    "skipped",
+    "failed"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "created": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "calls", "rest_calls", "graphql_points"],
+        "additionalProperties": false,
+        "properties": {
+          "repo": { "type": "string" },
+          "calls": { "type": "integer", "minimum": 0 },
+          "rest_calls": { "type": "integer", "minimum": 0 },
+          "graphql_points": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "skipped": {
+      "description": "The owner has no copy of any repository.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "calls"],
+        "additionalProperties": false,
+        "properties": {
+          "repo": { "type": "string" },
+          "calls": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "failed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "calls", "error"],
+        "additionalProperties": false,
+        "properties": {
+          "repo": { "type": "string" },
+          "calls": { "type": "integer", "minimum": 0 },
+          "error": { "type": "string" }
+        }
+      }
+    }
+  }
+}

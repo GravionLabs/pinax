@@ -34,10 +34,10 @@ Under the totals of the day, not of each hour, the report says why `gh issue vie
 
 ```text
 not from the mirror: 104 calls: no-store 41, no-json 30, field:comments 21, tty 12
-without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --repo <owner/repo> creates one)
+without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 ```
 
-The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the second. A day without reasons has neither line. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`) and `without_mirror` (`repo`, `calls`), with empty lists on such a day.
+The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the second. [`pinax refresh --missing`](/commands#create-the-missing-copies) creates the copies of the repositories with 5 calls or more. A day without reasons has neither line. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`) and `without_mirror` (`repo`, `calls`), with empty lists on such a day.
 
 ## Estimated quota
 

@@ -180,6 +180,8 @@ Usage: pinax refresh [OPTIONS]
 
 Options:
       --full                      Read all issues again
+      --missing                   Create the copies of github.com that 5 or more calls of one day lacked
+      --day <YYYY-MM-DD>          With --missing: the day of the calls in UTC [default: today]
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use

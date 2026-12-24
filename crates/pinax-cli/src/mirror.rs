@@ -132,6 +132,12 @@ enum Verb {
         /// Read all issues again
         #[arg(long)]
         full: bool,
+        /// Create the copies of github.com that 5 or more calls of one day lacked
+        #[arg(long, conflicts_with_all = ["repo", "full"])]
+        missing: bool,
+        /// With --missing: the day of the calls in UTC [default: today]
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        day: Option<String>,
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
@@ -573,8 +579,19 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         eprint!("{}", Cli::command().render_help());
         return ExitCode::from(2);
     };
-    match answer(command) {
-        Ok(text) => crate::print(Ok(text)),
+    let done = match command {
+        // Prints as it goes, and fails after its output.
+        Verb::Refresh {
+            missing: true,
+            day,
+            target,
+            account,
+            ..
+        } => crate::missing::run(day.as_deref(), target.json, account.account.as_deref()),
+        command => answer(command).map(|text| crate::print(Ok(text))),
+    };
+    match done {
+        Ok(code) => code,
         Err(Failure::Usage(reason)) => {
             eprintln!("pinax: {reason}");
             ExitCode::from(2)
@@ -1541,19 +1558,11 @@ fn answer(command: Verb) -> Result<String, Failure> {
         } => prs_command(&query, state, limit),
         Verb::Refresh {
             full,
+            day,
             target,
             account,
-        } => {
-            let options = RefreshOptions {
-                account: account.account,
-                full,
-                force: true,
-                ..RefreshOptions::default()
-            };
-            let done = refresh(&mut open(target.repo.as_ref())?, &options)?;
-            let done = Refreshed::from(done);
-            render(target.json, &done, || done.summary() + "\n")
-        }
+            ..
+        } => refresh_command(full, day.as_deref(), &target, account),
         Verb::Status(target) => status_command(&target),
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
@@ -1583,6 +1592,28 @@ fn answer(command: Verb) -> Result<String, Failure> {
         Verb::WrapperStatus(at) => wrapper_of(at, |directory| Ok(wrapper::status(directory))),
         Verb::Completions { shell } => completions(shell),
     }
+}
+
+/// `refresh` of one repository; `--missing` runs apart, see [`run`].
+fn refresh_command(
+    full: bool,
+    day: Option<&str>,
+    target: &Target,
+    account: Account,
+) -> Result<String, Failure> {
+    // Not by clap, which waives `requires` beside `--repo`.
+    if day.is_some() {
+        return Err(Failure::Usage("--day goes with --missing".to_owned()));
+    }
+    let options = RefreshOptions {
+        account: account.account,
+        full,
+        force: true,
+        ..RefreshOptions::default()
+    };
+    let done = refresh(&mut open(target.repo.as_ref())?, &options)?;
+    let done = Refreshed::from(done);
+    render(target.json, &done, || done.summary() + "\n")
 }
 
 /// The completion script of `shell`, of the commands of [`Cli`].

@@ -2,6 +2,7 @@ mod config;
 mod init;
 mod mcp;
 mod mirror;
+mod missing;
 mod since;
 
 use std::ffi::OsString;
