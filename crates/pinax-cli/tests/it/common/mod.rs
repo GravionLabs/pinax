@@ -1,6 +1,64 @@
 //! A check of JSON against the schemas of `schema/`.
 
+use std::env;
+use std::path::Path;
+use std::process::Command;
+
 use serde_json::Value;
+
+/// Variables of pinax, of `gh`, of this test suite and of the tools that run
+/// agents: by prefix.
+const PREFIXES: &[&str] = &["PINAX_", "GH_", "GITHUB_", "FAKE_GH_", "POIMEN_", "HERDR_"];
+
+/// The same, by name, with what redirects `git` and the connections.
+const NAMES: &[&str] = &[
+    "CLAUDECODE",
+    "OPENCODE",
+    "DELIVER_RUN",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// Removes from `command` everything of the machine that could reach another
+/// store, account or repository, and points the home and the state and
+/// configuration directories at `home`. A caller sets its own values after.
+pub fn isolate<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
+    for (name, _) in env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if NAMES.contains(&upper.as_str())
+            || PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+        {
+            command.env_remove(&name);
+        }
+    }
+    for name in [
+        "HOME",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        command.env(name, home);
+    }
+    command
+}
+
+/// Writes the executable `file`. A child writes it: a script a test process
+/// writes to cannot be run on Linux while another test forks.
+#[cfg(unix)]
+pub fn executable(file: &Path, text: &str) -> std::io::Result<()> {
+    let mut shell = Command::new("/bin/sh");
+    let status = isolate(&mut shell, &env::temp_dir())
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg(text)
+        .arg(file)
+        .status()?;
+    assert!(status.success(), "{}", file.display());
+    Ok(())
+}
 
 /// The keywords of JSON Schema the schemas use; any other one fails, so that no
 /// part of a schema goes unchecked.

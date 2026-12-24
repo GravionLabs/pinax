@@ -1,9 +1,6 @@
 //! `pinax gh` with a fake real `gh` and a fake server: the cases of the
 //! `github-quota` wrapper, and `gh issue view` answered from the mirror.
 
-mod common;
-mod fixture;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
@@ -16,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pinax::Mirror;
+
+use crate::common::isolate;
 
 type Outcome = Result<(), Box<dyn Error>>;
 type Routes = Arc<Mutex<HashMap<String, (String, String)>>>;
@@ -114,26 +113,8 @@ impl Sandbox {
     /// A command with nothing of the environment of the test that matters.
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        for name in [
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GH_HOST",
-            "GH_FORCE_TTY",
-            "CLAUDECODE",
-            "OPENCODE",
-            "DELIVER_RUN",
-            "GITHUB_QUOTA_CACHE",
-            "PINAX_GH_PID",
-            "PINAX_GH_SKIP",
-            "GH_REPO",
-            "FAKE_GH_FAIL",
-            "FAKE_GH_PULL",
-        ] {
-            command.env_remove(name);
-        }
-        command
+        isolate(&mut command, &self.root)
             .current_dir(&self.root)
-            .env("HOME", &self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
             // Where the store is on Windows: the same directory.
             .env("LOCALAPPDATA", self.root.join("state"))
@@ -947,8 +928,8 @@ mod issue_view {
     use pinax::{Actor, Issue, IssueMilestone, Label, State};
     use serde_json::Value;
 
-    use super::fixture::{Fixture, check};
     use super::*;
+    use crate::fixture::{Fixture, check};
 
     /// Issue 7 in `--json title,labels`: the labels in the order they were
     /// created, not by name.
@@ -1096,16 +1077,6 @@ mod issue_view {
             variables: &[(&str, &str)],
         ) -> std::io::Result<Output> {
             let mut command = self.fixture.command(PINAX);
-            for name in [
-                "GH_HOST",
-                "GH_FORCE_TTY",
-                "GITHUB_QUOTA_CACHE",
-                "PINAX_GH_PID",
-                "PINAX_GH_SKIP",
-                "GH_REPO",
-            ] {
-                command.env_remove(name);
-            }
             command
                 .arg("gh")
                 .args(args)
@@ -1314,7 +1285,7 @@ mod issue_view {
         let report: Value = serde_json::from_slice(&report.stdout)?;
         check(
             &report,
-            &serde_json::from_str(include_str!("../../../schema/report.schema.json"))?,
+            &serde_json::from_str(include_str!("../../../../schema/report.schema.json"))?,
         )?;
         assert_eq!(report["calls"]["cache"]["mirror"], 1);
         Ok(())
@@ -2847,6 +2818,7 @@ mod live_comments {
 #[cfg(unix)]
 mod shim {
     use super::*;
+    use crate::common::executable;
 
     fn setup(sandbox: &Sandbox, command: &str, path: &[&str]) -> std::io::Result<Output> {
         sandbox
@@ -2860,15 +2832,7 @@ mod shim {
     fn script(sandbox: &Sandbox, directory: &str, text: &str) -> std::io::Result<()> {
         let directory = sandbox.root.join(directory);
         fs::create_dir_all(&directory)?;
-        // Written by a child: a script a test process writes to cannot be run
-        // on Linux while another test forks.
-        let status = Command::new("/bin/sh")
-            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-            .arg(text)
-            .arg(directory.join("gh"))
-            .status()?;
-        assert!(status.success());
-        Ok(())
+        executable(&directory.join("gh"), text)
     }
 
     /// Runs `gh` as a caller would, found on `path`.

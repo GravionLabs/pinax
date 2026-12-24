@@ -1,6 +1,6 @@
 //! The dependency tree of the workspace, as `Cargo.lock` holds it for every target.
 
-const LOCKFILE: &str = include_str!("../../../Cargo.lock");
+const LOCKFILE: &str = include_str!("../../../../Cargo.lock");
 
 fn packages() -> Vec<&'static str> {
     LOCKFILE

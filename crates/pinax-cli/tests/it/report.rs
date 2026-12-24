@@ -1,20 +1,18 @@
 //! `pinax report` on log fixtures; the call log tests are those of
 //! `github-quota report`.
 
-mod common;
-
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::validate;
+use crate::common::{isolate, validate};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const SCHEMA: &str = include_str!("../../../schema/report.schema.json");
+const SCHEMA: &str = include_str!("../../../../schema/report.schema.json");
 const DAY: &str = "2026-12-19";
 
 const EXPECTED: &str =
@@ -78,12 +76,10 @@ impl State {
     }
 
     fn report(&self, args: &[&str]) -> std::io::Result<Output> {
-        Command::new(env!("CARGO_BIN_EXE_pinax"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pinax"));
+        isolate(&mut command, &self.0)
             .arg("report")
             .args(args)
-            .env("XDG_STATE_HOME", &self.0)
-            // Where the mirror keeps its state on Windows.
-            .env("LOCALAPPDATA", &self.0)
             .output()
     }
 

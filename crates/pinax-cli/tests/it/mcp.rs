@@ -1,8 +1,5 @@
 //! `pinax mcp` over stdio against a local fake server.
 
-mod common;
-mod fixture;
-
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -10,7 +7,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fixture::{Fixture, check};
+use crate::fixture::{Fixture, check};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -243,7 +240,7 @@ fn ready_takes_its_sort_argument() -> TestResult {
         json!({ "type": "string", "enum": ["number", "unblocks"] })
     );
 
-    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    let schema: Value = serde_json::from_str(include_str!("../../../../schema/ready.schema.json"))?;
     let unblocks = |result: &Value| -> Vec<(Option<u64>, Option<u64>)> {
         result["structuredContent"]["result"]
             .as_array()
@@ -696,7 +693,7 @@ fn ready_answers_from_the_copy_with_stale_when_github_cannot_be_reached() -> Tes
     std::fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
     std::fs::write(fixture.root.join("unreachable"), "")?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
-    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    let schema: Value = serde_json::from_str(include_str!("../../../../schema/ready.schema.json"))?;
     for arguments in [json!({}), json!({ "owner": "o" })] {
         let result = server.call("ready", &arguments)?;
         assert_eq!(result["isError"], Value::Null, "{result}");
@@ -779,7 +776,7 @@ fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> 
         .into();
     assert_eq!(pairs(&ready), expected);
     assert_eq!(ready["structuredContent"]["failed"], json!([]));
-    let schema: Value = serde_json::from_str(include_str!("../../../schema/ready.schema.json"))?;
+    let schema: Value = serde_json::from_str(include_str!("../../../../schema/ready.schema.json"))?;
     check(&ready["structuredContent"], &schema)?;
 
     let labeled = server.call("ready", &json!({ "owner": "o", "labeled_ready": true }))?;

@@ -1,13 +1,11 @@
-mod common;
-mod fixture;
-
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
-use fixture::{Fixture, check};
+use crate::common::isolate;
+use crate::fixture::{Fixture, check};
 use serde_json::{Value, json};
 
 /// The general help and the help of each command, as `tests/help.txt` keeps
@@ -43,7 +41,8 @@ const HELP: &[&str] = &[
 const SHELLS: [&str; 5] = ["bash", "zsh", "fish", "powershell", "elvish"];
 
 fn pinax(args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_pinax"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pinax"));
+    isolate(&mut command, &std::env::temp_dir().join("pinax-no-home"))
         .args(args)
         .output()
 }
@@ -90,7 +89,7 @@ fn help(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-/// After a change of a help text: `PINAX_UPDATE_HELP=1 cargo test --test cli`.
+/// After a change of a help text: `PINAX_UPDATE_HELP=1 cargo test -p pinax-cli --test it cli::`.
 #[test]
 fn the_help_of_each_command_is_the_kept_file() -> Result<(), Box<dyn std::error::Error>> {
     let mut text = String::new();
@@ -179,7 +178,12 @@ fn an_unknown_shell_is_a_usage_error_that_names_the_shells() -> std::io::Result<
 #[test]
 fn bash_accepts_the_bash_script() -> Result<(), Box<dyn std::error::Error>> {
     // On Windows `bash` can be the launcher of WSL without a distribution.
-    let available = Command::new("bash")
+    let bash = || {
+        let mut command = Command::new("bash");
+        isolate(&mut command, &std::env::temp_dir().join("pinax-no-home"));
+        command
+    };
+    let available = bash()
         .args(["-c", "exit 0"])
         .output()
         .is_ok_and(|out| out.status.success());
@@ -187,7 +191,7 @@ fn bash_accepts_the_bash_script() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let script = help(&["completions", "bash"])?;
-    let mut bash = Command::new("bash")
+    let mut bash = bash()
         .arg("-n")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -216,10 +220,10 @@ fn help_of_report_and_the_wrapper_commands_changes_nothing() -> std::io::Result<
         "remove-wrapper",
         "wrapper-status",
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_pinax"))
+        let mut pinax = Command::new(env!("CARGO_BIN_EXE_pinax"));
+        let out = isolate(&mut pinax, &root)
             .args([command, "--help"])
             .current_dir(&root)
-            .env("HOME", &root)
             .env("XDG_STATE_HOME", root.join("state"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("LOCALAPPDATA", root.join("local"))
@@ -404,8 +408,9 @@ fn missing_as_json_follows_its_schema() -> TestResult {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     let answer: Value = serde_json::from_slice(&out.stdout)?;
-    let schema: Value =
-        serde_json::from_str(include_str!("../../../schema/refresh-missing.schema.json"))?;
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../schema/refresh-missing.schema.json"
+    ))?;
     check(&answer, &schema)?;
     assert_eq!(answer["created"][0]["repo"], "o/a");
     assert_eq!(answer["created"][0]["calls"], 6);

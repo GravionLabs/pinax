@@ -2031,9 +2031,9 @@ fn untrusted_tls_server() -> std::io::Result<(String, thread::JoinHandle<Vec<u8>
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     let invalid = |error: &dyn std::fmt::Display| std::io::Error::other(error.to_string());
-    let certificate = CertificateDer::from_pem_slice(include_bytes!("tls/untrusted.crt.pem"))
+    let certificate = CertificateDer::from_pem_slice(include_bytes!("../tls/untrusted.crt.pem"))
         .map_err(|error| invalid(&error))?;
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!("tls/untrusted.key.pem"))
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("../tls/untrusted.key.pem"))
         .map_err(|error| invalid(&error))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)

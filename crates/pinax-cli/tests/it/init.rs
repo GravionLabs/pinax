@@ -2,15 +2,14 @@
 //! fake `gh`, `claude`, `codex`, `copilot` and `opencode`, the only programs on
 //! `PATH`.
 
-mod common;
-mod fixture;
-
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use fixture::{Fixture, check};
+#[cfg(unix)]
+use crate::common::executable;
+use crate::fixture::{Fixture, check};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -106,9 +105,7 @@ impl Machine {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::write(&file, HARNESS)?;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+            executable(&file, HARNESS)?;
         }
         Ok(())
     }
