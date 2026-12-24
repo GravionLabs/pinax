@@ -631,8 +631,20 @@ fn open_uses_the_state_directory_of_the_user() -> TestResult {
         "XDG_STATE_HOME"
     };
 
-    let status = Command::new(env::current_exe()?)
-        .args(["--exact", "open_in_child_process", "--ignored"])
+    let mut child = Command::new(env::current_exe()?);
+    // The child inherits nothing that names a store or an account of the machine.
+    for (name, _) in env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if ["PINAX_", "GH_", "GITHUB_", "POIMEN_", "HERDR_"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        {
+            child.env_remove(&name);
+        }
+    }
+    let status = child
+        .args(["--exact", "store::open_in_child_process", "--ignored"])
+        .env("HOME", root.path())
         .env(variable, root.path())
         .status()?;
 

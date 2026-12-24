@@ -13,7 +13,7 @@ use std::{env, fs, process, thread};
 
 use serde_json::{Value, json};
 
-use crate::common::validate;
+use crate::common::{isolate, validate};
 
 pub const TOKEN: &str = "fake-token";
 const TIME: &str = "2026-12-01T00:00:00Z";
@@ -543,28 +543,7 @@ impl Fixture {
     /// the machine that could reach another store, account or repository.
     pub fn command(&self, program: &str) -> Command {
         let mut command = Command::new(program);
-        command.current_dir(self.root.join("work"));
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            command.env_remove(name);
-        }
-        for name in [
-            "HOME",
-            "XDG_STATE_HOME",
-            "XDG_CONFIG_HOME",
-            "LOCALAPPDATA",
-            "APPDATA",
-        ] {
-            command.env(name, &self.root);
-        }
+        isolate(&mut command, &self.root).current_dir(self.root.join("work"));
         command
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GH_TOKEN", TOKEN)

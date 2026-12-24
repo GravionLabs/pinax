@@ -1,14 +1,11 @@
 //! `refresh`, `status` and the queries of the binary against a local fake server.
 
-mod common;
-mod fixture;
-
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use fixture::{Fixture, TOKEN, check};
+use crate::fixture::{Fixture, TOKEN, check};
 use pinax::Mirror;
 use serde_json::{Value, json};
 
@@ -371,7 +368,7 @@ fn config_takes_true_or_false_for_the_project_status() -> TestResult {
     let fixture = Fixture::new()?;
     let set = |value: &str| -> Result<Value, Box<dyn Error>> {
         let text = fixture.text(&["config", "set", "project-status", value, "--json"])?;
-        let schema = include_str!("../../../schema/config.schema.json");
+        let schema = include_str!("../../../../schema/config.schema.json");
         let answer: Value = serde_json::from_str(&text)?;
         check(&answer, &serde_json::from_str(schema)?)?;
         Ok(answer["settings"][0].clone())
@@ -476,7 +473,7 @@ fn config_keeps_the_rest_of_the_file_around_the_lists_of_ready() -> TestResult {
     let config = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
         let text = fixture.text(&[&["config"], args, &["--json"]].concat())?;
         let answer: Value = serde_json::from_str(&text)?;
-        let schema = include_str!("../../../schema/config.schema.json");
+        let schema = include_str!("../../../../schema/config.schema.json");
         check(&answer, &serde_json::from_str(schema)?)?;
         Ok(answer["settings"].clone())
     };
