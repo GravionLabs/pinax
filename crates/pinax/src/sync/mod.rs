@@ -280,6 +280,15 @@ pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> 
     })
 }
 
+/// `cache-size` of the configuration file of `environment`, in MiB; `None`
+/// without a file or without the setting.
+pub(crate) fn configured_cache_size(environment: &dyn Environment) -> Result<Option<u64>> {
+    Ok(match configured(environment, &Key::CacheSize)? {
+        Some(Setting::Mebibytes(size)) => Some(size),
+        _ => None,
+    })
+}
+
 /// `project-status` of the configuration file of `environment`: whether a
 /// refresh reads the Project Status of issues. True without a file or without
 /// the setting.

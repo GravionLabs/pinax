@@ -953,7 +953,7 @@ fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>) -> Reaso
 /// real `gh`, so the wrapper does not run itself.
 struct Through<'a> {
     environment: &'a dyn Environment,
-    gh: &'a Gh,
+    gh: &'a Gh<'a>,
 }
 
 impl Environment for Through<'_> {

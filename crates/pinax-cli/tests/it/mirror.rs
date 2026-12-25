@@ -418,6 +418,39 @@ fn config_takes_true_or_false_for_the_project_status() -> TestResult {
 }
 
 #[test]
+fn config_takes_a_whole_number_of_mib_for_the_cache_size() -> TestResult {
+    let fixture = Fixture::new()?;
+    let config = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let text = fixture.text(&[&["config"], args, &["--json"]].concat())?;
+        let answer: Value = serde_json::from_str(&text)?;
+        let schema = include_str!("../../../../schema/config.schema.json");
+        check(&answer, &serde_json::from_str(schema)?)?;
+        Ok(answer["settings"].clone())
+    };
+    let set = json!([{ "key": "cache-size", "value": 1 }]);
+
+    assert_eq!(config(&["set", "cache-size", "1"])?, set);
+    assert_eq!(config(&["get", "cache-size"])?, set);
+    assert_eq!(config(&["list"])?, set);
+    for value in ["0", "1.5", "big", ""] {
+        let out = fixture.pinax(&["config", "set", "cache-size", value])?;
+        assert_eq!(out.status.code(), Some(1), "{value:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("invalid value for cache-size: expected a whole number of MiB from 1 up"),
+            "{value:?}"
+        );
+    }
+    assert_eq!(fixture.text(&["config", "list"])?, "cache-size = 1\n");
+    assert_eq!(
+        config(&["unset", "cache-size"])?,
+        json!([{ "key": "cache-size", "value": null }])
+    );
+    assert_eq!(fixture.text(&["config", "list"])?, "");
+    Ok(())
+}
+
+#[test]
 fn ready_lists_the_kinds_of_the_settings() -> TestResult {
     let fixture = Fixture::new()?;
     // 2 is a PBI below the Feature 1, 3 is blocked by 2.

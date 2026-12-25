@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use pinax::Mirror;
 
@@ -174,9 +175,43 @@ impl Sandbox {
             .unwrap_or_default()
     }
 
+    /// The files of the cache but the marker of its pruning.
     fn cache_files(&self) -> Vec<PathBuf> {
-        fs::read_dir(self.root.join("state").join("gh-cache"))
-            .map_or_default(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        fs::read_dir(self.cache()).map_or_default(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|file| !file.ends_with(".pruned"))
+                .collect()
+        })
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.root.join("state").join("gh-cache")
+    }
+
+    /// A file of the cache of `size` bytes, last used `age` ago.
+    fn cached(&self, name: &str, size: u64, age: Duration) -> std::io::Result<PathBuf> {
+        fs::create_dir_all(self.cache())?;
+        let path = self.cache().join(name);
+        let file = File::create(&path)?;
+        file.set_len(size)?;
+        file.set_modified(SystemTime::now() - age)?;
+        Ok(path)
+    }
+
+    /// Makes the last pruning `age` old.
+    fn pruned(&self, age: Duration) -> std::io::Result<()> {
+        File::options()
+            .write(true)
+            .open(self.cache().join(".pruned"))?
+            .set_modified(SystemTime::now() - age)
+    }
+
+    /// A read that stores a new entry or a new answer.
+    fn store_again(&self, etag: &str) -> std::io::Result<Output> {
+        self.upstream("repos/o/r/milestones", etag, "[]");
+        self.gh(&["api", "repos/o/r/milestones"], &[])
     }
 }
 
@@ -443,6 +478,86 @@ fn the_cache_can_be_turned_off_and_an_http_error_is_that_of_gh() -> Outcome {
         ["api", "repos/o/r/missing"]
     );
     assert_eq!(sandbox.outcome(), "pass");
+    Ok(())
+}
+
+const DAY: Duration = Duration::from_hours(24);
+const MIB: u64 = 1024 * 1024;
+
+#[test]
+fn a_store_prunes_at_most_once_a_minute() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.store_again("W/\"e1\"")?;
+    let old = sandbox.cached("old.cache", 1, 8 * DAY)?;
+
+    sandbox.store_again("W/\"e2\"")?;
+    assert!(old.exists(), "pruned a second time within the minute");
+
+    sandbox.pruned(Duration::from_secs(61))?;
+    sandbox.store_again("W/\"e3\"")?;
+    assert!(!old.exists(), "not pruned after a minute");
+
+    // The marker says when, and no pruning removes it, however old.
+    let old = sandbox.cached("old.cache", 1, 8 * DAY)?;
+    sandbox.pruned(30 * DAY)?;
+    sandbox.store_again("W/\"e4\"")?;
+    assert!(!old.exists());
+    let marked = fs::metadata(sandbox.cache().join(".pruned"))?.modified()?;
+    assert!(marked.elapsed()? < Duration::from_secs(60));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = fs::metadata(sandbox.cache().join(".pruned"))?;
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_cache_holds_256_mib_without_a_setting() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let older = sandbox.cached("older.cache", 100 * MIB, 2 * DAY)?;
+    let newer = sandbox.cached("newer.cache", 200 * MIB, DAY)?;
+
+    sandbox.store_again("W/\"e1\"")?;
+
+    assert!(!older.exists(), "above the limit");
+    assert!(newer.exists(), "below the limit");
+    Ok(())
+}
+
+#[test]
+fn cache_size_sets_the_limit_of_the_cache() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let set = sandbox
+        .command(PINAX)
+        .args(["config", "set", "cache-size", "1"])
+        .output()?;
+    assert_eq!(set.status.code(), Some(0), "{set:?}");
+    let older = sandbox.cached("older.cache", MIB / 2 + 1, 2 * DAY)?;
+    let newer = sandbox.cached("newer.cache", MIB / 2, DAY)?;
+
+    sandbox.store_again("W/\"e1\"")?;
+
+    assert!(!older.exists(), "the least recently used goes first");
+    assert!(newer.exists());
+    assert_eq!(sandbox.cache_files().len(), 2, "with the new entry");
+    Ok(())
+}
+
+#[test]
+fn an_invalid_cache_size_leaves_the_call_and_the_default_limit() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    // Where the configuration file is, on Windows too.
+    let directory = sandbox.root.join("pinax");
+    fs::create_dir_all(&directory)?;
+    fs::write(directory.join("config.toml"), "cache-size = 0\n")?;
+    let entry = sandbox.cached("kept.cache", 100 * MIB, DAY)?;
+
+    let output = sandbox.store_again("W/\"e1\"")?;
+
+    assert_eq!(printed(&output), ok("[]"));
+    assert!(entry.exists());
     Ok(())
 }
 

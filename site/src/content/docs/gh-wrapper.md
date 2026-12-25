@@ -134,7 +134,13 @@ A call is cached when it is `gh api <route>` with `GET`, with at most the flags 
 
 `GITHUB_QUOTA_CACHE=off` turns the cache off.
 
-The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token. An entry goes on a later store when it was unused for 7 days or the cache is larger than 64 MiB.
+The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token. A later store removes an entry that was unused for 7 days, and the least recently used ones while the cache is larger than 256 MiB. The setting [`cache-size`](/configuration#configuration-file) changes that limit:
+
+```sh
+pinax config set cache-size 1024   # in MiB
+```
+
+A store prunes at most once a minute per cache directory (the file `.pruned` in it holds the time), so between two prunings the cache may be above its limit by what was stored in that minute. With a configuration file that cannot be read or an invalid `cache-size`, the limit is 256 MiB.
 
 ## Conditional reads of the caller
 
