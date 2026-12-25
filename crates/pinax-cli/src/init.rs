@@ -151,8 +151,8 @@ impl fmt::Display for Done {
 pub(crate) fn run(options: &Options) -> Result<Done, Failure> {
     let repository = &options.repository;
     // Forced: it is also the check of the access.
-    let sync = refresh(
-        &mut open(Some(repository))?,
+    let (_, sync) = refresh(
+        open(Some(repository))?,
         &RefreshOptions {
             account: options.account.clone(),
             force: true,

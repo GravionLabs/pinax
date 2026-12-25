@@ -1853,3 +1853,243 @@ fn graph_without_a_dependency_prints_nothing_and_has_no_json() -> TestResult {
     assert_eq!(out.status.code(), Some(2));
     Ok(())
 }
+
+/// The database file of the store of `o/<name>`.
+fn database(fixture: &Fixture, name: &str) -> PathBuf {
+    // Part by part: `status` prints it with the separator of the system.
+    fixture
+        .root
+        .join("pinax")
+        .join("github.com")
+        .join("o")
+        .join(name)
+        .join("store.db")
+}
+
+/// A store of `o/<name>` that no refresh filled, as an older pinax left it.
+fn empty_store(fixture: &Fixture, name: &str) -> TestResult {
+    Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", name)?;
+    Ok(())
+}
+
+/// The stderr of a command that fails with exit code 1.
+fn failure(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let status = fixture.json("status", &["status"])?;
+    let text = fixture.text(&["status", "--repo", "O/R"])?;
+
+    assert!(!fixture.root.join("pinax").exists(), "status created files");
+    let store = database(&fixture, "r");
+    assert_eq!(
+        status,
+        json!({
+            "repository": "github.com/o/r",
+            "store": store,
+            "last_refresh": null,
+            "age_seconds": null,
+            "last_full_resync": null,
+            "last_cost": null,
+            "project_scope_missing": false,
+            "rate_limited_until": null,
+        })
+    );
+    assert!(text.contains("never"), "{text}");
+    // The same text as of a new store.
+    empty_store(&fixture, "r")?;
+    assert_eq!(fixture.text(&["status", "--repo", "o/r"])?, text);
+    Ok(())
+}
+
+#[test]
+fn a_first_refresh_that_fails_leaves_no_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let commands: [&[&str]; 3] = [&["list"], &["refresh"], &["graph"]];
+    let check = |variables: &[(&str, &str)], reason: &str| -> TestResult {
+        for args in commands {
+            let out = fixture
+                .command(env!("CARGO_BIN_EXE_pinax"))
+                .args(args)
+                .args(["--repo", "o/r"])
+                .envs(variables.iter().copied())
+                .output()?;
+            let error = failure(&out);
+            assert!(error.contains(reason), "{args:?} {error}");
+            assert_eq!(error.lines().count(), 1, "{error}");
+            assert!(
+                !fixture.root.join("pinax/github.com/o/r").exists(),
+                "{args:?} {reason:?} {error} {:?}",
+                fs::read_dir(fixture.root.join("pinax/github.com/o/r")).map(|entries| entries
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect::<Vec<_>>())
+            );
+        }
+        Ok(())
+    };
+
+    // No token: none in the environment, and no `gh` to ask.
+    check(&[("GH_TOKEN", ""), ("PATH", "")], "token")?;
+    check(&[("GH_TOKEN", "other")], "401")?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+    check(&[], "404")?;
+    fs::remove_file(fixture.root.join("broken"))?;
+    fs::write(fixture.root.join("unreachable"), "")?;
+    check(&[], "")?;
+    Ok(())
+}
+
+#[test]
+fn an_empty_store_is_removed_by_the_next_command_that_does_not_fill_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+    for args in [&["status"][..], &["list"], &["refresh"]] {
+        empty_store(&fixture, "r")?;
+
+        fixture.pinax(&[args, &["--repo", "o/r"]].concat())?;
+
+        assert!(
+            !fixture.root.join("pinax/github.com/o/r").exists(),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_filled_store_stays_when_its_refresh_fails() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+
+    failure(&fixture.pinax(&["refresh", "--repo", "o/r"])?);
+    failure(&fixture.pinax(&["list", "--repo", "o/r", "--max-age", "0"])?);
+    let status = fixture.json("status", &["status"])?;
+
+    assert!(status["last_refresh"].is_string());
+    assert!(database(&fixture, "r").is_file());
+    Ok(())
+}
+
+#[test]
+fn a_first_refresh_of_another_process_is_not_disturbed() -> TestResult {
+    let fixture = Fixture::new()?;
+    empty_store(&fixture, "r")?;
+    // As the process that refreshes holds it.
+    let lock = fs::File::create(database(&fixture, "r").with_file_name("refresh.lock"))?;
+    lock.try_lock()?;
+
+    fixture.json("status", &["status"])?;
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["list", "--repo", "o/r"])
+        .env("GH_TOKEN", "other")
+        .env("PINAX_TEST_REFRESH_WAIT_MS", "0")
+        .output()?;
+
+    assert!(failure(&out).contains("401"));
+    assert!(database(&fixture, "r").is_file());
+    lock.unlock()?;
+    fixture.json("status", &["status"])?;
+    assert!(!database(&fixture, "r").exists());
+    Ok(())
+}
+
+#[test]
+fn an_owner_query_leaves_out_a_store_that_was_never_refreshed() -> TestResult {
+    let fixture = Fixture::new()?;
+    empty_store(&fixture, "empty")?;
+    let alone = fixture.pinax(&["blocked", "--owner", "o", "--json"])?;
+    assert_eq!(
+        failure(&alone),
+        "pinax: no mirrored repository of github.com/o: refresh one with --repo\n"
+    );
+    assert_eq!(fixture.requests().len(), 0, "no first sync of it");
+
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let out = fixture.pinax(&["blocked", "--owner", "o", "--json"])?;
+
+    assert_eq!(out.status.code(), Some(0));
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(answer["failed"], json!([]));
+    assert!(answer["as_of"].is_string());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("o/empty"));
+    Ok(())
+}
+
+/// Unix only: a directory that cannot be written cannot be removed from.
+#[cfg(unix)]
+#[test]
+fn a_store_that_cannot_be_removed_is_one_line_and_the_same_exit_code() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new()?;
+    empty_store(&fixture, "r")?;
+    let owner = fixture.root.join("pinax/github.com/o");
+    fs::set_permissions(&owner, fs::Permissions::from_mode(0o500))?;
+
+    let out = fixture.pinax(&["status", "--repo", "o/r"]);
+    fs::set_permissions(&owner, fs::Permissions::from_mode(0o700))?;
+    let out = out?;
+
+    assert_eq!(out.status.code(), Some(0));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.starts_with("pinax: o/r: cannot remove the empty store: "),
+        "{error}"
+    );
+    assert_eq!(error.lines().count(), 1, "{error}");
+    Ok(())
+}
+
+#[test]
+fn during_the_wait_of_a_rate_limit_nothing_asks_github() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let status = fixture.json("status", &["status"])?;
+    assert_eq!(status["rate_limited_until"], Value::Null);
+    fs::write(fixture.root.join("broken"), "r 429 retry-after: 120\n")?;
+    stale_json(
+        &aged(&fixture, &["ready", "--json"])?,
+        "ready",
+        "answered 429",
+    )?;
+    // GitHub would answer again.
+    fs::remove_file(fixture.root.join("broken"))?;
+    let requests = fixture.requests();
+
+    let status = fixture.json("status", &["status"])?;
+    let until = status["rate_limited_until"].as_str().ok_or("no time")?;
+    let text = fixture.text(&["status", "--repo", "o/r"])?;
+    assert!(
+        text.contains(&format!("rate limit: no refresh before {until}\n")),
+        "{text}"
+    );
+    // Also of a repository without a copy.
+    let other = fixture.text(&["status", "--repo", "o/other"])?;
+    assert!(other.contains(until), "{other}");
+
+    let reason = format!("rate limit: no request before {until}");
+    stale_json(&aged(&fixture, &["ready", "--json"])?, "ready", &reason)?;
+    for args in [
+        &["refresh", "--repo", "o/r"][..],
+        &["refresh", "--full", "--repo", "o/r"],
+        &["list", "--repo", "o/other"],
+        &["refresh", "--repo", "o/other"],
+    ] {
+        let out = fixture.pinax(args)?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+        assert!(said.contains(&reason), "{args:?}: {said}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert!(!fixture.root.join("pinax/github.com/o/other").exists());
+    assert_eq!(fixture.requests(), requests);
+    Ok(())
+}

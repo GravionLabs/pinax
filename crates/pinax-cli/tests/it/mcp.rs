@@ -1,6 +1,7 @@
 //! `pinax mcp` over stdio against a local fake server.
 
 use std::error::Error;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
@@ -711,6 +712,31 @@ fn ready_answers_from_the_copy_with_stale_when_github_cannot_be_reached() -> Tes
 }
 
 #[test]
+fn during_the_wait_of_a_rate_limit_the_tools_ask_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    server.call("ready", &json!({}))?;
+    std::fs::write(fixture.root.join("broken"), "r 429 retry-after: 120\n")?;
+    let refused = server.call("refresh", &json!({}))?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    std::fs::remove_file(fixture.root.join("broken"))?;
+    std::fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let requests = fixture.requests();
+
+    let status = server.call("status", &json!({}))?["structuredContent"].clone();
+    let until = status["rate_limited_until"].as_str().ok_or("no time")?;
+    let ready = server.call("ready", &json!({}))?;
+    assert_eq!(ready["structuredContent"]["stale"], true, "{ready}");
+    let refreshed = server.call("refresh", &json!({}))?;
+    assert_eq!(refreshed["isError"], true, "{refreshed}");
+    let text = refreshed["content"][0]["text"].as_str().ok_or("no text")?;
+    assert!(text.contains(until), "{text}");
+    assert_eq!(fixture.requests(), requests);
+    Ok(())
+}
+
+#[test]
 fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture
@@ -731,6 +757,27 @@ fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
     let status = server.call("status", &json!({}))?;
     assert_eq!(status["structuredContent"]["repository"], "github.com/o/r");
     assert_eq!(status["structuredContent"]["as_of"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn status_and_a_failed_first_refresh_leave_no_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let status = server.call("status", &json!({}))?;
+    assert_eq!(status["structuredContent"]["last_refresh"], Value::Null);
+    assert!(!fixture.root.join("pinax").exists());
+
+    for tool in ["list", "refresh"] {
+        let answer = server.call(tool, &json!({}))?;
+        assert_eq!(answer["isError"], true, "{tool}: {answer}");
+        assert!(
+            !fixture.root.join("pinax/github.com/o/r").exists(),
+            "{tool}"
+        );
+    }
     Ok(())
 }
 

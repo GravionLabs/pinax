@@ -9,6 +9,8 @@ GitHub is the only source of truth; pinax never writes through its copy. There i
 
 A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is: it reads the marked issues and pull requests, or everything when the whole repository is marked. A marked number the copy does not know is asked for as an issue and as a pull request.
 
+The [`gh` wrapper](/gh-wrapper) refreshes in the same way, with one exception: for `gh issue view` of an issue an old copy holds and has no stale mark for, it [reads that issue alone](/gh-wrapper#an-old-copy-one-read-of-the-issue) through its `ETag` cache. Such a read is not a refresh: the copy and its age stay as they are, and it is in the call log, not in the refresh log.
+
 `pinax refresh` always asks GitHub, and fails when GitHub does.
 
 When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
@@ -27,15 +29,40 @@ Such an answer is always marked. The JSON has `"stale": true` beside `as_of` (th
 pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
 ```
 
-The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
+The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again, after a rate-limit answer only once [the wait](#after-a-rate-limit-answer) is over. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
 
 Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+
+## After a rate-limit answer
+
+A refresh remembers the time GitHub named, per host and token, and no refresh of any repository of that host with that token sends a request before it. A rate-limit answer is:
+
+- HTTP 429,
+- HTTP 403 with `retry-after`, with `x-ratelimit-remaining: 0` or with a message that names the rate limit,
+- a GraphQL `RATE_LIMITED` or `RATE_LIMIT`.
+
+The time is that of `retry-after`, else that of `x-ratelimit-reset` when `x-ratelimit-remaining` is `0`; an answer that names neither means 60 seconds. When several parallel requests of one refresh are refused, the latest time counts, and the refresh sends no further request after the first refusal. A wait is at most one hour from the answer. A 403 without a sign of a rate limit starts no wait.
+
+Until then:
+
+- a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr names the time,
+- `pinax refresh` (also `--full` and `--missing`) and a first query without a copy fail and name the time,
+- the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
+- [`pinax status`](/commands#refresh-and-status) shows the time.
+
+The first query after that time refreshes again, and a successful refresh removes the record. Another token of the host, and the same token on another host, are not held back. Where the record is: [Where the data is](/configuration#where-the-data-is).
 
 ## What a refresh reads
 
 The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL.
 
 The four lists are asked for at the same time; the further pages of one list follow each other, and the GraphQL queries come after the lists. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others, and its cost has all of them.
+
+### When the watermark moves
+
+The changed issues and the changed comments are asked for with `since=<watermark>`, and each list has a watermark of its own. It stays where it is while the list is one page (up to 100 entries), so that the next refresh asks the same URL with its `ETag` and pays nothing when nothing changed. An issue or pull request the list names again with the `updatedAt` of the copy is not fetched again, and a comment listed again replaces its copy. When GraphQL does not know a listed number yet, or answers with an older state than the list had, the `ETag` of the issue list is not kept, so that the next refresh gets the list again and reads it.
+
+The watermark moves to the newest `updated_at` of the list when the answer has a second page, and every [full resync](#full-resync) sets it anew.
 
 ## Pull requests
 

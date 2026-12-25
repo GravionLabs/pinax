@@ -2,7 +2,7 @@
 //! read live from the REST API through the `ETag` cache. The copy keeps a
 //! deleted comment until the next full resync and lacks values `gh` prints.
 //! GitHub confirms every answer, and unchanged comments cost no quota. Further
-//! fields come from the mirror.
+//! fields come from the mirror, which may confirm them with one more read.
 //!
 //! As in the mirror, only output that is exactly that of `gh` is printed.
 //! Anything else gives no answer, and the caller runs the real `gh`.
@@ -12,7 +12,7 @@ use std::ffi::OsString;
 
 use serde_json::Value;
 
-use super::mirror::{self, Target, join, object, parse_issue, string};
+use super::mirror::{self, Reason, Target, join, object, parse_issue, string};
 use super::pull::is_name;
 use super::{Gh, cache, stale};
 use crate::sync::Environment;
@@ -21,11 +21,13 @@ pub(super) const COMMENTS: &str = "comments";
 /// The most comments one page has. A full page may have a second one.
 const PAGE: usize = 100;
 
-/// What the call prints, from revalidated or new REST answers.
+/// What the call prints, from revalidated or new REST answers. `unconfirmed`
+/// is set when the read of the further fields gives the reason for `None`.
 pub(super) fn answer(
     gh: &Gh,
     args: &[OsString],
     environment: &dyn Environment,
+    unconfirmed: &mut Option<Reason>,
 ) -> Option<cache::Answer> {
     cache::may_answer().ok()?;
     let mut args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
@@ -59,11 +61,19 @@ pub(super) fn answer(
         .filter(|field| *field != COMMENTS)
         .collect();
     // Before the comments: without a copy nothing is read.
-    let mut members = if further.is_empty() {
-        BTreeMap::new()
+    let (mut members, confirmed) = if further.is_empty() {
+        (BTreeMap::new(), None)
     } else {
         let repository = (host.as_str(), owner.as_str(), repo.as_str());
-        mirror::issue_members(gh, environment, repository, number, &further).ok()?
+        match mirror::issue_members(gh, environment, repository, number, &further) {
+            Ok(found) => found,
+            Err(reason) => {
+                if matches!(reason, Reason::Changed | Reason::Read) {
+                    *unconfirmed = Some(reason);
+                }
+                return None;
+            }
+        }
     };
 
     let route = format!("repos/{owner}/{repo}/issues/{number}/comments?per_page={PAGE}");
@@ -108,6 +118,10 @@ pub(super) fn answer(
         .map(|comment| comment.json(viewer.as_deref()))
         .collect();
     members.insert(COMMENTS, format!("[{}]", objects.join(",")));
+    if let Some(confirmed) = confirmed {
+        read.hit &= confirmed.hit;
+        read.stderr.extend(confirmed.stderr);
+    }
     let json = join(&members) + "\n";
     read.stdout = match jq {
         Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes())?,

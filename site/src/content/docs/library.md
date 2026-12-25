@@ -3,11 +3,22 @@ title: Rust library
 description: Embed the mirror in another tool.
 ---
 
-The CLI is a thin shell over the library `pinax`, which other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
+The CLI is a thin shell over the library `pinax`, which other tools embed.
 
 ```sh
 cargo add pinax --git https://github.com/GravionLabs/pinax
 ```
+
+## What pinax is and is not
+
+pinax is a read copy of the issues of GitHub repositories, with a [`gh` wrapper](/gh-wrapper), for one machine. It is no service: nothing runs while nobody asks. It is no dispatcher: it hands out no work and starts no agent.
+
+Two projects use it:
+
+- [poimen](https://github.com/GravionLabs/poimen) embeds the library, at a pinned version.
+- [partition](https://github.com/GravionLabs/partition) can run the `pinax` CLI as its reader of candidate issues, with a [state directory](/configuration#where-the-data-is) of its own.
+
+A second state directory on a machine means a second copy of a repository, with its own refreshes.
 
 ## Example
 
@@ -33,7 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Mirror
 
-`Mirror` is the local copy of one repository. `Mirror::open` uses the [state directory](/configuration#where-the-data-is) of the user, `Mirror::open_in` a directory you choose.
+`Mirror` is the local copy of one repository. `Mirror::open` uses the [state directory](/configuration#where-the-data-is) of the user, `Mirror::open_in` a directory you choose. Both create the store when there is none; `Mirror::existing` and `Mirror::existing_in` give `None` then and create nothing.
+
+A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirror::discard_unfilled` removes such a store, for example after a first refresh that failed, but leaves it while a refresh holds its `refresh.lock`. A `refresh` of a store removed that way creates it again, or fails when it is removed while the refresh runs. `Status::without_store` is the status of a repository without a store.
 
 | Method | Answer |
 | --- | --- |
@@ -45,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
 | `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
-| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). |
+| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). Its `rate_limited_until` is `None` until `Status::read_rate_limit_in(environment, account)` looks for [a wait](/refresh#after-a-rate-limit-answer). |
 | `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `repository` | The `RepositoryInfo` of the last full resync: node id, name, `name_with_owner`, URL, owner and default branch, in the case GitHub writes them. `None` before the first one. `default_branch` is `None` without a branch or when the token could not read it. |
@@ -145,6 +158,8 @@ The store keeps the index in step with every write and fills it when a store of 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
 
 `Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too. When it fails, `pinax::sync::Error::is_outage` tells whether GitHub could not answer (no connection, a server error or a spent quota); the copy is unchanged and can still be asked.
+
+After [a rate-limit answer](/refresh#after-a-rate-limit-answer) every refresh with that token, of any repository of the host and also `Mirror::refresh`, sends no request before the named time and fails with `Error::Transport`, whose reason names the time. The record is below the root of the store (`rate-limit/`), so mirrors opened with `Mirror::open_in` in one directory share it.
 
 ## Token and environment
 

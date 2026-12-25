@@ -985,7 +985,7 @@ fn mark(host: &str, owner: &str, repo: &str, numbers: Option<&BTreeSet<u64>>) ->
 }
 
 /// Not on stderr: the output of the call stays that of `gh`.
-fn report(message: &str) {
+pub(super) fn report(message: &str) {
     let Some(directory) = log::directory() else {
         return;
     };

@@ -1,7 +1,7 @@
 //! `Mirror::refresh` against a local fake server.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -141,12 +141,21 @@ struct Data {
     issues: BTreeMap<u64, FakeIssue>,
     /// Numbered apart from the issues, as on GitHub.
     pull_requests: BTreeMap<u64, FakePullRequest>,
+    /// Older states that the queries by number answer with, although the lists
+    /// have the newer ones.
+    issues_behind: BTreeMap<u64, FakeIssue>,
+    pull_requests_behind: BTreeMap<u64, FakePullRequest>,
+    /// Numbers that the queries by number do not know, although the lists have
+    /// them.
+    unknown: BTreeSet<u64>,
     /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
     /// By id, which also gives the order of creation.
     comments: BTreeMap<u64, FakeComment>,
     comments_per_page: usize,
+    /// Of the list of changed issues.
+    issues_per_page: usize,
     /// By the route of the list.
     poll_intervals: BTreeMap<&'static str, u64>,
     /// Replaces the `Link` header of the list with this route.
@@ -173,6 +182,32 @@ struct Data {
     projects_refused: Option<Refusal>,
     /// How long every answer takes.
     delay: Duration,
+    /// The first one whose text is in the path of a request refuses it.
+    refusals: Vec<Refused>,
+    /// A list that answers this much later.
+    slow: Option<(&'static str, Duration)>,
+}
+
+/// A refusal: of the requests with `path` in their path, with this status, these
+/// header lines and `message`. With the status `200` it is a GraphQL answer
+/// whose error has the type `message`.
+#[derive(Clone)]
+struct Refused {
+    path: &'static str,
+    status: u16,
+    headers: String,
+    message: &'static str,
+}
+
+impl Refused {
+    fn new(path: &'static str, status: u16, headers: &str, message: &'static str) -> Self {
+        Self {
+            path,
+            status,
+            headers: headers.to_owned(),
+            message,
+        }
+    }
 }
 
 /// The lists an incremental refresh asks for, by their route.
@@ -264,6 +299,7 @@ impl FakeGitHub {
             token: token.to_owned(),
             events_per_page: 100,
             comments_per_page: 100,
+            issues_per_page: 100,
             ..Data::default()
         }));
         let (base, shared) = (url.clone(), Arc::clone(&data));
@@ -306,15 +342,7 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         words.next().unwrap_or_default(),
         words.next().unwrap_or_default(),
     );
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
-        let Some((name, value)) = header.trim_end().split_once(": ") else {
-            break;
-        };
-        headers.insert(name.to_ascii_lowercase(), value.to_owned());
-    }
+    let headers = read_headers(&mut reader)?;
     let length = headers
         .get("content-length")
         .and_then(|length| length.parse().ok())
@@ -333,7 +361,10 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     let if_none_match = headers.get("if-none-match").cloned();
     let access = authorization == format!("Bearer {}", data.token);
     let mut extra = String::new();
-    let (mut status, mut answer) = if method == "POST" {
+    let (mut status, mut answer) = if let Some(refused) = refusal(&data, &path) {
+        extra = refused.0;
+        (refused.1, refused.2)
+    } else if method == "POST" {
         (200, graphql(&data, access, &body).to_string())
     } else if !access {
         (404, json!({ "message": "Not Found" }).to_string())
@@ -348,12 +379,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         }
         (200, items.to_string())
     } else if path.contains("/issues/comments") {
-        let (items, next) = comments(&data, &path);
-        if let Some(page) = next {
-            let first = path.split("&page=").next().unwrap_or_default();
-            extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
-        }
-        (200, items.to_string())
+        let (body, header) = paged(base, &path, comments(&data, &path));
+        extra = header;
+        (200, body)
     } else if path.contains("/milestones?") {
         let page: usize = path
             .split_once("&page=")
@@ -364,7 +392,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     } else if !path.contains('?') {
         single(&data, &path)
     } else {
-        (200, listed(&data, &path).to_string())
+        let (body, header) = paged(base, &path, listed(&data, &path));
+        extra = header;
+        (200, body)
     };
     if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
         extra = format!("Link: {link}\r\n");
@@ -391,7 +421,8 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let (Some(pace), Some(list)) = (&pacing, list) {
         pace.answered(list, &mut data);
     }
-    let delay = data.delay;
+    let slow = data.slow.filter(|slow| Some(slow.0) == list);
+    let delay = data.delay + slow.map_or(Duration::ZERO, |slow| slow.1);
     drop(data);
     thread::sleep(delay);
     let length = answer.len();
@@ -399,6 +430,41 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
+}
+
+/// The headers of a request, by their name in lower case.
+fn read_headers(reader: &mut impl BufRead) -> std::io::Result<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let Some((name, value)) = header.trim_end().split_once(": ") else {
+            return Ok(headers);
+        };
+        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+}
+
+/// The header lines, status and body of the refusal of `path`, when
+/// [`Data::refusals`] has one.
+fn refusal(data: &Data, path: &str) -> Option<(String, u16, String)> {
+    let refused = data
+        .refusals
+        .iter()
+        .find(|refused| path.contains(refused.path))?;
+    let answer = if refused.status == 200 {
+        json!({ "errors": [{ "type": refused.message, "message": "the quota is spent" }] })
+    } else {
+        json!({ "message": refused.message })
+    };
+    Some((refused.headers.clone(), refused.status, answer.to_string()))
+}
+
+/// The body of one page of a list, and its `Link` header when `next` names one.
+fn paged(base: &str, path: &str, (items, next): (Value, Option<usize>)) -> (String, String) {
+    let first = path.split("&page=").next().unwrap_or_default();
+    let link = next.map(|page| format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n"));
+    (items.to_string(), link.unwrap_or_default())
 }
 
 fn checksum(text: &str) -> u64 {
@@ -444,22 +510,23 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
     (Value::Array(items), next)
 }
 
+fn parameter<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    path.split(['?', '&'])
+        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+}
+
 fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
-    let parameter = |name: &str| {
-        path.split(['?', '&'])
-            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
-    };
-    let page: usize = parameter("page")
+    let page: usize = parameter(path, "page")
         .and_then(|page| page.parse().ok())
         .unwrap_or(1);
-    let since = parameter("since").unwrap_or("");
+    let since = parameter(path, "since").unwrap_or("");
     let mut comments: Vec<_> = data
         .comments
         .iter()
         .rev()
         .filter(|(_, comment)| comment.updated_at.as_str() >= since)
         .collect();
-    if parameter("sort") == Some("updated") {
+    if parameter(path, "sort") == Some("updated") {
         comments.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
     }
     let per_page = data.comments_per_page;
@@ -490,15 +557,15 @@ fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
     (Value::Array(items), next)
 }
 
-fn listed(data: &Data, path: &str) -> Value {
-    let since = path
-        .split_once("&since=")
-        .map_or("", |(_, since)| since)
-        .to_owned();
+fn listed(data: &Data, path: &str) -> (Value, Option<usize>) {
+    let page: usize = parameter(path, "page")
+        .and_then(|page| page.parse().ok())
+        .unwrap_or(1);
+    let since = parameter(path, "since").unwrap_or("");
     let mut issues: Vec<_> = data
         .issues
         .iter()
-        .filter(|(_, issue)| issue.updated_at >= since)
+        .filter(|(_, issue)| issue.updated_at.as_str() >= since)
         .collect();
     issues.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
     let mut items: Vec<_> = issues
@@ -514,7 +581,7 @@ fn listed(data: &Data, path: &str) -> Value {
     items.extend(
         data.pull_requests
             .iter()
-            .filter(|(_, pull_request)| pull_request.updated_at.as_str() >= since.as_str())
+            .filter(|(_, pull_request)| pull_request.updated_at.as_str() >= since)
             .map(|(number, pull_request)| {
                 let item = json!({
                     "number": number, "updated_at": pull_request.updated_at, "pull_request": {},
@@ -523,7 +590,15 @@ fn listed(data: &Data, path: &str) -> Value {
             }),
     );
     items.sort_by(|a, b| b.0.cmp(&a.0));
-    Value::Array(items.into_iter().map(|(_, item)| item).collect())
+    let per_page = data.issues_per_page;
+    let next = (page * per_page < items.len()).then_some(page + 1);
+    let items = items
+        .into_iter()
+        .skip((page - 1) * per_page)
+        .take(per_page)
+        .map(|(_, item)| item)
+        .collect();
+    (Value::Array(items), next)
 }
 
 /// One issue per page and one label per page, to exercise the pagination.
@@ -570,11 +645,17 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
             let value = if alias == 'p' {
-                let pull_request = data.pull_requests.get(&number);
-                pull_request.map(|pull_request| pull_request_node(data, number, pull_request))
+                let behind = data.pull_requests_behind.get(&number);
+                let pull_request = behind.or_else(|| data.pull_requests.get(&number));
+                pull_request
+                    .filter(|_| !data.unknown.contains(&number))
+                    .map(|pull_request| pull_request_node(data, number, pull_request))
             } else {
-                let issue = data.issues.get(&number);
-                issue.map(|issue| node(data, number, issue, query))
+                let behind = data.issues_behind.get(&number);
+                let issue = behind.or_else(|| data.issues.get(&number));
+                issue
+                    .filter(|_| !data.unknown.contains(&number))
+                    .map(|issue| node(data, number, issue, query))
             };
             if value.is_none() {
                 errors.push(json!({ "type": "NOT_FOUND", "message": "no such number" }));
@@ -1354,9 +1435,10 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         assert_eq!(issue.labels, ["c"]);
         assert_eq!(issue.blocked_by, [reference("r", 3)]);
     }
+    // One page: the watermark stays.
     assert_eq!(
         mirror.sync_state()?.since.as_deref(),
-        Some("2026-12-10T00:00:02Z")
+        Some("2026-12-01T00:00:03Z")
     );
     Ok(())
 }
@@ -2503,10 +2585,68 @@ fn a_failed_refresh_releases_the_lock_and_the_waiting_one_asks_itself() -> TestR
     Ok(())
 }
 
+/// Unix only: Windows does not remove a store that is open.
+#[cfg(unix)]
+#[test]
+fn a_refresh_of_a_removed_store_creates_it_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+    fixture.mirror()?.discard_unfilled()?;
+    assert!(!mirror.path().exists());
+
+    let refresh = mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    assert!(fixture.mirror()?.issue(1)?.is_some());
+    Ok(())
+}
+
+/// Unix only, see above.
+#[cfg(unix)]
+#[test]
+fn a_refresh_that_waited_while_the_store_was_removed_creates_it_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+    let directory = fixture.root.0.join("github.com/o/r");
+    let lock = fs::File::create(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+
+    let refresh = thread::scope(|scope| -> Result<_, Box<dyn Error + Send + Sync>> {
+        let environment = fixture.environment.clone();
+        let waiting =
+            scope.spawn(move || mirror.refresh_in(&environment, &RefreshOptions::default()));
+        // Long enough that it waits; if not, it finds the store gone before.
+        thread::sleep(Duration::from_millis(200));
+        fs::remove_dir_all(&directory)?;
+        drop(lock);
+        Ok(waiting.join().map_err(|_| "a refresh panicked")??)
+    })?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    assert!(fixture.mirror()?.issue(1)?.is_some());
+    Ok(())
+}
+
+/// Unix only, see above.
+#[cfg(unix)]
+#[test]
+fn a_store_removed_during_a_refresh_is_not_reported_as_refreshed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let directory = fixture.root.0.join("github.com/o/r");
+
+    let (refresh, removed) = refresh_during(&fixture, fixture.environment.clone(), || {
+        fs::remove_dir_all(&directory)
+    })?;
+
+    removed?;
+    assert!(refresh.is_err(), "{refresh:?}");
+    Ok(())
+}
+
 #[test]
 fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let mut fixture = Fixture::synced()?;
-    fixture.environment.refresh_wait = Duration::from_millis(200);
+    fixture.environment.refresh_wait = Duration::from_secs(2);
     let lock = fs::File::open(refresh_lock(&fixture))?;
     lock.try_lock()?;
     let started = Instant::now();
@@ -2514,7 +2654,28 @@ fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    assert!(started.elapsed() >= Duration::from_millis(200));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    // One wait, not a second one after the store is written.
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    Ok(())
+}
+
+#[test]
+fn a_first_refresh_waits_only_briefly_after_the_limit() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    fixture.environment.refresh_wait = Duration::from_secs(2);
+    fixture.mirror()?;
+    let lock = fs::File::create(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+    let started = Instant::now();
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     Ok(())
 }
 
@@ -3002,6 +3163,8 @@ fn a_blocker_that_is_forbidden_is_unknown_but_a_spent_quota_fails_the_refresh() 
 
     fixture.server.data().elsewhere_refusal =
         Some((403, "Resource protected by organization SAML enforcement."));
+    // Past the wait of a rate-limit answer that names no time.
+    fixture.environment.wait(60);
     fixture.refresh()?;
     assert_eq!(ready(&fixture)?, [0_u64; 0]);
     Ok(())
@@ -3408,5 +3571,691 @@ fn a_project_status_that_is_no_switch_is_an_error() -> TestResult {
 
     assert!(error.to_string().contains("project-status"), "{error}");
     assert!(fixture.server.take_requests().is_empty());
+    Ok(())
+}
+
+fn update_issue(data: &mut Data, number: u64, updated_at: &str) {
+    if let Some(issue) = data.issues.get_mut(&number) {
+        issue.body = format!("new {number}");
+        updated_at.clone_into(&mut issue.updated_at);
+    }
+}
+
+/// The request for the list `name` among `requests`.
+fn asked_list<'a>(requests: &'a [Request], name: &str) -> Result<&'a Request, String> {
+    requests
+        .iter()
+        .find(|request| list(&request.path) == Some(name))
+        .ok_or_else(|| format!("the {name} were not asked"))
+}
+
+/// The watermarks of the issues and of the comments.
+fn watermarks(fixture: &Fixture) -> Result<[Option<String>; 2], Box<dyn Error + Send + Sync>> {
+    let mirror = fixture.mirror()?;
+    let issues = mirror.sync_state()?.since;
+    // The comment watermark shows only in the URL the next refresh asks.
+    fixture.server.take_requests();
+    fixture.environment.wait(31);
+    let mut mirror = fixture.mirror()?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    let comments = fixture
+        .server
+        .take_requests()
+        .iter()
+        .find(|request| list(&request.path) == Some("comments"))
+        .and_then(|request| parameter(&request.path, "since").map(str::to_owned));
+    Ok([issues, comments])
+}
+
+fn times(issues: &str, comments: &str) -> [Option<String>; 2] {
+    [issues, comments].map(|time| Some(time.to_owned()))
+}
+
+/// A synced fixture with one comment, whose lists have their `ETag`s.
+fn synced_with_a_comment() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    fixture.server.data().comments.insert(1, fake_comment(1, 4));
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+#[test]
+fn after_a_change_the_next_refresh_asks_the_same_lists_for_free() -> TestResult {
+    let fixture = synced_with_a_comment()?;
+    {
+        let mut data = fixture.server.data();
+        update_issue(&mut data, 1, "2026-12-10T00:00:00Z");
+        let comment = FakeComment {
+            updated_at: "2026-12-10T00:00:00Z".to_owned(),
+            ..fake_comment(1, 5)
+        };
+        data.comments.insert(2, comment);
+    }
+
+    fixture.refresh()?;
+    let first = fixture.server.take_requests();
+    let second_refresh = fixture.refresh()?;
+    let second = fixture.server.take_requests();
+
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4", "comment 5"]);
+    for name in ["issues", "comments"] {
+        let (before, after) = (asked_list(&first, name)?, asked_list(&second, name)?);
+        assert_eq!(before.path, after.path);
+        assert!(after.if_none_match.is_some(), "{name}");
+        assert_eq!(after.status, 304, "{name}");
+        let charged = first
+            .iter()
+            .chain(&second)
+            .filter(|request| list(&request.path) == Some(name) && request.status != 304)
+            .count();
+        assert_eq!(charged, 1, "{name}");
+    }
+    assert_eq!(second_refresh.cost.graphql_points, 0);
+    Ok(())
+}
+
+#[test]
+fn a_watermark_moves_with_a_second_page_and_with_a_full_resync_only() -> TestResult {
+    let fixture = synced_with_a_comment()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues_per_page = 2;
+        data.comments_per_page = 2;
+        // Two entries each: the newest of before and one more, on one page.
+        update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+        data.comments.insert(2, fake_comment(1, 5));
+    }
+    fixture.refresh()?;
+    assert_eq!(
+        watermarks(&fixture)?,
+        times("2026-12-01T00:00:03Z", "2026-12-01T00:00:04Z")
+    );
+
+    {
+        let mut data = fixture.server.data();
+        update_issue(&mut data, 2, "2026-12-10T00:00:02Z");
+        data.comments.insert(3, fake_comment(1, 6));
+    }
+    fixture.refresh()?;
+    assert_eq!(
+        watermarks(&fixture)?,
+        times("2026-12-10T00:00:02Z", "2026-12-01T00:00:06Z")
+    );
+
+    {
+        let mut data = fixture.server.data();
+        data.issues_per_page = 100;
+        data.comments_per_page = 100;
+        update_issue(&mut data, 3, "2026-12-10T00:00:03Z");
+        data.comments.insert(4, fake_comment(1, 7));
+    }
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    fixture.mirror()?.refresh_in(&fixture.environment, &full)?;
+    assert_eq!(
+        watermarks(&fixture)?,
+        times("2026-12-10T00:00:03Z", "2026-12-01T00:00:07Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn an_issue_or_pull_request_listed_again_unchanged_is_not_queried_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+        let pull_request = fake_pull_request("2026-12-10T00:00:02Z");
+        data.pull_requests.insert(7, pull_request);
+    }
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    update_issue(&mut fixture.server.data(), 2, "2026-12-10T00:00:03Z");
+
+    fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    // The list names all three again, and only issue 2 is new to the copy.
+    assert!(
+        asked_list(&requests, "issues")?
+            .path
+            .ends_with("&since=2026-12-01T00:00:03Z")
+    );
+    assert_eq!(asked(&requests, 2), (true, false));
+    assert_eq!(asked(&requests, 1), (false, false));
+    assert_eq!(asked(&requests, 7), (false, false));
+    Ok(())
+}
+
+#[test]
+fn a_comment_listed_again_is_stored_once_and_reads_no_issue() -> TestResult {
+    let fixture = synced_with_a_comment()?;
+    fixture.server.data().comments.insert(2, fake_comment(1, 5));
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    // A deleted comment changes the list, which then has only known ones.
+    fixture.server.data().comments.remove(&2);
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    let comments = asked_list(&requests, "comments")?;
+    assert!(
+        comments.path.ends_with("&since=2026-12-01T00:00:04Z"),
+        "{}",
+        comments.path
+    );
+    assert_eq!(comments.status, 200);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(refresh.cost.graphql_points, 0);
+    // Listed by two refreshes; the deleted one stays until a full resync.
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4", "comment 5"]);
+    Ok(())
+}
+
+#[test]
+fn an_issue_changed_while_the_lists_are_read_is_read_and_then_costs_nothing() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // After the issue list has its answer, which does not have the change.
+    let order = Order::ChangeBetween("issues", "comments", |data| {
+        update_issue(data, 1, "2026-12-10T00:00:00Z");
+    });
+    fixture.server.data().pace = Some(Pace::new(order));
+    fixture.refresh()?;
+    fixture.server.data().pace = None;
+    let body = || -> Result<String, Box<dyn Error + Send + Sync>> {
+        Ok(fixture.mirror()?.issue(1)?.ok_or("no issue 1")?.body)
+    };
+    assert_eq!(body()?, "body 1");
+
+    fixture.refresh()?;
+    assert_eq!(body()?, "new 1");
+    fixture.server.take_requests();
+    fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(asked_list(&requests, "issues")?.status, 304);
+    Ok(())
+}
+
+#[test]
+fn a_listed_issue_or_pull_request_that_graphql_does_not_know_yet_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    for pull_request in [false, true] {
+        let number = if pull_request { 9 } else { 8 };
+        {
+            let mut data = fixture.server.data();
+            if pull_request {
+                let new = fake_pull_request("2026-12-10T00:00:02Z");
+                data.pull_requests.insert(number, new);
+            } else {
+                data.issues.insert(number, fake_issue(number));
+                update_issue(&mut data, number, "2026-12-10T00:00:01Z");
+            }
+            data.unknown.insert(number);
+        }
+        fixture.refresh()?;
+        fixture.server.data().unknown.clear();
+        fixture.server.take_requests();
+
+        fixture.refresh()?;
+        let caught_up = fixture.server.take_requests();
+        fixture.refresh()?;
+        let unchanged = fixture.server.take_requests();
+
+        assert_eq!(asked_list(&caught_up, "issues")?.status, 200);
+        assert_eq!(asked_list(&unchanged, "issues")?.status, 304);
+        if pull_request {
+            assert_eq!(pull_requests(&fixture)?, [(number, PullRequestState::Open)]);
+        } else {
+            assert!(fixture.mirror()?.issue(number)?.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_issue_or_pull_request_that_graphql_answers_older_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let old = fake_pull_request("2026-12-10T00:00:00Z");
+    fixture.server.data().pull_requests.insert(7, old.clone());
+    fixture.refresh()?;
+    let body = || -> Result<String, Box<dyn Error + Send + Sync>> {
+        Ok(fixture.mirror()?.issue(1)?.ok_or("no issue 1")?.body)
+    };
+    // The list has the change of one of them, GraphQL not yet.
+    for pull_request in [false, true] {
+        {
+            let mut data = fixture.server.data();
+            if pull_request {
+                let newer = FakePullRequest {
+                    state: "CLOSED",
+                    ..fake_pull_request("2026-12-10T00:00:02Z")
+                };
+                data.pull_requests.insert(7, newer);
+                data.pull_requests_behind.insert(7, old.clone());
+            } else {
+                update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+                data.issues_behind.insert(1, fake_issue(1));
+            }
+        }
+        fixture.refresh()?;
+        {
+            let mut data = fixture.server.data();
+            data.issues_behind.clear();
+            data.pull_requests_behind.clear();
+        }
+        fixture.server.take_requests();
+
+        fixture.refresh()?;
+        let caught_up = fixture.server.take_requests();
+        fixture.refresh()?;
+        let unchanged = fixture.server.take_requests();
+
+        assert_eq!(asked_list(&caught_up, "issues")?.status, 200);
+        assert_eq!(asked_list(&unchanged, "issues")?.status, 304);
+        assert_eq!(body()?, "new 1");
+        let state = if pull_request {
+            PullRequestState::Closed
+        } else {
+            PullRequestState::Open
+        };
+        assert_eq!(pull_requests(&fixture)?, [(7, state)]);
+    }
+    Ok(())
+}
+
+/// `2026-12-20T00:00:00Z`, when the clock of [`FakeEnvironment`] starts.
+const START: u64 = 499_368 * 3600;
+
+fn clock(environment: &FakeEnvironment) -> u64 {
+    let now = environment.now.get().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs())
+}
+
+/// `START + seconds`, within the first day, as pinax prints a time.
+fn printed(seconds: u64) -> String {
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    format!("2026-12-20T{hours:02}:{minutes:02}:{:02}Z", seconds % 60)
+}
+
+/// A refresh of `repo`, whatever its age.
+fn forced(
+    fixture: &Fixture,
+    environment: &FakeEnvironment,
+    repo: &str,
+) -> Result<Refresh, pinax::sync::Error> {
+    let mut mirror = Mirror::open_in(&fixture.root.0, "github.com", "o", repo)?;
+    let options = RefreshOptions {
+        force: true,
+        ..RefreshOptions::default()
+    };
+    mirror.refresh_in(environment, &options)
+}
+
+/// The names of the recorded waits of `host`, each with its token directory.
+fn records(fixture: &Fixture, host: &str) -> std::io::Result<Vec<(String, String)>> {
+    let directory = fixture.root.0.join("rate-limit").join(host);
+    let mut records = Vec::new();
+    if !directory.is_dir() {
+        return Ok(records);
+    }
+    for token in fs::read_dir(directory)? {
+        let token = token?;
+        for time in fs::read_dir(token.path())? {
+            records.push((
+                token.file_name().to_string_lossy().into_owned(),
+                time?.file_name().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    records.sort();
+    Ok(records)
+}
+
+/// Refuses as `refused` says, then expects no request until `seconds` after the
+/// answer and a full refresh from then on.
+fn waits(refused: Refused, seconds: u64) -> TestResult {
+    let fixture = Fixture::synced()?;
+    let case = format!(
+        "{} {:?} {}",
+        refused.status, refused.headers, refused.message
+    );
+    // Something to read with GraphQL.
+    update_issue(&mut fixture.server.data(), 1, "2026-12-10T00:00:01Z");
+    fixture.environment.wait(31);
+    let answered = clock(&fixture.environment) - START;
+    fixture.server.data().refusals = vec![refused];
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+    assert!(error.is_outage(), "{case}: {error}");
+    fixture.server.data().refusals.clear();
+    fixture.server.take_requests();
+
+    fixture.environment.wait(seconds - 1);
+    for repo in ["r", "other"] {
+        let error = forced(&fixture, &fixture.environment, repo)
+            .err()
+            .ok_or("no error")?;
+        assert!(error.is_outage(), "{case}: {error}");
+        let until = printed(answered + seconds);
+        assert!(error.to_string().contains(&until), "{case}: {error}");
+    }
+    assert!(fixture.server.take_requests().is_empty(), "{case}");
+
+    fixture.environment.wait(1);
+    forced(&fixture, &fixture.environment, "r")?;
+    assert!(!fixture.server.take_requests().is_empty(), "{case}");
+    assert!(records(&fixture, "github.com")?.is_empty(), "{case}");
+    Ok(())
+}
+
+#[test]
+fn no_refresh_asks_before_the_time_a_rate_limit_answer_named() -> TestResult {
+    let reset =
+        |seconds: u64| format!("x-ratelimit-remaining: 0\r\nx-ratelimit-reset: {seconds}\r\n");
+    // The answer comes 93 seconds after the start.
+    let in_ten_minutes = reset(START + 93 + 600);
+    let after = "retry-after: 120\r\n".to_owned();
+    let both = format!("{after}{in_ten_minutes}");
+    let quota = "API rate limit exceeded";
+    for (path, status, headers, message, seconds) in [
+        ("/issues/events", 403, &after, "slow down", 120),
+        ("/issues/events", 429, &after, "slow down", 120),
+        ("/issues/events", 403, &in_ten_minutes, "spent", 600),
+        ("/issues/events", 429, &in_ten_minutes, "spent", 600),
+        ("/issues/events", 403, &both, "spent", 120),
+        ("/graphql", 200, &after, "RATE_LIMITED", 120),
+        ("/graphql", 200, &in_ten_minutes, "RATE_LIMIT", 600),
+        // Without a time.
+        ("/graphql", 200, &String::new(), "RATE_LIMITED", 60),
+        ("/issues/events", 429, &String::new(), "too many", 60),
+        ("/issues/events", 403, &String::new(), quota, 60),
+        // A reset that is not the one of a spent quota.
+        (
+            "/issues/events",
+            429,
+            &format!(
+                "x-ratelimit-remaining: 5\r\nx-ratelimit-reset: {}\r\n",
+                START + 900
+            ),
+            "too many",
+            60,
+        ),
+        // At most one hour.
+        ("/issues/events", 403, &reset(START + 36_000), "spent", 3600),
+        (
+            "/issues/events",
+            429,
+            &"retry-after: 7200\r\n".to_owned(),
+            "x",
+            3600,
+        ),
+    ] {
+        waits(Refused::new(path, status, headers, message), seconds)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_blocker_starts_the_wait_too() -> TestResult {
+    let fixture = blocked_elsewhere()?;
+    fixture.refresh()?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/repos/stranger/",
+        403,
+        "retry-after: 120\r\n",
+        "slow down",
+    )];
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_403_without_a_sign_of_a_rate_limit_starts_no_wait() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/issues/events",
+        403,
+        "x-ratelimit-remaining: 4999\r\nx-ratelimit-reset: 1798000000\r\n",
+        "Resource not accessible by personal access token",
+    )];
+    assert!(fixture.refresh().is_err());
+    fixture.server.data().refusals.clear();
+
+    assert!(records(&fixture, "github.com")?.is_empty());
+    forced(&fixture, &fixture.environment, "r")?;
+    Ok(())
+}
+
+#[test]
+fn the_latest_time_of_parallel_refusals_is_kept() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    let answered = clock(&fixture.environment);
+    {
+        let mut data = fixture.server.data();
+        // All four are asked for before the first is answered.
+        data.pace = Some(Pace::new(Order::Together));
+        data.refusals = [
+            ("/issues/events", "retry-after: 100\r\n"),
+            ("/issues?", "retry-after: 300\r\n"),
+            ("/issues/comments", "retry-after: 200\r\n"),
+            ("/milestones", "retry-after: 50\r\n"),
+        ]
+        .into_iter()
+        .map(|(path, headers)| Refused::new(path, 429, headers, "too many"))
+        .collect();
+    }
+
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+
+    let times: Vec<_> = records(&fixture, "github.com")?
+        .into_iter()
+        .map(|(_, time)| time)
+        .collect();
+    assert_eq!(times, [(answered + 300).to_string()]);
+    Ok(())
+}
+
+#[test]
+fn a_refused_refresh_sends_no_further_page() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues_per_page = 1;
+        // Each is changed, so that the list has three pages.
+        for number in 1..=3 {
+            update_issue(&mut data, number, "2026-12-10T00:00:01Z");
+        }
+        data.slow = Some(("issues", Duration::from_millis(500)));
+        data.refusals = vec![Refused::new("/issues/comments", 429, "", "too many")];
+    }
+
+    assert!(fixture.refresh().is_err());
+
+    let requests = fixture.server.take_requests();
+    let pages = requests
+        .iter()
+        .filter(|request| list(&request.path) == Some("issues"));
+    assert_eq!(pages.count(), 1, "{requests:?}");
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_waited_for_a_refused_one_sends_nothing() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.delay = Duration::from_secs(1);
+        data.refusals = vec![Refused::new("/", 429, "", "too many")];
+    }
+    let root = fixture.root.0.clone();
+    let server = fixture.server.url.clone();
+    let first = thread::spawn(move || {
+        let mut environment = FakeEnvironment::new(&root, &[]).set("GH_TOKEN", "secret-token");
+        environment.servers.insert("github.com".to_owned(), server);
+        // The time of the second one.
+        environment.wait(93);
+        let options = RefreshOptions {
+            force: true,
+            ..RefreshOptions::default()
+        };
+        Mirror::open_in(&root, "github.com", "o", "r")
+            .map_err(pinax::sync::Error::from)
+            .and_then(|mut mirror| mirror.refresh_in(&environment, &options))
+            .is_err()
+    });
+    // It holds the lock while its requests wait for their answers.
+    let started = Instant::now();
+    while fixture.server.data().requests.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "no request");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    fixture.environment.wait(31);
+    let second = forced(&fixture, &fixture.environment, "r");
+
+    assert!(first.join().map_err(|_| "the first refresh panicked")?);
+    assert!(second.is_err(), "{second:?}");
+    // The four lists of the first one alone.
+    assert_eq!(fixture.server.take_requests().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn another_token_and_another_host_are_not_held_back() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    let enterprise = FakeGitHub::start("secret-token")?;
+    fixture
+        .environment
+        .servers
+        .insert("ghe.example.com".to_owned(), enterprise.url.clone());
+    let variables = &mut fixture.environment.variables;
+    variables.insert("GH_ENTERPRISE_TOKEN".to_owned(), "secret-token".to_owned());
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(fixture.refresh().is_err());
+    fixture.server.data().refusals.clear();
+    fixture.server.take_requests();
+
+    let mut mirror = Mirror::open_in(&fixture.root.0, "ghe.example.com", "o", "r")?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    assert!(!enterprise.take_requests().is_empty());
+
+    "second-token".clone_into(&mut fixture.server.data().token);
+    let variables = &mut fixture.environment.variables;
+    variables.insert("GH_TOKEN".to_owned(), "second-token".to_owned());
+    forced(&fixture, &fixture.environment, "r")?;
+    assert!(!fixture.server.take_requests().is_empty());
+    // The wait of the first token stays.
+    assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_record_is_private_holds_no_token_and_is_no_store() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(fixture.refresh().is_err());
+
+    let records = records(&fixture, "github.com")?;
+    let [(token, time)] = records.as_slice() else {
+        return Err(format!("{records:?}").into());
+    };
+    assert_eq!(token.len(), 64, "{token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    let path = fixture.root.0.join("rate-limit/github.com").join(token);
+    assert_eq!(fs::read(path.join(time))?, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| fs::metadata(path).map(|found| found.permissions().mode() & 0o777);
+        assert_eq!(mode(&path)?, 0o700);
+        assert_eq!(mode(&path.join(time))?, 0o600);
+    }
+    for (host, owner) in [("rate-limit", "github.com"), ("github.com", "rate-limit")] {
+        assert!(Mirror::all_of_in(&fixture.root.0, host, owner)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_record_of_a_wrong_clock_or_a_damaged_one_counts_as_none() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(fixture.refresh().is_err());
+    fixture.server.data().refusals.clear();
+    let [(token, time)] = &records(&fixture, "github.com")?[..] else {
+        return Err("no record".into());
+    };
+    let directory = fixture.root.0.join("rate-limit/github.com").join(token);
+
+    // Further ahead than one hour.
+    let far = clock(&fixture.environment) + 3601;
+    fs::rename(directory.join(time), directory.join(far.to_string()))?;
+    forced(&fixture, &fixture.environment, "r")?;
+    fs::remove_file(directory.join(far.to_string()))?;
+
+    fs::write(directory.join("soon"), "")?;
+    forced(&fixture, &fixture.environment, "r")?;
+
+    fs::remove_dir_all(&directory)?;
+    fs::write(&directory, "99999999999")?;
+    forced(&fixture, &fixture.environment, "r")?;
+    Ok(())
+}
+
+#[test]
+fn a_record_that_cannot_be_written_does_not_change_the_error() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fs::write(fixture.root.0.join("rate-limit"), "a file")?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+
+    assert!(
+        matches!(error, pinax::sync::Error::Http { status: 429, .. }),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_status_names_the_wait_of_the_token_a_refresh_would_use() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.environment = fixture
+        .environment
+        .account("github.com", Some("jdoe"), "other-token");
+    let read = |fixture: &Fixture, account: Option<&str>| {
+        let mut status = fixture.mirror()?.status()?;
+        status.read_rate_limit_in(&fixture.environment, account);
+        Ok::<_, pinax::Error>(status.rate_limited_until)
+    };
+    assert_eq!(read(&fixture, Some("jdoe"))?, None);
+    // No record, no question to `gh`.
+    assert!(fixture.environment.gh_calls.borrow().is_empty());
+
+    fixture.environment.wait(31);
+    let until = printed(clock(&fixture.environment) - START + 60);
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    fixture.server.take_requests();
+
+    assert_eq!(read(&fixture, None)?, Some(until));
+    assert_eq!(read(&fixture, Some("jdoe"))?, None);
+    assert_eq!(fixture.mirror()?.status()?.rate_limited_until, None);
+    assert!(fixture.server.take_requests().is_empty());
+
+    fixture.environment.wait(60);
+    assert_eq!(read(&fixture, None)?, None);
     Ok(())
 }

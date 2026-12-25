@@ -165,12 +165,12 @@ gh project delete $PROJECT --owner GravionLabs
 
 ## Open points
 
-Found while writing; each has a recommendation and is not yet decided unless it says so.
+Found while writing; each has a recommendation and is not yet decided unless it says that it is decided or implemented.
 
-1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them.
-2. **`issues/events` has no `since=`.** Recommendation: read pages newest first down to the last event id seen; if it is not within a fixed number of pages, run a full resync.
-3. **An ETag belongs to one URL, and `since=` is part of it.** Recommendation: move the watermark only when a response holds changes, to the newest `updated_at` received.
+1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them. **Implemented:** every refresh reads the milestones (`read_milestones` in `crates/pinax/src/sync/mod.rs`); a renamed label is picked up by the daily full resync.
+2. **`issues/events` has no `since=`.** Recommendation: read pages newest first down to the last event id seen; if it is not within a fixed number of pages, run a full resync. **Implemented:** `read_events` in `crates/pinax/src/sync/mod.rs`, with the bound `EVENT_PAGES`.
+3. **An ETag belongs to one URL, and `since=` is part of it.** Recommendation: move the watermark only when a response holds changes, to the newest `updated_at` received. **Implemented:** `read_changed` in `crates/pinax/src/sync/mod.rs`; [Refresh and freshness](https://gravionlabs.github.io/pinax/refresh) has the current rule.
 4. **A check fails (offline, rate limit).** Recommendation: a normal read answers from the copy and reports its age; a live read fails. **Decided by #108:** during an outage (GitHub cannot be reached, a server error or a spent quota) a query of the CLI and the MCP server answers from the copy by default, marked with `stale` in the JSON and a line on stderr. Any other failure stays an error, and so does a repository never refreshed.
-5. **Concurrent access to the store.** Recommendation: SQLite in WAL mode with a busy timeout.
-6. **Letter case in the store key.** GitHub ignores case in owner and repository names. Recommendation: lower-case host, owner and repository.
-7. **Sub-issues and blockers in another repository.** Recommendation: keep them as references; a read that decides a write reads them live.
+5. **Concurrent access to the store.** Recommendation: SQLite in WAL mode with a busy timeout. **Implemented:** `enable_wal` and `BUSY_TIMEOUT` in `crates/pinax/src/store.rs`.
+6. **Letter case in the store key.** GitHub ignores case in owner and repository names. Recommendation: lower-case host, owner and repository. **Implemented:** `path_segment` in `crates/pinax/src/store.rs`.
+7. **Sub-issues and blockers in another repository.** Recommendation: keep them as references; a read that decides a write reads them live. **Implemented:** a refresh reads the state of each blocker that an open issue has in another repository (`Mirror::read_blockers` in `crates/pinax/src/sync/mod.rs`, `Client::blocker_state` in `crates/pinax/src/sync/github.rs`).

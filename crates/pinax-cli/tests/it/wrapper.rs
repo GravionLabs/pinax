@@ -46,6 +46,10 @@ fn serve(listener: &TcpListener, routes: &Routes) {
             .ok()
             .and_then(|routes| routes.get(&route).cloned());
         let answer = match found {
+            // An etag `!<status>` is an error with that status.
+            Some((etag, body)) if etag.starts_with('!') => {
+                format!("{}\n\n{body}", etag.trim_start_matches('!'))
+            }
             Some((etag, _)) if etag == condition => format!("304 Not Modified\n{etag}\n"),
             Some((etag, body)) => format!("200 OK\n{etag}\n{body}"),
             None => "404 Not Found\n\n{\"message\":\"Not Found\"}".to_owned(),
@@ -948,7 +952,7 @@ mod issue_view {
         without_jq: OsString,
     }
 
-    fn seven() -> Issue {
+    pub(super) fn seven() -> Issue {
         Issue {
             number: 7,
             title: "[PBI] seven <b> & co".to_owned(),
@@ -1051,7 +1055,7 @@ mod issue_view {
             })
         }
 
-        fn mirror(&self) -> pinax::Result<Mirror> {
+        pub(super) fn mirror(&self) -> pinax::Result<Mirror> {
             Mirror::open_in(&self.fixture.root.join("pinax"), "github.com", "o", "r")
         }
 
@@ -1086,6 +1090,40 @@ mod issue_view {
                 .output()
         }
 
+        /// The file that makes the fake GitHub of a refresh fail.
+        pub(super) fn broken(&self) -> PathBuf {
+            self.fixture.root.join("broken")
+        }
+
+        /// The requests to the fake GitHub a refresh asks.
+        pub(super) fn requests(&self) -> usize {
+            self.fixture.requests().len()
+        }
+
+        pub(super) fn configure(&self, text: &str) -> std::io::Result<()> {
+            fs::write(self.fixture.root.join("pinax").join("config.toml"), text)
+        }
+
+        /// What `pinax report --json` prints.
+        pub(super) fn report(&self) -> Result<Value, Box<dyn Error>> {
+            let mut command = self.fixture.command(PINAX);
+            let output = command.args(["report", "--json"]).output()?;
+            Ok(serde_json::from_slice(&output.stdout)?)
+        }
+
+        /// The routes the fake `gh` was asked for after the first `since`
+        /// calls.
+        pub(super) fn routes(&self, since: usize) -> Vec<String> {
+            fs::read_to_string(self.fixture.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .skip(since)
+                .filter_map(|line| serde_json::from_str::<Vec<String>>(line).ok())
+                .filter(|args| args.first().is_some_and(|arg| arg == "api"))
+                .filter_map(|args| args.get(1).cloned())
+                .collect()
+        }
+
         /// The calls the fake `gh` got.
         pub(super) fn calls(&self) -> usize {
             fs::read_to_string(self.fixture.root.join("calls"))
@@ -1096,7 +1134,7 @@ mod issue_view {
 
         /// The calls after the first `since` without those the wrapper makes to
         /// read live: `gh auth token` and `gh api … -i`.
-        fn runs(&self, since: usize) -> usize {
+        pub(super) fn runs(&self, since: usize) -> usize {
             fs::read_to_string(self.fixture.root.join("calls"))
                 .unwrap_or_default()
                 .lines()
@@ -1122,7 +1160,7 @@ mod issue_view {
         }
 
         /// The columns of the last line from `cache` on.
-        fn tail(&self) -> Vec<String> {
+        pub(super) fn tail(&self) -> Vec<String> {
             let log = self.log();
             let last = log.lines().last().unwrap_or_default();
             last.split('\t').skip(9).map(str::to_owned).collect()
@@ -1133,9 +1171,14 @@ mod issue_view {
         }
 
         /// The arguments of the last call the fake `gh` got.
-        fn last_call(&self) -> Vec<String> {
+        pub(super) fn last_call(&self) -> Vec<String> {
             let calls = fs::read_to_string(self.fixture.root.join("calls")).unwrap_or_default();
             serde_json::from_str(calls.lines().last().unwrap_or_default()).unwrap_or_default()
+        }
+
+        /// A store that was never refreshed, as an older pinax left it.
+        fn empty_store(&self, repo: &str) -> pinax::Result<Mirror> {
+            Mirror::open_in(&self.fixture.root.join("pinax"), "github.com", "o", repo)
         }
 
         /// The call reaches `gh` unchanged and its line ends with `reason`.
@@ -1148,6 +1191,29 @@ mod issue_view {
             assert_eq!(self.tail(), ["pass", reason], "{args:?} {variables:?}");
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_read_of_a_store_that_was_never_refreshed_runs_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let empty = mirrored.empty_store("other")?;
+        let requests = mirrored.requests();
+
+        for args in [
+            &["issue", "view", "7", "--json", "title", "-R", "o/other"][..],
+            &["issue", "list", "--json", "title", "-R", "o/other"],
+        ] {
+            mirrored.passes_for(args, &[], "no-store:o/other")?;
+        }
+
+        assert_eq!(mirrored.requests(), requests, "no refresh");
+        assert!(!empty.is_refreshed()?);
+        let report = mirrored.report()?;
+        assert_eq!(
+            report["not_mirrored"]["without_mirror"][0]["repo"],
+            "o/other"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1203,7 +1269,25 @@ mod issue_view {
         let config = mirrored.fixture.root.join("pinax").join("config.toml");
         fs::write(&config, "max-age = 0\n")?;
         fs::write(mirrored.fixture.root.join("broken"), "r 404\n")?;
-        mirrored.passes_for(&view, &[], "refresh")
+        let list = ["issue", "list", "--json", "title", "-R", "o/r"];
+        mirrored.passes_for(&list, &[], "refresh")
+    }
+
+    #[test]
+    fn during_the_wait_of_a_rate_limit_a_read_runs_gh_without_a_request() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        fs::write(mirrored.fixture.root.join("broken"), "r 429\n")?;
+        let list = ["issue", "list", "--json", "title", "-R", "o/r"];
+        mirrored.passes_for(&list, &[], "refresh")?;
+        fs::remove_file(mirrored.fixture.root.join("broken"))?;
+        let requests = mirrored.requests();
+
+        mirrored.passes_for(&list, &[], "refresh")?;
+
+        assert_eq!(mirrored.requests(), requests);
+        Ok(())
     }
 
     #[test]
@@ -1211,9 +1295,9 @@ mod issue_view {
         let mirrored = Mirrored::new()?;
         let config = mirrored.fixture.root.join("pinax").join("config.toml");
         fs::write(&config, "max-age = 0\n")?;
-        let view = ["issue", "view", "7", "--json", "title", "-R", "o/r"];
+        let list = ["issue", "list", "--json", "title", "-R", "o/r"];
         fs::write(mirrored.fixture.root.join("unreachable"), "")?;
-        mirrored.passes_for(&view, &[], "refresh")
+        mirrored.passes_for(&list, &[], "refresh")
     }
 
     #[test]
@@ -1409,8 +1493,9 @@ mod issue_view {
 
         let config = mirrored.fixture.root.join("pinax").join("config.toml");
         fs::write(&config, "max-age = 0\n")?;
-        let output = mirrored.gh(&view, &[])?;
-        assert_eq!(printed(&output), ok(TITLE_AND_LABELS));
+        let list = ["issue", "list", "--json", "number", "-R", "o/r"];
+        let (.., code) = printed(&mirrored.gh(&list, &[])?);
+        assert_eq!(code, Some(0));
         assert!(mirrored.fixture.requests().len() > requests);
         assert_eq!(mirrored.calls(), 0);
         Ok(())
@@ -2811,6 +2896,294 @@ mod live_comments {
             let tail = ["pass".to_owned(), reason.to_owned()];
             assert_eq!(line.get(9..), Some(&tail[..]), "{args:?} {variables:?}");
         }
+        Ok(())
+    }
+}
+
+/// `gh issue view` of an old copy: one issue is confirmed by a conditional
+/// REST read, and the repository is not refreshed.
+mod confirmed_issue {
+    use pinax::Issue;
+    use serde_json::{Value, json};
+
+    use super::issue_view::{Mirrored, seven};
+    use super::*;
+
+    const ROUTE: &str = "repos/o/r/issues/7";
+    const VIEW: [&str; 7] = ["issue", "view", "7", "--json", "title", "-R", "o/r"];
+    const TITLE: &str = "{\"title\":\"[PBI] seven <b> & co\"}\n";
+
+    /// Issue 7 of the copy as REST answers it.
+    fn rest() -> Value {
+        let user = |id: &str, login: &str| json!({"node_id": id, "login": login, "type": "User"});
+        json!({
+            "number": 7,
+            "node_id": "I_kwDOWab3T88AAAABqiNVFw",
+            "title": "[PBI] seven <b> & co",
+            "body": "line\r\nnext \u{2028}",
+            "state": "closed",
+            "state_reason": "completed",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "closed_at": "2026-12-02T00:00:00Z",
+            "user": user("MDQ6VXNlcjU4MzIzMQ==", "octocat"),
+            "labels": [
+                {"node_id": "LA_kwDOWab3T88AAAADJ7t2Bg", "name": "bug",
+                 "color": "d73a4a", "description": null},
+                {"node_id": "LA_kwDOWab3T88AAAADJ7t1_g", "name": "ready",
+                 "color": "0e8a16", "description": "Accepted for unattended work"},
+            ],
+            "milestone": {"number": 1, "title": "M001 first", "description": null, "due_on": null},
+            "assignees": [user("MDQ6VXNlcjQ4MDkzOA==", "hubot")],
+        })
+    }
+
+    /// A copy that is older than `max-age`, and the server of the reads.
+    struct Old {
+        mirrored: Mirrored,
+        sandbox: Sandbox,
+    }
+
+    impl Old {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            let mirrored = Mirrored::started(true)?;
+            mirrored.configure("max-age = 0\n")?;
+            let sandbox = Sandbox::new()?;
+            sandbox.upstream(ROUTE, "W/\"1\"", &rest().to_string());
+            Ok(Self { mirrored, sandbox })
+        }
+
+        fn gh(&self, args: &[&str]) -> std::io::Result<Output> {
+            let server = [("FAKE_GH_SERVER", self.sandbox.server.as_str())];
+            self.mirrored.gh(args, &server)
+        }
+
+        /// The call prints `stdout` with one read of the issue, no refresh
+        /// and no other call of `gh`, and is logged as `outcome`.
+        fn confirmed(&self, args: &[&str], stdout: &str, outcome: &str) -> Outcome {
+            let (calls, requests) = (self.mirrored.calls(), self.mirrored.requests());
+            assert_eq!(printed(&self.gh(args)?), ok(stdout), "{args:?}");
+            assert_eq!(self.mirrored.routes(calls), [ROUTE], "{args:?}");
+            assert_eq!(self.mirrored.requests(), requests, "no refresh");
+            assert_eq!(self.mirrored.runs(calls), 0);
+            assert_eq!(self.mirrored.tail(), [outcome], "{args:?}");
+            Ok(())
+        }
+
+        /// One read, no refresh, then `gh` with the call unchanged.
+        fn left_to_gh(&self, args: &[&str], reason: &str) -> Outcome {
+            let (calls, requests) = (self.mirrored.calls(), self.mirrored.requests());
+            assert_eq!(printed(&self.gh(args)?), ok("write ok\n"), "{args:?}");
+            assert_eq!(self.mirrored.routes(calls), [ROUTE], "{args:?}");
+            assert_eq!(self.mirrored.requests(), requests, "no refresh");
+            assert_eq!(self.mirrored.runs(calls), 1);
+            assert_eq!(self.mirrored.last_call(), args);
+            assert_eq!(self.mirrored.tail(), ["pass", reason], "{args:?}");
+            Ok(())
+        }
+
+        fn marks(&self) -> pinax::Result<Vec<u64>> {
+            let stale = self.mirrored.mirror()?.stale()?;
+            assert!(!stale.all);
+            Ok(stale.numbers.into_iter().collect())
+        }
+
+        /// The number of calls and requests a call adds: the routes read and
+        /// whether the repository was refreshed.
+        fn reads(&self, args: &[&str]) -> Result<(Vec<String>, bool), Box<dyn Error>> {
+            let (calls, requests) = (self.mirrored.calls(), self.mirrored.requests());
+            self.gh(args)?;
+            let refreshed = self.mirrored.requests() > requests;
+            Ok((self.mirrored.routes(calls), refreshed))
+        }
+    }
+
+    #[test]
+    fn the_first_read_is_a_miss_and_a_304_a_hit() -> Outcome {
+        let old = Old::new()?;
+        old.confirmed(&VIEW, TITLE, "miss")?;
+        old.confirmed(&VIEW, TITLE, "hit")?;
+        assert!(old.marks()?.is_empty());
+        assert_eq!(old.mirrored.report()?["calls"]["saved"]["cache_hit"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_wait_of_a_rate_limit_leaves_the_read_of_one_issue() -> Outcome {
+        let old = Old::new()?;
+        let broken = old.mirrored.broken();
+        fs::write(&broken, "r 429\n")?;
+        old.gh(&["issue", "list", "--json", "title", "-R", "o/r"])?;
+        assert_eq!(old.mirrored.outcome(), "pass");
+
+        old.confirmed(&VIEW, TITLE, "miss")
+    }
+
+    #[test]
+    fn a_200_that_equals_the_copy_is_answered_from_it() -> Outcome {
+        let old = Old::new()?;
+        old.confirmed(&VIEW, TITLE, "miss")?;
+        // Another ETag for values `gh` does not print.
+        let mut issue = rest();
+        issue["comments"] = json!(3);
+        old.sandbox.upstream(ROUTE, "W/\"2\"", &issue.to_string());
+        old.confirmed(&VIEW, TITLE, "miss")
+    }
+
+    #[test]
+    fn a_changed_issue_is_marked_stale_and_left_to_gh() -> Outcome {
+        let old = Old::new()?;
+        let mut issue = rest();
+        issue["title"] = json!("renamed");
+        issue["updated_at"] = json!("2026-12-03T00:00:00Z");
+        old.sandbox.upstream(ROUTE, "W/\"2\"", &issue.to_string());
+        old.left_to_gh(&VIEW, "changed")?;
+        assert_eq!(old.marks()?, [7]);
+        let reasons = &old.mirrored.report()?["not_mirrored"]["reasons"];
+        assert_eq!(*reasons, json!([{"reason": "changed", "calls": 1}]));
+
+        // With the mark the repository is refreshed, as before.
+        let (routes, refreshed) = old.reads(&VIEW)?;
+        assert!(routes.is_empty() && refreshed, "{routes:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_entry_newer_than_the_copy_is_not_answered_from_the_copy() -> Outcome {
+        let old = Old::new()?;
+        let newer = Issue {
+            title: "newer".to_owned(),
+            ..seven()
+        };
+        old.mirrored.mirror()?.write_issue(&newer)?;
+        let mut issue = rest();
+        issue["title"] = json!("newer");
+        old.sandbox.upstream(ROUTE, "W/\"2\"", &issue.to_string());
+        old.confirmed(&VIEW, "{\"title\":\"newer\"}\n", "miss")?;
+
+        // The copy falls behind the entry, and the server answers 304.
+        old.mirrored.mirror()?.write_issue(&seven())?;
+        old.left_to_gh(&VIEW, "changed")?;
+        assert_eq!(old.marks()?, [7]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_label_or_milestone_with_the_same_updated_at_is_seen() -> Outcome {
+        for (pointer, value) in [
+            ("/labels/0/name", "defect"),
+            ("/milestone/title", "M001 renamed"),
+        ] {
+            let old = Old::new()?;
+            let mut issue = rest();
+            *issue.pointer_mut(pointer).ok_or("no such value")? = json!(value);
+            old.sandbox.upstream(ROUTE, "W/\"2\"", &issue.to_string());
+            old.left_to_gh(&VIEW, "changed")?;
+            assert_eq!(old.marks()?, [7], "{pointer}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_read_leaves_the_call_to_gh_and_marks_nothing() -> Outcome {
+        let old = Old::new()?;
+        for status in ["403 Forbidden", "404 Not Found", "410 Gone"] {
+            old.sandbox.upstream(ROUTE, &format!("!{status}"), "{}");
+            old.left_to_gh(&VIEW, "read")?;
+        }
+        // An answer that is not an issue says nothing either.
+        old.sandbox.upstream(ROUTE, "W/\"2\"", "{}");
+        old.left_to_gh(&VIEW, "read")?;
+        // The network: nobody listens.
+        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+        let before = old.mirrored.calls();
+        let output = old.mirrored.gh(&VIEW, &[("FAKE_GH_SERVER", &port)])?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(old.mirrored.runs(before), 1);
+        assert_eq!(old.mirrored.tail(), ["pass", "read"]);
+        assert!(old.marks()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_issue_missing_from_the_copy_is_refreshed_for() -> Outcome {
+        let old = Old::new()?;
+        let (routes, refreshed) =
+            old.reads(&["issue", "view", "99", "--json", "title", "-R", "o/r"])?;
+        assert!(routes.is_empty() && refreshed, "{routes:?}");
+        assert_eq!(old.mirrored.tail(), ["pass", "missing"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_young_copy_and_the_other_reads_are_as_before() -> Outcome {
+        let old = Old::new()?;
+        old.mirrored.configure("max-age = 3600\n")?;
+        let calls = old.mirrored.calls();
+        assert_eq!(printed(&old.gh(&VIEW)?), ok(TITLE));
+        assert_eq!(old.mirrored.calls(), calls);
+        assert_eq!(old.mirrored.outcome(), "mirror");
+
+        old.mirrored.configure("max-age = 0\n")?;
+        for args in [
+            &["issue", "list", "--json", "title", "-R", "o/r"][..],
+            &["pr", "view", "10", "--json", "title", "-R", "o/r"],
+            &["repo", "view", "o/r", "--json", "name"],
+        ] {
+            let (routes, refreshed) = old.reads(args)?;
+            assert!(routes.is_empty() && refreshed, "{args:?} {routes:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_detail_the_copy_lacks_costs_no_request() -> Outcome {
+        let old = Old::new()?;
+        old.mirrored.mirror()?.write_issue(&Issue {
+            node_id: None,
+            ..seven()
+        })?;
+        let (routes, refreshed) =
+            old.reads(&["issue", "view", "7", "--json", "id", "-R", "o/r"])?;
+        assert!(routes.is_empty() && !refreshed, "{routes:?}");
+        assert_eq!(old.mirrored.tail(), ["pass", "detail"]);
+        Ok(())
+    }
+
+    #[test]
+    fn further_fields_beside_comments_are_confirmed_the_same_way() -> Outcome {
+        const COMMENTS: &str = "repos/o/r/issues/7/comments?per_page=100";
+        const BOTH: [&str; 7] = [
+            "issue",
+            "view",
+            "7",
+            "--json",
+            "title,comments",
+            "-R",
+            "o/r",
+        ];
+        let old = Old::new()?;
+        old.sandbox.upstream(COMMENTS, "W/\"c\"", "[]");
+        let expected = "{\"comments\":[],\"title\":\"[PBI] seven <b> & co\"}\n";
+        for outcome in ["miss", "hit"] {
+            let (calls, requests) = (old.mirrored.calls(), old.mirrored.requests());
+            assert_eq!(printed(&old.gh(&BOTH)?), ok(expected));
+            assert_eq!(old.mirrored.routes(calls), [ROUTE, COMMENTS]);
+            assert_eq!(old.mirrored.requests(), requests, "no refresh");
+            assert_eq!(old.mirrored.tail(), [outcome]);
+        }
+
+        // Unchanged comments, but a new answer for the issue: a miss.
+        let mut issue = rest();
+        issue["comments"] = json!(3);
+        old.sandbox.upstream(ROUTE, "W/\"2\"", &issue.to_string());
+        assert_eq!(printed(&old.gh(&BOTH)?), ok(expected));
+        assert_eq!(old.mirrored.outcome(), "miss");
+
+        issue["title"] = json!("renamed");
+        old.sandbox.upstream(ROUTE, "W/\"3\"", &issue.to_string());
+        old.left_to_gh(&BOTH, "changed")?;
+        assert_eq!(old.marks()?, [7]);
         Ok(())
     }
 }

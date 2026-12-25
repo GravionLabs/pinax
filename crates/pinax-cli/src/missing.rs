@@ -125,20 +125,13 @@ fn first_refresh(repo: &str, account: Option<&str>) -> Result<pinax::Refresh, Fa
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| Failure::Error("expected owner/repo".to_owned()))?;
-    let mut mirror = Mirror::open("github.com", owner, name)?;
+    let mirror = Mirror::open("github.com", owner, name)?;
     let options = RefreshOptions {
         account: account.map(str::to_owned),
         force: true,
         ..RefreshOptions::default()
     };
-    let refreshed = refresh(&mut mirror, &options);
-    if refreshed.is_err()
-        && let Err(error) = mirror.discard_unfilled()
-    {
-        // The error of the refresh matters more.
-        eprintln!("pinax: {repo}: cannot remove the empty store: {error}");
-    }
-    refreshed
+    refresh(mirror, &options).map(|(_, done)| done)
 }
 
 /// One line on standard output. A reader that went away does not stop the rest.

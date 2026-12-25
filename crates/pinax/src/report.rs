@@ -438,16 +438,17 @@ pub fn missing(day: Option<&str>) -> Result<Missing, Error> {
         let Some((owner, repo)) = count.repo.split_once('/') else {
             continue;
         };
-        if Mirror::exists_in(&root, MISSING_HOST, owner, repo) {
+        if Mirror::has_copy_in(&root, MISSING_HOST, owner, repo) {
             continue;
         }
-        if store_names(&root, MISSING_HOST, owner)
-            .map_err(other)?
-            .is_empty()
+        let others = store_names(&root, MISSING_HOST, owner).map_err(other)?;
+        if others
+            .iter()
+            .any(|name| Mirror::has_copy_in(&root, MISSING_HOST, owner, name))
         {
-            missing.skipped.push(count);
-        } else {
             missing.create.push(count);
+        } else {
+            missing.skipped.push(count);
         }
     }
     Ok(missing)
