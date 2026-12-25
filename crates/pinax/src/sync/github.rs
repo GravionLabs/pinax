@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::account::{Api, Token};
 use super::limit::Wait;
 use super::{Cost, Error, Result, names_rate_limit};
+use crate::report::{Charged, Route};
 use crate::store::{
     Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
     ProjectItem, PullRequest, PullRequestState, RepositoryInfo, State,
@@ -104,6 +105,12 @@ pub(super) struct Client<'a> {
     owner: &'a str,
     repo: &'a str,
     pub(super) cost: Cost,
+    /// The REST requests of [`Client::cost`] that were not answered with `304`,
+    /// by route.
+    pub(super) charged: Charged,
+    /// Whether a request was sent, which [`Client::cost`] does not tell: it
+    /// leaves out `GET /rate_limit`.
+    pub(super) sent: bool,
     /// The longest `X-Poll-Interval` GitHub sent, in seconds.
     pub(super) poll_interval: Option<u64>,
     /// Whether the queries for issues ask for their Projects.
@@ -146,6 +153,8 @@ impl<'a> Client<'a> {
             owner,
             repo,
             cost: Cost::default(),
+            charged: Charged::default(),
+            sent: false,
             poll_interval: None,
             projects,
             project_scope_missing: None,
@@ -161,6 +170,8 @@ impl<'a> Client<'a> {
             api: self.api.clone(),
             token: self.token.clone(),
             cost: Cost::default(),
+            charged: Charged::default(),
+            sent: false,
             poll_interval: None,
             refused: Arc::clone(&self.refused),
             ..*self
@@ -169,9 +180,11 @@ impl<'a> Client<'a> {
 
     /// Takes over what a [`Client::sibling`] spent, and the longest interval.
     pub(super) fn join(&mut self, sibling: &Self) {
+        self.sent |= sibling.sent;
         self.cost.rest_calls += sibling.cost.rest_calls;
         self.cost.rest_not_modified += sibling.cost.rest_not_modified;
         self.cost.graphql_points += sibling.cost.graphql_points;
+        self.charged.join(sibling.charged);
         self.poll_interval = self.poll_interval.max(sibling.poll_interval);
     }
 
@@ -180,15 +193,18 @@ impl<'a> Client<'a> {
         let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         refused
             .as_ref()
-            .map(|refused| refused.waits.clone())
-            .unwrap_or_default()
+            .map_or_default(|refused| refused.waits.clone())
     }
 
-    /// The first rate-limit answer again, instead of a further request.
-    fn may_ask(&self) -> Result<()> {
+    /// Called before each request, and notes that it is sent. After a
+    /// rate-limit answer it is that answer again, instead of a further request.
+    fn may_ask(&mut self) -> Result<()> {
         let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         match &*refused {
-            None => Ok(()),
+            None => {
+                self.sent = true;
+                Ok(())
+            }
             Some(refused) => Err(Error::Http {
                 status: refused.status,
                 url: refused.url.clone(),
@@ -246,9 +262,10 @@ impl<'a> Client<'a> {
         )
     }
 
-    /// A conditional REST read.
+    /// A conditional REST read. The `route` is what the cost log counts it as.
     fn request(
         &mut self,
+        route: Route,
         url: &str,
         etag: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
@@ -262,18 +279,50 @@ impl<'a> Client<'a> {
         }
         self.may_ask()?;
         self.cost.rest_calls += 1;
+        // Counted as charged until GitHub says otherwise, also when no answer comes.
+        *self.charged.of_mut(route) += 1;
         let response = request.call().map_err(|error| transport(url, &error))?;
         let interval = header(&response, "x-poll-interval").and_then(|value| value.parse().ok());
         self.poll_interval = self.poll_interval.max(interval);
         if response.status().as_u16() == 304 {
             self.cost.rest_not_modified += 1;
+            *self.charged.of_mut(route) -= 1;
         }
         Ok(response)
     }
 
+    /// Whether less than a fifth of the limit of `core` or of `graphql` is
+    /// left. False for an answer without these values, as the `404` of a host
+    /// without rate limits. GitHub does not count the request, nor does
+    /// [`Client::cost`].
+    pub(super) fn is_quota_low(&mut self) -> Result<bool> {
+        let url = format!("{}/rate_limit", self.api.rest);
+        self.may_ask()?;
+        let response = self
+            .agent
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", self.token.secret()))
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|error| transport(&url, &error))?;
+        let status = response.status().as_u16();
+        // A rate-limit answer is kept: the refresh then sends nothing more.
+        let Ok(answer) = self.read(&url, status, response) else {
+            return Ok(false);
+        };
+        Ok(["core", "graphql"].into_iter().any(|name| {
+            let resource = &answer["resources"][name];
+            let (limit, remaining) = (&resource["limit"], &resource["remaining"]);
+            limit
+                .as_u64()
+                .zip(remaining.as_u64())
+                .is_some_and(|(limit, remaining)| remaining.saturating_mul(5) < limit)
+        }))
+    }
+
     /// A conditional read of a list.
-    pub(super) fn get(&mut self, url: &str, etag: Option<&str>) -> Result<Page> {
-        let response = self.request(url, etag)?;
+    pub(super) fn get(&mut self, route: Route, url: &str, etag: Option<&str>) -> Result<Page> {
+        let response = self.request(route, url, etag)?;
         let status = response.status().as_u16();
         if status == 304 {
             return Ok(Page::NotModified);
@@ -311,7 +360,7 @@ impl<'a> Client<'a> {
             self.api.rest, blocker.number
         );
         let etag = previous.as_ref().and_then(|state| state.etag.as_deref());
-        let response = self.request(&url, etag)?;
+        let response = self.request(Route::Blockers, &url, etag)?;
         let status = response.status().as_u16();
         match status {
             304 => return Ok(previous),
@@ -346,6 +395,7 @@ impl<'a> Client<'a> {
     /// Adds the items of the page `next` and of every page after it.
     pub(super) fn rest_of(
         &mut self,
+        route: Route,
         items: &mut Vec<Value>,
         mut next: Option<String>,
     ) -> Result<()> {
@@ -354,7 +404,7 @@ impl<'a> Client<'a> {
                 items: more,
                 next: following,
                 ..
-            } = self.get(&page, None)?
+            } = self.get(route, &page, None)?
             else {
                 return Err(Error::Response(format!("{page} answered 304 unasked")));
             };

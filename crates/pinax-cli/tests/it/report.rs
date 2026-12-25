@@ -507,9 +507,56 @@ fn sums_refresh_lines_of_four_and_five_columns() -> TestResult {
     for mirror in [&report["mirror"], &report["hours"][0]["mirror"]] {
         assert_eq!(
             *mirror,
-            json!({"refreshes": 3, "rest_calls": 15, "rest_not_modified": 7, "graphql_points": 9})
+            json!({"refreshes": 3, "rest_calls": 15, "rest_not_modified": 7, "graphql_points": 9,
+                   "charged": no_charged(), "charged_unknown": 3})
         );
     }
+    Ok(())
+}
+
+/// The counts of a report whose refreshes name no request.
+fn no_charged() -> Value {
+    json!({"issues": 0, "events": 0, "comments": 0, "milestones": 0, "blockers": 0})
+}
+
+/// The sixth column, the charged requests by route, is not in the lines of an
+/// older pinax. A line with a column that cannot be read is skipped.
+#[test]
+fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> TestResult {
+    let state = State::new("charged")?;
+    let log = "2026-12-19T07:00:00Z\tgithub.com/o/r\t6\t0\t1\tissues:2,events:1,blockers:2
+2026-12-19T07:01:00Z\tgithub.com/o/r\t4\t0\t4\t-
+2026-12-19T07:02:00Z\tgithub.com/o/r\t5\t2
+2026-12-19T08:00:00Z\tgithub.com/o/s\t3\t0\t0\tissues:1,comments:1,milestones:1
+2026-12-19T08:01:00Z\tgithub.com/o/r\t2\t0\t1
+2026-12-19T08:02:00Z\tgithub.com/o/r\t9\t0\t0\tpulls:9
+2026-12-19T08:03:00Z\tgithub.com/o/r\t9\t0\t0\tissues:many
+2026-12-19T08:04:00Z\tgithub.com/o/r\t9\t0\t0\t
+";
+    fs::write(state.refreshes(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    let expected = "\nmirror refreshes: 5, REST calls 20 (6 free), GraphQL points 2\n\
+                    charged REST requests: issues 3, events 1, comments 1, milestones 1, \
+                    blockers 2; unknown for 2 refreshes\n";
+    assert!(text.contains(expected), "{expected:?} not in {text}");
+    assert_eq!(text.matches("charged REST requests").count(), 1, "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["mirror"]["charged"],
+        json!({"issues": 3, "events": 1, "comments": 1, "milestones": 1, "blockers": 2})
+    );
+    assert_eq!(report["mirror"]["charged_unknown"], 2);
+    assert_eq!(report["hours"][1]["mirror"]["charged"]["comments"], 1);
+    assert_eq!(report["hours"][1]["mirror"]["charged_unknown"], 1);
+
+    let known = "2026-12-19T07:00:00Z\tgithub.com/o/r\t1\t0\t0\tevents:1\n";
+    fs::write(state.refreshes(DAY), known)?;
+    let text = state.text(DAY)?;
+    assert!(text.contains("milestones 0, blockers 0\n"), "{text}");
     Ok(())
 }
 
@@ -532,6 +579,7 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
         .replacen(
             "revalidated 0)\n\n07:00",
             "revalidated 0)\nmirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6\n\
+             charged REST requests: issues 0, events 0, comments 0, milestones 0, blockers 0; unknown for 3 refreshes\n\
              mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\n07:00",
             1,
         )
@@ -581,7 +629,8 @@ fn json_holds_the_numbers_and_matches_the_schema() -> TestResult {
     );
     assert_eq!(
         report["mirror"],
-        json!({"refreshes": 3, "rest_calls": 7, "rest_not_modified": 0, "graphql_points": 6})
+        json!({"refreshes": 3, "rest_calls": 7, "rest_not_modified": 0, "graphql_points": 6,
+               "charged": no_charged(), "charged_unknown": 3})
     );
     let hour = &report["hours"][0];
     assert_eq!(hour["hour"], 7);
@@ -740,6 +789,7 @@ fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
     assert!(
         text.contains(
             "mirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6
+charged REST requests: issues 0, events 0, comments 0, milestones 0, blockers 0; unknown for 3 refreshes
 mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
 without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
@@ -769,8 +819,58 @@ without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates
                 {"repo": "o/c", "calls": 2},
                 {"repo": "o/a", "calls": 1},
                 {"repo": "o/b", "calls": 1}
-            ]
+            ],
+            "failed_refresh": []
         })
+    );
+    Ok(())
+}
+
+/// The plain `refresh` is what an older pinax logged.
+#[test]
+fn names_the_repositories_whose_refresh_failed() -> TestResult {
+    let state = State::new("failed-refresh")?;
+    let log = [
+        "refresh:o/b",
+        "refresh:o/c",
+        "refresh",
+        "refresh:o/c",
+        "refresh:o/a",
+        "no-store:o/d",
+    ]
+    .map(|reason| {
+        let time = format!("{DAY}T07:00:00Z");
+        let line = line(&time, "/w/a", "claude", "-", "issue view", "pass");
+        format!("{line}\t{reason}")
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "\nnot from the mirror: 6 calls: refresh 5, no-store 1
+failed refresh: o/c 2, o/a 1, o/b 1
+without a mirror: o/d 1 ("
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("failed refresh").count(), 1, "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_mirrored"]["reasons"],
+        json!([{"reason": "refresh", "calls": 5}, {"reason": "no-store", "calls": 1}])
+    );
+    assert_eq!(
+        report["not_mirrored"]["failed_refresh"],
+        json!([
+            {"repo": "o/c", "calls": 2},
+            {"repo": "o/a", "calls": 1},
+            {"repo": "o/b", "calls": 1}
+        ])
     );
     Ok(())
 }
@@ -794,6 +894,66 @@ fn reasons_without_a_missing_mirror_print_one_line() -> TestResult {
         "{text}"
     );
     assert!(!text.contains("without a mirror"), "{text}");
+    assert!(!text.contains("failed refresh"), "{text}");
+    Ok(())
+}
+
+/// The call tells the mirror's reasons and the cache's apart.
+#[test]
+fn counts_the_reasons_of_gh_api_reads_apart_from_those_of_the_mirror() -> TestResult {
+    let state = State::new("not-cached")?;
+    let log = [
+        ("api repos/o/r/issues", "status:404"),
+        ("api repos/o/r/issues/1/comments", "flag:--paginate"),
+        ("api repos/o/r/pulls", "flag:--paginate"),
+        ("api", "route"),
+        ("issue view", "tty"),
+        // An older pinax gave an `api` line no reason.
+        ("api repos/o/r", ""),
+    ]
+    .map(|(call, reason)| {
+        let time = format!("{DAY}T07:00:00Z");
+        let line = line(&time, "/w/a", "claude", "GET", call, "pass");
+        if reason.is_empty() {
+            line
+        } else {
+            format!("{line}\t{reason}")
+        }
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "\nnot from the mirror: 1 call: tty 1
+not from the cache: 4 calls: flag:--paginate 2, route 1, status:404 1
+
+07:00 UTC"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("not from the cache").count(), 1, "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_cached"],
+        json!({
+            "calls": 4,
+            "reasons": [
+                {"reason": "flag:--paginate", "calls": 2},
+                {"reason": "route", "calls": 1},
+                {"reason": "status:404", "calls": 1}
+            ]
+        })
+    );
+    assert_eq!(report["not_mirrored"]["calls"], 1);
+    assert_eq!(
+        report["not_mirrored"]["reasons"],
+        json!([{"reason": "tty", "calls": 1}])
+    );
     Ok(())
 }
 
@@ -808,8 +968,9 @@ fn a_log_without_reasons_has_empty_lists() -> TestResult {
     validate(&report, &schema, &schema, "$")?;
     assert_eq!(
         report["not_mirrored"],
-        json!({"calls": 0, "reasons": [], "without_mirror": []})
+        json!({"calls": 0, "reasons": [], "without_mirror": [], "failed_refresh": []})
     );
+    assert_eq!(report["not_cached"], json!({"calls": 0, "reasons": []}));
     Ok(())
 }
 

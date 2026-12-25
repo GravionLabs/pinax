@@ -203,7 +203,7 @@ Serve the queries over MCP on stdio until stdin closes
 Usage: pinax mcp [OPTIONS]
 
 Options:
-      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory; without one, each tool call names its `repo` or `owner`
       --account <NAME>            The `gh` account to use
   -h, --help                      Print help
 
@@ -230,7 +230,7 @@ Usage: pinax config <COMMAND>
 Commands:
   list   Every setting of the file
   get    The value of one key
-  set    Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
+  set    Set one key: `max-age`, `cache-size`, `project-status`, `ready-kinds`, `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
   unset  Remove one key
   path   Where the file is
   help   Print this message or the help of the given subcommand(s)
@@ -260,7 +260,7 @@ Options:
   -h, --help  Print help
 
 $ pinax config set --help
-Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
+Set one key: `max-age`, `cache-size`, `project-status`, `ready-kinds`, `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
 
 Usage: pinax config set [OPTIONS] <KEY> <VALUE>
 

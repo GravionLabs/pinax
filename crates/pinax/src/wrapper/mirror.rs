@@ -147,9 +147,11 @@ enum StateFilter {
 /// The `--limit` of `gh issue list` when none is given.
 const DEFAULT_LIMIT: usize = 30;
 
-/// Why the mirror does not answer a call: the last column of its log line. A
-/// name is kept only when it is made of letters, digits and `-`, and no value of
-/// a flag is kept.
+/// Why the mirror does not answer a read, or the `ETag` cache a `gh api` GET:
+/// the last column of its log line. The
+/// name of a field or flag is kept only when it is made of letters, digits and
+/// `-`, that of a repository also with `_` and `.`, and no value of a flag is
+/// kept; of a search only the names of its qualifiers from [`QUALIFIERS`].
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Reason {
     /// `GITHUB_QUOTA_CACHE=off`.
@@ -160,15 +162,24 @@ pub(super) enum Reason {
     NoStore(String),
     Field(Option<String>),
     Flag(Option<String>),
+    /// The `--search` of a list: what [`qualifiers`] names of it.
+    Search(String),
     /// The issue or pull request is not in the copy.
     Missing,
     /// The copy lacks a detail `gh` prints.
     Detail,
-    Refresh,
+    /// The refresh of the copy of `<owner>/<repo>` failed.
+    Refresh(Option<String>),
     /// GitHub has other values of the issue than the copy.
     Changed,
     /// The read of the issue failed.
     Read,
+    /// No `jq` on `PATH`, or its filter failed.
+    Jq,
+    /// The status GitHub answered the read of the cache with.
+    Status(u16),
+    /// A route the cache does not take.
+    Route,
     Other,
 }
 
@@ -177,37 +188,172 @@ impl Reason {
         Self::Field(loggable(name))
     }
 
-    fn flag(name: &str) -> Self {
+    pub(super) fn flag(name: &str) -> Self {
         Self::Flag(loggable(name))
     }
 
+    /// The reason of a list whose first flag the copy does not serve is
+    /// `--search` or `-S`, from the value attached to that flag and the words
+    /// after it. Of a repeated search the last counts, as for `gh`.
+    fn search<'a>(attached: Option<&'a str>, mut rest: impl Iterator<Item = &'a str>) -> Self {
+        let mut search = attached.or_else(|| rest.next());
+        while let Some(arg) = rest.next() {
+            let Some((name, attached)) = arg.starts_with('-').then(|| split_flag(arg)).flatten()
+            else {
+                continue;
+            };
+            let found = matches!(name, "-S" | "--search");
+            if !found && !VALUE_FLAGS.contains(&name) {
+                continue;
+            }
+            // The value of another flag is stepped over: it is no search.
+            let value = attached.or_else(|| rest.next());
+            if found {
+                search = value;
+            }
+        }
+        Self::Search(qualifiers(search.unwrap_or_default()))
+    }
+
     fn no_store(owner: &str, repo: &str) -> Self {
-        let plain = |name: &str| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        plain_repository(owner, repo).map_or(Self::Other, Self::NoStore)
+    }
+
+    fn refresh(owner: &str, repo: &str) -> Self {
+        Self::Refresh(plain_repository(owner, repo))
+    }
+}
+
+/// The flags of `gh issue list` and `gh pr list` that take a value, but for
+/// `--search`.
+const VALUE_FLAGS: [&str; 24] = [
+    "-s",
+    "--state",
+    "-l",
+    "--label",
+    "-m",
+    "--milestone",
+    "-a",
+    "--assignee",
+    "-A",
+    "--author",
+    "-L",
+    "--limit",
+    "-H",
+    "--head",
+    "-B",
+    "--base",
+    "--json",
+    "-q",
+    "--jq",
+    "-R",
+    "--repo",
+    "--app",
+    "--mention",
+    "--template",
+];
+
+/// The qualifiers of a search that are logged by their name.
+const QUALIFIERS: [&str; 25] = [
+    "is",
+    "state",
+    "label",
+    "milestone",
+    "assignee",
+    "author",
+    "no",
+    "sort",
+    "in",
+    "type",
+    "linked",
+    "created",
+    "updated",
+    "closed",
+    "involves",
+    "mentions",
+    "repo",
+    "org",
+    "user",
+    "project",
+    "reason",
+    "draft",
+    "review",
+    "head",
+    "base",
+];
+
+/// The names of the qualifiers of a search in the order of their first use,
+/// each once, joined by `+`: a name of [`QUALIFIERS`] or `other`, with the `-`
+/// of an excluding one, and `text` for a word without a qualifier. No part of a
+/// value is in it.
+fn qualifiers(search: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for word in words(search) {
+        // A `:` within quotes belongs to a phrase.
+        let unquoted = word.split('"').next().unwrap_or_default();
+        let name = match unquoted.split_once(':') {
+            Some((qualifier, _)) => {
+                let (minus, qualifier) = match qualifier.strip_prefix('-') {
+                    Some(qualifier) => ("-", qualifier),
+                    None => ("", qualifier),
+                };
+                let known = QUALIFIERS.iter().find(|known| **known == qualifier);
+                format!("{minus}{}", known.unwrap_or(&"other"))
+            }
+            None => "text".to_owned(),
         };
-        if plain(owner) && plain(repo) {
-            Self::NoStore(format!("{owner}/{repo}"))
-        } else {
-            Self::Other
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
+    names.join("+")
+}
+
+/// The words of a search: split at white space outside double quotes. Within
+/// quotes `\` keeps the next character from ending them.
+fn words(search: &str) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    search
+        .split(move |character: char| {
+            if escaped {
+                escaped = false;
+            } else if character == '"' {
+                quoted = !quoted;
+            } else if character == '\\' {
+                escaped = quoted;
+            }
+            !quoted && character.is_whitespace()
+        })
+        .filter(|word| !word.is_empty())
+}
+
+/// `<owner>/<repo>`, when both names can be logged.
+fn plain_repository(owner: &str, repo: &str) -> Option<String> {
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    (plain(owner) && plain(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (kind, name) = match self {
+            Self::Status(status) => return write!(f, "status:{status}"),
+            Self::Jq => ("jq", None),
+            Self::Route => ("route", None),
             Self::Off => ("off", None),
             Self::Tty => ("tty", None),
             Self::NoJson => ("no-json", None),
             Self::NoStore(repository) => ("no-store", Some(repository)),
             Self::Field(name) => ("field", name.as_ref()),
             Self::Flag(name) => ("flag", name.as_ref()),
+            Self::Search(names) => ("search", Some(names)),
             Self::Missing => ("missing", None),
             Self::Detail => ("detail", None),
-            Self::Refresh => ("refresh", None),
+            Self::Refresh(repository) => ("refresh", repository.as_ref()),
             Self::Changed => ("changed", None),
             Self::Read => ("read", None),
             Self::Other => ("other", None),
@@ -243,6 +389,11 @@ pub(super) fn holds(field: &str) -> bool {
     FIELDS.contains(&field)
 }
 
+/// Whether the store holds this field of a pull request.
+pub(super) fn holds_pull(field: &str) -> bool {
+    PULL_FIELDS.contains(&field)
+}
+
 /// The error of the first field `known` does not serve.
 fn served(fields: &[&str], known: impl Fn(&str) -> bool) -> Result<(), Reason> {
     match fields.iter().find(|field| !known(field)) {
@@ -263,7 +414,8 @@ fn parse<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     }
 }
 
-/// The reason of a call the copy does not answer. A view of one number is read
+/// The reason of a call the copy does not answer. A view of one pull request
+/// (by number, branch or the current branch) or of one issue number is read
 /// live by its command as well (the pull request of [`pull::FIELDS`], the
 /// comments of an issue): then the reason is the first field that neither the
 /// copy nor that read serves. When each field is served by one of the two, it
@@ -272,12 +424,12 @@ fn view_reason(args: &[&str], reason: Reason) -> Reason {
     if !matches!(reason, Reason::Field(_)) {
         return reason;
     }
-    let (number, served_by_both) = match args {
+    let (read_live, served_by_both) = match args {
         ["pr", ..] => (
             matches!(
                 parse_pull(args, |_| true),
                 Ok(Call {
-                    target: Target::PullView(Selector::Number(_)),
+                    target: Target::PullView(_),
                     ..
                 })
             ),
@@ -299,7 +451,7 @@ fn view_reason(args: &[&str], reason: Reason) -> Reason {
         _ => return reason,
     };
     match served_by_both {
-        Some(named @ Reason::Field(_)) if number => named,
+        Some(named @ Reason::Field(_)) if read_live => named,
         _ => reason,
     }
 }
@@ -348,6 +500,9 @@ pub(super) fn parse_issue<'a>(
         );
         let shared = matches!(name, "--json" | "-q" | "--jq" | "-R" | "--repo");
         if !(shared || list_only && !view) {
+            if !view && matches!(name, "-S" | "--search") {
+                return Err(Reason::search(attached, rest));
+            }
             return Err(unsupported());
         }
         let value = match attached {
@@ -452,6 +607,9 @@ pub(super) fn parse_pull<'a>(
         );
         let shared = matches!(name, "--json" | "-q" | "--jq" | "-R" | "--repo");
         if !(shared || list_only && !view) {
+            if !view && matches!(name, "-S" | "--search") {
+                return Err(Reason::search(attached, rest));
+            }
             return Err(unsupported());
         }
         let value = match attached {
@@ -587,7 +745,7 @@ fn plain(value: &str) -> Option<&str> {
 
 /// `--name=value`, `-Nvalue`, `-N=value` or the value in the next word: the
 /// name and the value when it is attached.
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+pub(super) fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
     if arg.starts_with("--") {
         return Some(match arg.split_once('=') {
             Some((name, value)) => (name, Some(value)),
@@ -706,10 +864,15 @@ fn opened((host, owner, repo): (&str, &str, &str)) -> Result<Mirror, Reason> {
     }
 }
 
-fn refresh(mirror: &mut Mirror, gh: &Gh, environment: &dyn Environment) -> Result<(), Reason> {
+fn refresh(
+    mirror: &mut Mirror,
+    gh: &Gh,
+    environment: &dyn Environment,
+    (_, owner, repo): (&str, &str, &str),
+) -> Result<(), Reason> {
     mirror
         .refresh_by_age_in(&Through { environment, gh }, None, None)
-        .map_err(|_| Reason::Refresh)?;
+        .map_err(|_| Reason::refresh(owner, repo))?;
     Ok(())
 }
 
@@ -720,7 +883,7 @@ fn refreshed(
     repository: (&str, &str, &str),
 ) -> Result<Mirror, Reason> {
     let mut mirror = opened(repository)?;
-    refresh(&mut mirror, gh, environment)?;
+    refresh(&mut mirror, gh, environment, repository)?;
     Ok(mirror)
 }
 
@@ -729,6 +892,7 @@ fn refreshed(
 fn to_confirm(
     mirror: &Mirror,
     environment: &dyn Environment,
+    (_, owner, repo): (&str, &str, &str),
     number: u64,
 ) -> Result<Option<Issue>, Reason> {
     let marks = mirror.stale().map_err(|_| Reason::Other)?;
@@ -737,7 +901,7 @@ fn to_confirm(
     }
     if mirror
         .is_young_in(environment)
-        .map_err(|_| Reason::Refresh)?
+        .map_err(|_| Reason::refresh(owner, repo))?
     {
         return Ok(None);
     }
@@ -755,13 +919,13 @@ pub(super) fn issue_members<'a>(
     fields: &[&'a str],
 ) -> Result<(BTreeMap<&'a str, String>, Option<cache::Answer>), Reason> {
     let mut mirror = opened(repository)?;
-    if let Some(issue) = to_confirm(&mirror, environment, number)? {
+    if let Some(issue) = to_confirm(&mirror, environment, repository, number)? {
         // Before the read: without the details `gh` answers all the same.
         let members = members_of(&mirror, repository, &issue, fields)?;
         let read = issue::confirm(gh, &mut mirror, repository, &issue)?;
         return Ok((members, Some(read)));
     }
-    refresh(&mut mirror, gh, environment)?;
+    refresh(&mut mirror, gh, environment, repository)?;
     let issue = mirror
         .issue(number)
         .map_err(|_| Reason::Other)?
@@ -801,11 +965,24 @@ fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>) -> Reaso
     }
 }
 
+/// The number of the one pull request of the copy, refreshed by `max-age`, that
+/// has the branch as head, under the rule of [`find_pull`].
+pub(super) fn branch_pull_number(
+    gh: &Gh,
+    environment: &dyn Environment,
+    repository: (&str, &str, &str),
+    branch: &str,
+) -> Option<u64> {
+    let mirror = refreshed(gh, environment, repository).ok()?;
+    let pulls = stored_pull_requests(&mirror)?;
+    find_pull(&pulls, &Selector::Branch(branch)).map(|pull| pull.number)
+}
+
 /// The environment of the refresh: that of the caller, with the token of the
 /// real `gh`, so the wrapper does not run itself.
 struct Through<'a> {
     environment: &'a dyn Environment,
-    gh: &'a Gh,
+    gh: &'a Gh<'a>,
 }
 
 impl Environment for Through<'_> {
@@ -1436,10 +1613,11 @@ mod tests {
             (&["issue", "view", "7"][..], "no-json"),
             (&["pr", "view", "-R", "o/r"], "no-json"),
             (&["issue", "view", "7", "--web"], "flag:--web"),
-            (
-                &["issue", "list", "--search=text", "--web"],
-                "flag:--search",
-            ),
+            (&["issue", "list", "--search=text", "--web"], "search:text"),
+            (&["issue", "view", "7", "--search", "x"], "flag:--search"),
+            (&["pr", "view", "7", "-S", "x"], "flag:-S"),
+            (&["issue", "list", "--web", "--search", "x"], "flag:--web"),
+            (&["pr", "list", "--state", "x", "-S", "y"], "flag:--state"),
             (&["issue", "view", "7", "-L", "5"], "flag:-L"),
             (&["pr", "list", "--state", "text"], "flag:--state"),
             (&["pr", "view", "7", "-d"], "flag:-d"),
@@ -1459,13 +1637,70 @@ mod tests {
     }
 
     #[test]
+    fn a_search_reason_names_each_qualifier_once_and_no_value() {
+        for (search, reason) in [
+            ("", "search:"),
+            (" \t\n", "search:"),
+            ("crash on start", "search:text"),
+            (
+                "label:a sort:updated-desc label:b no:assignee",
+                "search:label+sort+no",
+            ),
+            (
+                "-label:a label:b -author:x word",
+                "search:-label+label+-author+text",
+            ),
+            (r#"label:"good first issue" is:open"#, "search:label+is"),
+            (
+                r#"milestone:"M 1 \" still M" no:label"#,
+                "search:milestone+no",
+            ),
+            (r#""an exact: phrase""#, "search:text"),
+            (r#"label:"not closed"#, "search:label"),
+            ("secret:x -token:y Label:z :w", "search:other+-other"),
+            ("-word -", "search:text"),
+        ] {
+            let args = ["issue", "list", "--search", search];
+            let found = parse(&args).map_err(|reason| reason.to_string());
+            assert_eq!(found, Err(reason.to_owned()), "{search:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_reason_is_that_of_the_search_gh_uses() {
+        for (args, reason) in [
+            (&["--search"][..], "search:"),
+            (&["-S"], "search:"),
+            (&["--search="], "search:"),
+            (&["-Sis:open"], "search:is"),
+            (&["-S=is:open"], "search:is"),
+            (&["--search=is:open x"], "search:is+text"),
+            (&["--search", "is:open", "-S", "label:a"], "search:label"),
+            (&["--search", "is:open", "--search=no:label"], "search:no"),
+            (&["--search", "is:open", "--jq", "-Sx"], "search:is"),
+            (&["--search", "is:open", "--web", "-Sno:label"], "search:no"),
+        ] {
+            for group in ["issue", "pr"] {
+                let args = [&[group, "list"], args].concat();
+                let found = parse(&args).map_err(|reason| reason.to_string());
+                assert_eq!(found, Err(reason.to_owned()), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_repository_name_that_is_not_plain_is_not_logged() {
         assert_eq!(
             Reason::no_store("O-1", ".github_x").to_string(),
             "no-store:O-1/.github_x"
         );
+        assert_eq!(
+            Reason::refresh("O-1", ".github_x").to_string(),
+            "refresh:O-1/.github_x"
+        );
         for (owner, repo) in [("o", "r?token=x"), ("a b", "r"), ("o", "")] {
             assert_eq!(Reason::no_store(owner, repo), Reason::Other);
+            assert_eq!(Reason::refresh(owner, repo).to_string(), "refresh");
         }
     }
 

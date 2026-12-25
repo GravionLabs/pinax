@@ -4,7 +4,7 @@
   "title": "pinax report --json",
   "description": "Who uses the GitHub quota on one UTC day.",
   "type": "object",
-  "required": ["day", "calls", "mirror", "answers", "not_mirrored", "hours"],
+  "required": ["day", "calls", "mirror", "answers", "not_mirrored", "not_cached", "hours"],
   "additionalProperties": false,
   "properties": {
     "day": { "type": "string", "description": "UTC day, YYYY-MM-DD." },
@@ -12,6 +12,7 @@
     "mirror": { "$ref": "#/$defs/refreshes" },
     "answers": { "$ref": "#/$defs/answers" },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
+    "not_cached": { "$ref": "#/$defs/not_cached" },
     "hours": {
       "type": "array",
       "description": "The hours with a call, a mirror refresh or an answer of the mirror, in order.",
@@ -85,7 +86,14 @@
     "refreshes": {
       "type": "object",
       "description": "What the refreshes of the mirror used.",
-      "required": ["refreshes", "rest_calls", "rest_not_modified", "graphql_points"],
+      "required": [
+        "refreshes",
+        "rest_calls",
+        "rest_not_modified",
+        "graphql_points",
+        "charged",
+        "charged_unknown"
+      ],
       "additionalProperties": false,
       "properties": {
         "refreshes": { "$ref": "#/$defs/count" },
@@ -94,7 +102,27 @@
           "$ref": "#/$defs/count",
           "description": "Those of rest_calls answered with 304, which cost no quota; 0 for the refreshes of an older pinax, which did not log them."
         },
-        "graphql_points": { "$ref": "#/$defs/count" }
+        "graphql_points": { "$ref": "#/$defs/count" },
+        "charged": {
+          "type": "object",
+          "description": "The REST requests GitHub charged, those not answered with 304, by route; a further page of a list counts for its list.",
+          "required": ["issues", "events", "comments", "milestones", "blockers"],
+          "additionalProperties": false,
+          "properties": {
+            "issues": { "$ref": "#/$defs/count", "description": "The list of the issues." },
+            "events": { "$ref": "#/$defs/count", "description": "The issue events." },
+            "comments": { "$ref": "#/$defs/count", "description": "The list of the issue comments." },
+            "milestones": { "$ref": "#/$defs/count" },
+            "blockers": {
+              "$ref": "#/$defs/count",
+              "description": "Blockers in other repositories, one request each."
+            }
+          }
+        },
+        "charged_unknown": {
+          "$ref": "#/$defs/count",
+          "description": "The refreshes of an older pinax, which did not log the routes: their requests are not in charged."
+        }
       }
     },
     "answers": {
@@ -111,8 +139,8 @@
     },
     "not_mirrored": {
       "type": "object",
-      "description": "The reads of the day that the call log gives a reason for: why the mirror did not answer them.",
-      "required": ["calls", "reasons", "without_mirror"],
+      "description": "The reads of the day, other than gh api, that the call log gives a reason for: why the mirror did not answer them.",
+      "required": ["calls", "reasons", "without_mirror", "failed_refresh"],
       "additionalProperties": false,
       "properties": {
         "calls": { "$ref": "#/$defs/count" },
@@ -126,7 +154,7 @@
             "properties": {
               "reason": {
                 "type": "string",
-                "description": "As in the call log, no-store without its repository."
+                "description": "As in the call log, no-store and refresh without their repository."
               },
               "calls": { "$ref": "#/$defs/count" }
             }
@@ -141,6 +169,41 @@
             "additionalProperties": false,
             "properties": {
               "repo": { "type": "string", "description": "<owner>/<repo>." },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        },
+        "failed_refresh": {
+          "type": "array",
+          "description": "The repositories whose refresh failed, the most frequent first, then by name. A call a log of an older pinax gives the plain reason refresh is in none.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "repo": { "type": "string", "description": "<owner>/<repo>." },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
+      }
+    },
+    "not_cached": {
+      "type": "object",
+      "description": "The gh api GETs of the day that the call log gives a reason for: why the ETag cache did not answer them.",
+      "required": ["calls", "reasons"],
+      "additionalProperties": false,
+      "properties": {
+        "calls": { "$ref": "#/$defs/count" },
+        "reasons": {
+          "type": "array",
+          "description": "The most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["reason", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "reason": { "type": "string", "description": "As in the call log." },
               "calls": { "$ref": "#/$defs/count" }
             }
           }

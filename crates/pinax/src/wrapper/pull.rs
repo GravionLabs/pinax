@@ -1,7 +1,8 @@
-//! `gh pr view <n> --json <fields>` read live from the REST API through the
+//! `gh pr view [<n>|<branch>] --json <fields>` read live from the REST API through the
 //! `ETag` cache, for fields the mirror does not hold: a push does not go
 //! through the wrapper, so the head commit of a copy may be an old one. GitHub
-//! confirms every answer, and an unchanged pull request costs no quota.
+//! confirms every answer, and an unchanged pull request costs no quota. For a
+//! branch the copy, refreshed by `max-age`, gives the number.
 //!
 //! As in the mirror, only output that is exactly that of `gh` is printed.
 //! Anything else gives no answer, and the caller runs the real `gh`.
@@ -11,8 +12,9 @@ use std::ffi::OsString;
 
 use serde_json::Value;
 
-use super::mirror::{Selector, Target, null, parse_pull, string};
+use super::mirror::{self, Selector, Target, null, parse_pull, string};
 use super::{Gh, cache, stale};
+use crate::sync::Environment;
 
 /// The fields of `gh pr view --json` the REST answer has as `gh` prints them.
 /// `mergeable` and `mergeStateStatus` are left out: GitHub computes them later,
@@ -35,31 +37,72 @@ pub(super) const FIELDS: [&str; 14] = [
 ];
 
 /// What the call prints, from a revalidated or a new REST answer.
-pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<cache::Answer> {
+pub(super) fn answer(
+    gh: &Gh,
+    args: &[OsString],
+    environment: &dyn Environment,
+) -> Option<cache::Answer> {
     cache::may_answer().ok()?;
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
     let call = parse_pull(&args, |field| FIELDS.contains(&field)).ok()?;
-    let Target::PullView(Selector::Number(number)) = call.target else {
+    let Target::PullView(selector) = call.target else {
         return None;
     };
-    // Asked before the request, so a missing `jq` costs nothing.
+    // A branch whose fields the copy all holds is the mirror's to answer: it
+    // found no answer, and looking again would only refresh again.
+    let by_branch = !matches!(selector, Selector::Number(_));
+    if by_branch && call.fields.iter().all(|field| mirror::holds_pull(field)) {
+        return None;
+    }
+    // Asked before the refresh and the request, so a missing `jq` costs nothing.
     let jq = match call.jq {
         Some(filter) => Some((cache::find_jq()?, filter)),
         None => None,
+    };
+    let branch = match selector {
+        Selector::Number(_) => None,
+        Selector::Branch(name) => Some(name.to_owned()),
+        Selector::Current => Some(mirror::current_branch()?),
     };
     let (host, owner, repo) = stale::repository(call.repo)?;
     if !(is_name(&owner) && is_name(&repo)) {
         return None;
     }
+    let number = match (selector, &branch) {
+        (Selector::Number(number), _) => number,
+        (_, Some(branch)) => {
+            let repository = (host.as_str(), owner.as_str(), repo.as_str());
+            mirror::branch_pull_number(gh, environment, repository, branch)?
+        }
+        (_, None) => return None,
+    };
     let route = format!("repos/{owner}/{repo}/pulls/{number}");
-    let read = cache::fetch(gh, &cache::Read::of(&route, &host))?;
+    let read = cache::fetch(gh, &cache::Read::of(&route, &host)).ok()?;
     let pull: Value = serde_json::from_slice(&read.stdout).ok()?;
+    if let Some(branch) = &branch
+        && !is_head(&pull, branch)
+    {
+        return None;
+    }
     let json = render(&pull, &call.fields)? + "\n";
     let stdout = match jq {
         Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes())?,
         None => json.into_bytes(),
     };
     Some(cache::Answer { stdout, ..read })
+}
+
+/// Whether `gh pr view` takes the pull request of the REST answer for the
+/// branch: it has that head in the repository itself (`gh` names the head of a
+/// fork `<owner>:<branch>`), and it is open or the branch is not the default
+/// one.
+fn is_head(pull: &Value, branch: &str) -> bool {
+    let text = |path: &str| pull.pointer(path).and_then(Value::as_str);
+    text("/head/ref") == Some(branch)
+        && text("/head/repo/full_name")
+            .is_some_and(|head| Some(head) == text("/base/repo/full_name"))
+        && (text("/state") == Some("open")
+            || text("/base/repo/default_branch").is_some_and(|default| default != branch))
 }
 
 /// A name that is one segment of a route.

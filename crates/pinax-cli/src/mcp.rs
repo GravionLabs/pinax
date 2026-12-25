@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
-    current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
+    copy_of, current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
     ready_filter, refresh, search, status_of,
 };
 use crate::since;
@@ -47,7 +47,8 @@ const TOOLS: [Tool; 10] = [
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
                       other kinds and hold labels; by number, or with sort unblocks what most \
-                      open issues wait for first",
+                      open issues wait for first; replaces `gh issue list --label ready` \
+                      and a read of each blocker",
         arguments: &[
             ("labeled_ready", "boolean", false),
             ("milestone", "string", false),
@@ -59,21 +60,23 @@ const TOOLS: [Tool; 10] = [
     },
     Tool {
         name: "blocked",
-        description: "Open issues with an open or unknown blocker",
+        description: "Open issues with an open or unknown blocker; replaces `gh issue list` and \
+                      a read of each blocker",
         arguments: &[("owner", "string", false)],
         schema: include_str!("../../../schema/blocked.schema.json"),
         other: None,
     },
     Tool {
         name: "show",
-        description: "One issue with body, links and comments",
+        description: "One issue with body, links and comments; replaces `gh issue view`",
         arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/show.schema.json"),
         other: None,
     },
     Tool {
         name: "tree",
-        description: "An issue and its sub-issues",
+        description: "An issue and its sub-issues; replaces \
+                      `gh api repos/{owner}/{repo}/issues/{nr}/sub_issues`",
         arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/tree.schema.json"),
         other: None,
@@ -81,21 +84,24 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "milestone",
         description: "The fields and issues of a milestone, found by title, M<n> or version; \
-                      all milestones without a title",
+                      all milestones without a title; replaces \
+                      `gh api repos/{owner}/{repo}/milestones`",
         arguments: &[("title", "string", false), ("owner", "string", false)],
         schema: include_str!("../../../schema/milestone.schema.json"),
         other: Some(include_str!("../../../schema/milestones.schema.json")),
     },
     Tool {
         name: "refresh",
-        description: "Bring the local copy up to date now; full reads all issues again",
+        description: "Bring the local copy up to date now; full reads all issues again; replaces \
+                      reading them anew with `gh issue list`",
         arguments: &[("full", "boolean", false)],
         schema: include_str!("../../../schema/refresh.schema.json"),
         other: None,
     },
     Tool {
         name: "status",
-        description: "Store path, age, last full resync, last quota cost and rate-limit wait",
+        description: "Store path, age, last full resync, last quota cost and rate-limit wait; \
+                      replaces `gh api rate_limit`",
         arguments: &[],
         schema: include_str!("../../../schema/status.schema.json"),
         other: None,
@@ -105,7 +111,8 @@ const TOOLS: [Tool; 10] = [
         description: "All issues with parent and blockers, the most recently updated first; \
                       state is open unless named; only those with every one of the labels, \
                       the milestone, the assignee, the parent issue and a change since \
-                      updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339)",
+                      updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339); \
+                      replaces `gh issue list`",
         arguments: &[
             ("state", "string", false),
             ("limit", "integer", false),
@@ -123,7 +130,7 @@ const TOOLS: [Tool; 10] = [
         description: "Issues whose title, body or comments match the query, the best first; \
                       the query is plain words, all of which must occur; with fts true it is \
                       FTS5 query syntax: \"phrases\", OR, NOT, prefixes word*; \
-                      state is open unless named, limit 20 unless named",
+                      state is open unless named, limit 20 unless named; replaces `gh search issues`",
         arguments: &[
             ("query", "string", true),
             ("fts", "boolean", false),
@@ -136,7 +143,7 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "prs",
         description: "Pull requests with the issues they close, the most recently updated \
-                      first; state is open unless named",
+                      first; state is open unless named; replaces `gh pr list`",
         arguments: &[("state", "string", false), ("limit", "integer", false)],
         schema: include_str!("../../../schema/prs.schema.json"),
         other: None,
@@ -171,6 +178,14 @@ impl Tool {
                 required.push(name);
             }
         }
+        properties.insert(
+            "repo".to_owned(),
+            json!({
+                "type": "string",
+                "description": "[host/]owner/repo of a mirrored repository; without it, \
+                                the repository of the server",
+            }),
+        );
         let mut output: Value = serde_json::from_str(self.schema)?;
         if let Some(other) = self.other {
             let other: Value = serde_json::from_str(other)?;
@@ -307,23 +322,34 @@ struct Full {
     full: bool,
 }
 
-/// The repository and account every call of this server reads.
+/// The repository of this server, when it has one, and its account.
 struct Server {
-    repository: Repository,
+    repository: Option<Repository>,
     account: Option<String>,
 }
 
 impl Server {
     /// The answer of one tool; `None` for a tool this server does not have.
-    fn call(&self, name: &str, arguments: Value) -> Option<Result<Value, Failure>> {
+    fn call(&self, name: &str, mut arguments: Value) -> Option<Result<Value, Failure>> {
+        if !TOOLS.iter().any(|tool| tool.name == name) {
+            return None;
+        }
+        // Taken out here: every tool has it.
+        let repo = match self.named(&mut arguments) {
+            Ok(repo) => repo,
+            Err(failure) => return Some(Err(failure)),
+        };
+        let repo = repo.as_ref();
         Some(match name {
             "list" => arguments_of(arguments)
                 .and_then(ListArguments::filter)
-                .and_then(|filter| self.asked(name, |mirror| value(&issues(mirror, &filter)?))),
+                .and_then(|filter| {
+                    self.asked(name, repo, |mirror| value(&issues(mirror, &filter)?))
+                }),
             "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
-                self.asked(name, |mirror| value(&prs(mirror, state, limit)?))
+                self.asked(name, repo, |mirror| value(&prs(mirror, state, limit)?))
             }),
-            "search" => arguments_of(arguments).and_then(|asked| self.search(&asked)),
+            "search" => arguments_of(arguments).and_then(|asked| self.search(repo, &asked)),
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
                      labeled_ready,
@@ -341,7 +367,7 @@ impl Server {
                             &filter,
                         )?);
                     }
-                    self.asked(name, |mirror| {
+                    self.asked(name, repo, |mirror| {
                         if let Some(title) = &filter.milestone {
                             found(mirror.milestone(title)?, || {
                                 format!("no milestone {title:?}")
@@ -358,15 +384,15 @@ impl Server {
                     None,
                     Interface::Mcp,
                 )?),
-                None => self.asked(name, |mirror| value(&mirror.blocked()?)),
+                None => self.asked(name, repo, |mirror| value(&mirror.blocked()?)),
             }),
             "show" => arguments_of(arguments).and_then(|Number { nr }| {
-                self.asked(name, |mirror| {
+                self.asked(name, repo, |mirror| {
                     value(&found(mirror.show(nr)?, || format!("no issue #{nr}"))?)
                 })
             }),
             "tree" => arguments_of(arguments).and_then(|Number { nr }| {
-                self.asked(name, |mirror| {
+                self.asked(name, repo, |mirror| {
                     value(&found(mirror.tree(nr)?, || format!("no issue #{nr}"))?)
                 })
             }),
@@ -384,16 +410,21 @@ impl Server {
                         None => value(&milestones_across(&owner, account, None, Interface::Mcp)?),
                     };
                 }
-                self.asked(name, |mirror| match title {
+                self.asked(name, repo, |mirror| match title {
                     Some(title) => value(&found(mirror.milestone(&title)?, || {
                         format!("no milestone {title:?}")
                     })?),
                     None => value(&mirror.milestones()?),
                 })
             }),
-            "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(full)),
+            "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(repo, full)),
             "status" => arguments_of(arguments).and_then(|NoArguments {}| {
-                let (status, _) = status_of(Some(&self.repository), self.account.as_deref())?;
+                let repository = match repo {
+                    // Says so when there is none, and creates nothing.
+                    Some(repo) => copy_of(repo).map(|_| repo)?,
+                    None => self.own()?,
+                };
+                let (status, _) = status_of(Some(repository), self.account.as_deref())?;
                 let mut answer = value(&status)?;
                 answer["as_of"] = json!(status.last_refresh);
                 Ok(answer)
@@ -402,30 +433,77 @@ impl Server {
         })
     }
 
-    fn search(&self, arguments: &SearchArguments) -> Result<Value, Failure> {
+    fn search(
+        &self,
+        repo: Option<&Repository>,
+        arguments: &SearchArguments,
+    ) -> Result<Value, Failure> {
         let &SearchArguments {
             ref query,
             fts,
             state,
             limit,
         } = arguments;
-        self.asked("search", |mirror| {
+        self.asked("search", repo, |mirror| {
             value(&search(mirror, query, fts, state, limit)?)
         })
     }
 
-    /// An owner of the host of this server's repository.
+    /// The host of an `owner`, and of a `repo` that names none.
+    fn host(&self) -> &str {
+        self.repository
+            .as_ref()
+            .map_or("github.com", Repository::host)
+    }
+
+    /// Takes the argument `repo` out of the arguments of a call.
+    fn named(&self, arguments: &mut Value) -> Result<Option<Repository>, Failure> {
+        let repo = arguments
+            .as_object_mut()
+            .and_then(|arguments| arguments.remove("repo"));
+        let Some(repo) = repo.filter(|repo| !repo.is_null()) else {
+            return Ok(None);
+        };
+        if !arguments["owner"].is_null() {
+            return Err(Failure::Usage(
+                "invalid arguments: name either `repo` or `owner`".to_owned(),
+            ));
+        }
+        let repo: String = arguments_of(repo)?;
+        Repository::parse_on(&repo, self.host())
+            .map(Some)
+            .map_err(|reason| Failure::Usage(format!("invalid repo: {reason}")))
+    }
+
+    /// An owner of the host of this server.
     fn owner(&self, owner: &str) -> Result<Owner, Failure> {
-        Owner::of(self.repository.host(), owner).map_err(Failure::Usage)
+        Owner::of(self.host(), owner).map_err(Failure::Usage)
     }
 
-    fn open(&self) -> Result<Mirror, Failure> {
-        open(Some(&self.repository))
+    /// The repository of a call without `repo`.
+    fn own(&self) -> Result<&Repository, Failure> {
+        self.repository.as_ref().ok_or_else(|| {
+            Failure::Usage(
+                "this server has no repository of its own: name one with the argument `repo`"
+                    .to_owned(),
+            )
+        })
     }
 
-    fn current(&self) -> Result<Current, Failure> {
+    /// The store of `repo`, which has to be a copy, else that of the
+    /// repository of this server, which is created when it is missing.
+    fn open(&self, repo: Option<&Repository>) -> Result<Mirror, Failure> {
+        match repo {
+            Some(repo) => copy_of(repo),
+            None => open(Some(self.own()?)),
+        }
+    }
+
+    fn current(&self, repo: Option<&Repository>) -> Result<Current, Failure> {
+        let mirror = self.open(repo)?;
+        let named = repo.map(|_| mirror.full_name());
         // The age of the copy that needs a refresh is that of the command line.
-        current(self.open()?, self.account.clone(), None, None)
+        current(mirror, self.account.clone(), None, named.as_deref())
     }
 
     /// What `ask` reads from the current store; an answer is logged as the
@@ -433,9 +511,10 @@ impl Server {
     fn asked(
         &self,
         name: &str,
+        repo: Option<&Repository>,
         ask: impl FnOnce(&Mirror) -> Result<Value, Failure>,
     ) -> Result<Value, Failure> {
-        let Current { mirror, stale } = self.current()?;
+        let Current { mirror, stale } = self.current(repo)?;
         let mut answer = ask(&mirror)?;
         if stale {
             answer["stale"] = json!(true);
@@ -444,14 +523,14 @@ impl Server {
         Ok(answer)
     }
 
-    fn refresh(&self, full: bool) -> Result<Value, Failure> {
+    fn refresh(&self, repo: Option<&Repository>, full: bool) -> Result<Value, Failure> {
         let options = RefreshOptions {
             account: self.account.clone(),
             full,
             force: true,
             ..RefreshOptions::default()
         };
-        let (mirror, done) = refresh(self.open()?, &options)?;
+        let (mirror, done) = refresh(self.open(repo)?, &options)?;
         let done = Refreshed::from(done);
         let mut answer = value(&done)?;
         answer["as_of"] = json!(mirror.status()?.last_refresh);
@@ -571,16 +650,14 @@ fn stdin_lines() -> mpsc::Receiver<Vec<u8>> {
     receiver
 }
 
-/// Serves until stdin closes.
+/// Serves until stdin closes. Without `repository` it takes that of `origin`;
+/// without one there too, each call has to name its repository or owner.
 pub(crate) fn serve(
     repository: Option<Repository>,
     account: Option<String>,
 ) -> Result<(), Failure> {
     let server = Server {
-        repository: match repository {
-            Some(repository) => repository,
-            None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned()))?,
-        },
+        repository: repository.or_else(|| Repository::of_origin().ok()),
         account,
     };
     let mut stdout = io::stdout().lock();

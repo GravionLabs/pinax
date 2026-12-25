@@ -30,14 +30,25 @@ The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#w
 
 ## Reads not answered from the mirror
 
-Under the totals of the day, not of each hour, the report says why `gh issue view|list` and `gh pr view|list` calls were not answered from the mirror, and names the repositories that have no copy:
+Under the totals of the day, not of each hour, the report says why `gh issue view|list` and `gh pr view|list` calls were not answered from the mirror, and names the repositories whose refresh failed and those that have no copy:
 
 ```text
-not from the mirror: 104 calls: no-store 41, no-json 30, field:comments 21, tty 12
+not from the mirror: 107 calls: no-store 41, no-json 30, field:comments 21, tty 12, refresh 3
+failed refresh: gravionlabs/pinax 3
 without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 ```
 
-The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the second. [`pinax refresh --missing`](/commands#create-the-missing-copies) creates the copies of the repositories with 5 calls or more. A day without reasons has neither line. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`) and `without_mirror` (`repo`, `calls`), with empty lists on such a day.
+The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the `without a mirror` line; `refresh:<owner>/<repo>` counts as `refresh` and by repository in the `failed refresh` line, most calls first. A [`search:<names>`](/gh-wrapper#searches) reason is counted like any other, one for each combination of names. A day without such calls has no such line. A call an older pinax logged with the plain reason `refresh` is counted, but names no repository. [`pinax refresh --missing`](/commands#create-the-missing-copies) creates the copies of the repositories with 5 calls or more. A day without reasons has none of these lines. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`), `without_mirror` and `failed_refresh` (`repo`, `calls`), with empty lists on such a day.
+
+## Reads not answered from the cache
+
+In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache):
+
+```text
+not from the cache: 1012 calls: flag:--paginate 954, status:404 31, jq 20, off 7
+```
+
+The reasons are those of the [call log](/gh-wrapper#log), the most frequent first, then by name. A reason on an `api` line counts here, any other for the mirror. A `gh api` GET an older pinax logged without a reason counts for neither. A day without such reasons has no such line. `--json` has the same as `not_cached`: `calls` and `reasons` (`reason`, `calls`), with an empty list on such a day.
 
 ## Estimated quota
 
@@ -59,9 +70,12 @@ The refreshes of the mirror are the exception: their numbers are those the refre
 
 ```text
 mirror refreshes: 3, REST calls 15 (12 free), GraphQL points 9
+charged REST requests: issues 1, events 1, comments 0, milestones 0, blockers 1; unknown for 1 refresh
 ```
 
 A refresh logged by an older pinax has no count of free requests, so they count as 0. `--json` has the free requests as `mirror.rest_not_modified`.
+
+The second line sums the [charged requests by kind](/refresh#cost) of the day; the text has it for the day only. A refresh logged by an older pinax does not say them: the line names how many such refreshes there were (`unknown for <n> refreshes`), and their requests are in no kind. `--json` has the sums as `mirror.charged` (`issues`, `events`, `comments`, `milestones`, `blockers`) and that number as `mirror.charged_unknown`, both also for each hour. A line of the refresh log whose last column cannot be read is left out like any other broken line.
 
 The refreshes of the mirror, with their REST calls and GraphQL points, are a row of their own and not part of the calls.
 

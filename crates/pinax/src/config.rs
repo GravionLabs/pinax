@@ -9,6 +9,7 @@ use serde::Serialize;
 use toml_edit::{Array, Document, DocumentMut, Item, Table, TableLike, value};
 
 const MAX_AGE: &str = "max-age";
+const CACHE_SIZE: &str = "cache-size";
 const PROJECT_STATUS: &str = "project-status";
 const READY_KINDS: &str = "ready-kinds";
 const HOLD_LABELS: &str = "hold-labels";
@@ -17,8 +18,8 @@ const ACCOUNTS: &str = "accounts";
 /// Why the configuration cannot be read or changed.
 #[derive(Debug)]
 pub enum Error {
-    /// Not `max-age`, `project-status`, `ready-kinds`, `hold-labels`,
-    /// `accounts.<host>` or `accounts.<host>/<owner>`.
+    /// Not `max-age`, `cache-size`, `project-status`, `ready-kinds`,
+    /// `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`.
     UnknownKey(String),
     /// A value the key cannot have.
     InvalidValue { key: String, reason: &'static str },
@@ -31,8 +32,8 @@ impl fmt::Display for Error {
         match self {
             Self::UnknownKey(key) => write!(
                 f,
-                "unknown key {key:?}: use max-age, project-status, ready-kinds, hold-labels, \
-                 accounts.<host> or accounts.<host>/<owner>"
+                "unknown key {key:?}: use max-age, cache-size, project-status, ready-kinds, \
+                 hold-labels, accounts.<host> or accounts.<host>/<owner>"
             ),
             Self::InvalidValue { key, reason } => write!(f, "invalid value for {key}: {reason}"),
             Self::File { path, reason } => {
@@ -49,6 +50,8 @@ impl std::error::Error for Error {}
 pub enum Key {
     /// The default of `--max-age`, in seconds.
     MaxAge,
+    /// The limit of the `ETag` cache of the `gh` wrapper, in MiB.
+    CacheSize,
     /// Whether a refresh reads the Project Status of issues.
     ProjectStatus,
     /// The kinds of issues `ready` lists; every kind when empty.
@@ -64,6 +67,7 @@ impl Key {
     fn entry(&self) -> String {
         match self {
             Self::MaxAge => MAX_AGE.to_owned(),
+            Self::CacheSize => CACHE_SIZE.to_owned(),
             Self::ProjectStatus => PROJECT_STATUS.to_owned(),
             Self::ReadyKinds => READY_KINDS.to_owned(),
             Self::HoldLabels => HOLD_LABELS.to_owned(),
@@ -82,6 +86,7 @@ impl FromStr for Key {
     fn from_str(text: &str) -> Result<Self, Error> {
         match text {
             MAX_AGE => return Ok(Self::MaxAge),
+            CACHE_SIZE => return Ok(Self::CacheSize),
             PROJECT_STATUS => return Ok(Self::ProjectStatus),
             READY_KINDS => return Ok(Self::ReadyKinds),
             HOLD_LABELS => return Ok(Self::HoldLabels),
@@ -123,6 +128,8 @@ impl fmt::Display for Key {
 #[serde(untagged)]
 pub enum Setting {
     Seconds(u64),
+    /// From 1 up.
+    Mebibytes(u64),
     Switch(bool),
     Names(Vec<String>),
     Account(String),
@@ -146,6 +153,11 @@ impl Setting {
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .map(Self::Seconds)
                 .ok_or_else(|| invalid("expected a number of seconds")),
+            Key::CacheSize => text
+                .parse::<i64>()
+                .ok()
+                .and_then(mebibytes)
+                .ok_or_else(|| invalid("expected a whole number of MiB from 1 up")),
             Key::ProjectStatus => text
                 .parse()
                 .map(Self::Switch)
@@ -173,7 +185,9 @@ impl Setting {
     fn item(&self) -> Item {
         match self {
             // `parse` and `read` keep the number within an integer of TOML.
-            Self::Seconds(seconds) => value(i64::try_from(*seconds).unwrap_or(i64::MAX)),
+            Self::Seconds(number) | Self::Mebibytes(number) => {
+                value(i64::try_from(*number).unwrap_or(i64::MAX))
+            }
             Self::Switch(on) => value(*on),
             Self::Names(names) => value(names.iter().map(String::as_str).collect::<Array>()),
             Self::Account(name) => value(name.as_str()),
@@ -184,12 +198,18 @@ impl Setting {
 impl fmt::Display for Setting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Seconds(seconds) => seconds.fmt(f),
+            Self::Seconds(number) | Self::Mebibytes(number) => number.fmt(f),
             Self::Switch(on) => on.fmt(f),
             Self::Names(names) => f.write_str(&names.join(",")),
             Self::Account(name) => f.write_str(name),
         }
     }
+}
+
+/// The setting of a number of MiB, which is 1 or more.
+fn mebibytes(number: i64) -> Option<Setting> {
+    let number = u64::try_from(number).ok().filter(|number| *number > 0)?;
+    Some(Setting::Mebibytes(number))
 }
 
 /// Whether `name` can be the name of a kind or a label.
@@ -245,8 +265,8 @@ impl Config {
             .transpose()
     }
 
-    /// Every setting of the file that pinax knows: `max-age`, `project-status`,
-    /// `ready-kinds`, `hold-labels`, then the accounts.
+    /// Every setting of the file that pinax knows: `max-age`, `cache-size`,
+    /// `project-status`, `ready-kinds`, `hold-labels`, then the accounts.
     ///
     /// # Errors
     ///
@@ -256,6 +276,7 @@ impl Config {
         let mut all = Vec::new();
         for key in [
             Key::MaxAge,
+            Key::CacheSize,
             Key::ProjectStatus,
             Key::ReadyKinds,
             Key::HoldLabels,
@@ -399,7 +420,11 @@ impl Config {
             document = DocumentMut::new();
         }
         match key {
-            Key::MaxAge | Key::ProjectStatus | Key::ReadyKinds | Key::HoldLabels => {
+            Key::MaxAge
+            | Key::CacheSize
+            | Key::ProjectStatus
+            | Key::ReadyKinds
+            | Key::HoldLabels => {
                 document.insert(&key.entry(), setting.item());
             }
             Key::Account { .. } => {
@@ -429,9 +454,11 @@ impl Config {
         key: &Key,
     ) -> Result<Option<&'a dyn TableLike>, Error> {
         match key {
-            Key::MaxAge | Key::ProjectStatus | Key::ReadyKinds | Key::HoldLabels => {
-                Ok(Some(document.as_table()))
-            }
+            Key::MaxAge
+            | Key::CacheSize
+            | Key::ProjectStatus
+            | Key::ReadyKinds
+            | Key::HoldLabels => Ok(Some(document.as_table())),
             Key::Account { .. } => document
                 .get(ACCOUNTS)
                 .map(|item| {
@@ -449,6 +476,9 @@ impl Config {
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .map(Setting::Seconds)
                 .ok_or_else(|| self.error("max-age is not a number of seconds".to_owned())),
+            Key::CacheSize => item.as_integer().and_then(mebibytes).ok_or_else(|| {
+                self.error("cache-size is not a whole number of MiB from 1 up".to_owned())
+            }),
             Key::ProjectStatus => item
                 .as_bool()
                 .map(Setting::Switch)
@@ -641,6 +671,29 @@ other = true
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cache_size_is_a_whole_number_of_mib_from_1_up() -> Result {
+        let mut file = config("max-age = 5\n");
+        for text in ["", "0", "-1", "1.5", "64MiB", "9223372036854775808"] {
+            assert!(set(&mut file, "cache-size", text).is_err(), "{text}");
+        }
+        set(&mut file, "cache-size", "1")?;
+        assert_eq!(
+            file.list()?,
+            [
+                (Key::MaxAge, Setting::Seconds(5)),
+                (Key::CacheSize, Setting::Mebibytes(1))
+            ]
+        );
+        assert!(file.unset(&Key::CacheSize)?);
+        assert_eq!(file.text, "max-age = 5\n");
+        for value in ["0", "-1", "1.5", "\"1\""] {
+            let file = config(&format!("cache-size = {value}"));
+            assert!(file.get(&Key::CacheSize).is_err(), "{value}");
+        }
+        Ok(())
     }
 
     #[test]

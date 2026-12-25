@@ -1,6 +1,7 @@
 # ADR 0002: Mirror the Project Status of issues
 
-- Status: Proposed
+- Status: Accepted
+- Confirmed: by the owner on 2026-12-25
 - Date: 2026-12-22
 - Issues: #74
 - Builds on: [ADR 0001](0001-pinax-is-a-one-way-read-mirror-of-github-issues.md)
@@ -58,9 +59,9 @@ The first two rows show that Status adds one point on the single page of 100 iss
 
 Limits of the measurement:
 
-- The sandbox had no Project items at the time (the temporary Project of ADR 0001 was deleted), so `projectItems` came back empty. The points count the requests, not the Project rows read; the cost with populated Projects is to be measured in #75 before the first full resync.
+- The sandbox had no Project items at the time (the temporary Project of ADR 0001 was deleted), so `projectItems` came back empty. The points count the requests, not the Project rows read; Consequences has the cost with populated Projects.
 - The eight-issue row asked for issues 1 to 8; issues 5, 6 and 7 do not exist in the sandbox and came back `NOT_FOUND`, which the query still counts as one point.
-- The token used has the scope `project`, so the case without `read:project` was not measured. Its behavior is to be checked in #75 with a token that lacks the scope.
+- The token used has the scope `project`, so the case without `read:project` was not measured. Consequences has the cost of a token that lacks the scope.
 
 Alternatives:
 
@@ -89,7 +90,7 @@ Alternative: **`ready` also requires a Status.** Revisit it once the mirror has 
 
 ## Consequences
 
-- A refresh costs more points: the measured cost is 4 points for 47 issues without the Project fields and 5 with them. Re-measure with populated Projects, and with more than 100 issues, in #75.
+- A refresh costs more points: with populated Projects, the Projects of the issues add 1 point to a page of the full sync (100 issues). A token without `read:project` costs one more query per refresh that reads issues.
 - The copy holds Project Status, which can be up to 30 s old like everything else in the copy.
 - Without `read:project` the Status is empty and `pinax status` says so. Nothing else changes.
 - `ready` and `blocked` can disagree with `list --status` in v1; the docs must say so.
@@ -101,4 +102,4 @@ Each alternative is named under the point it replaces above. The one not covered
 
 ## Implementation
 
-The implementation is #75. It follows the decisions above and measures the cost with populated Projects and without `read:project` before it ships.
+The implementation is #75. It follows the decisions above.

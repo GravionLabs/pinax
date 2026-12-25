@@ -147,7 +147,8 @@ enum Verb {
     Status(Target),
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
-        /// Default: the git remote `origin` of the current directory
+        /// Default: the git remote `origin` of the current directory; without
+        /// one, each tool call names its `repo` or `owner`
         #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
         repo: Option<Repository>,
         #[command(flatten)]
@@ -428,9 +429,14 @@ pub(crate) struct Repository {
 impl Repository {
     /// `[host/]owner/repo`; the host is github.com when it is left out.
     fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_on(text, "github.com")
+    }
+
+    /// `[host/]owner/repo`; the host is `default_host` when it is left out.
+    pub(crate) fn parse_on(text: &str, default_host: &str) -> Result<Self, String> {
         let parts: Vec<&str> = text.split('/').collect();
         let (host, owner, name) = match *parts.as_slice() {
-            [owner, name] => ("github.com", owner, name),
+            [owner, name] => (default_host, owner, name),
             [host, owner, name] => (host, owner, name),
             _ => return Err("expected [host/]owner/repo".to_owned()),
         };
@@ -630,6 +636,18 @@ pub(crate) fn open(repository: Option<&Repository>) -> Result<Mirror, Failure> {
         &repository.owner,
         &repository.name,
     )?)
+}
+
+/// The copy of a repository a call names. Nothing is created for one that has
+/// none.
+pub(crate) fn copy_of(repository: &Repository) -> Result<Mirror, Failure> {
+    let Repository { host, owner, name } = repository;
+    match Mirror::existing(host, owner, name)? {
+        Some(mirror) if mirror.is_refreshed()? => Ok(mirror),
+        _ => Err(Failure::Error(format!(
+            "no copy of {repository}: create one with `pinax refresh --repo {repository}`"
+        ))),
+    }
 }
 
 /// Refreshes the store. A first refresh that fails leaves none behind.
@@ -2024,10 +2042,33 @@ fn status_table(status: &Status) -> String {
     ] {
         line(&mut text, &row);
     }
+    if is_full_resync_deferred(status) {
+        line(
+            &mut text,
+            "full resync: deferred while less than 20 % of the quota is left, \
+             for 72 hours at most",
+        );
+    }
     if let Some(until) = &status.rate_limited_until {
         line(&mut text, &format!("rate limit: no refresh before {until}"));
     }
+    if let (Some(at), Some(reason)) = (&status.last_failure_at, &status.last_failure_reason) {
+        line(&mut text, &format!("last failed refresh: {at}: {reason}"));
+    }
     text
+}
+
+/// Whether the last refresh is more than a day after the last full resync: it
+/// then found one due and left it for later.
+fn is_full_resync_deferred(status: &Status) -> bool {
+    let time = |text: &Option<String>| since::parse(text.as_deref()?).ok();
+    let (Some(refresh), Some(full)) = (time(&status.last_refresh), time(&status.last_full_resync))
+    else {
+        return false;
+    };
+    refresh
+        .duration_since(full)
+        .is_ok_and(|age| age > Duration::from_hours(24))
 }
 
 #[cfg(test)]
@@ -2063,6 +2104,32 @@ mod tests {
             "",
         ] {
             assert_eq!(Repository::of_remote(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_full_resync_is_deferred_more_than_a_day_after_the_last_one() {
+        let mut status = Status {
+            repository: "github.com/o/r".to_owned(),
+            store: PathBuf::new(),
+            last_refresh: None,
+            age_seconds: None,
+            last_full_resync: Some("2026-12-01T10:00:00Z".to_owned()),
+            last_cost: None,
+            project_scope_missing: false,
+            rate_limited_until: None,
+            last_failure_at: None,
+            last_failure_reason: None,
+        };
+        assert!(!is_full_resync_deferred(&status), "never refreshed");
+        for (refresh, expected) in [
+            ("2026-12-02T10:00:00Z", false),
+            ("2026-12-02T10:00:01Z", true),
+            // A clock that was set back.
+            ("2026-11-01T10:00:00Z", false),
+        ] {
+            status.last_refresh = Some(refresh.to_owned());
+            assert_eq!(is_full_resync_deferred(&status), expected, "{refresh}");
         }
     }
 

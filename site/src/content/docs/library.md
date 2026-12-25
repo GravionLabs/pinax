@@ -20,6 +20,13 @@ Two projects use it:
 
 A second state directory on a machine means a second copy of a repository, with its own refreshes.
 
+## A shared store
+
+Every pinax on a machine uses the same store of a repository: the CLI, the `gh` wrapper and the programs that embed the library, each at its own version. Only a different [state directory](/configuration#where-the-data-is) keeps them apart. For a program that embeds pinax this means:
+
+- A release with a new migration of the store makes every older pinax on the machine refuse the store: as soon as a newer one has opened it, the older one cannot open it and fails with `Error::NewerSchema` ("the store has schema version N, this pinax supports up to version M; update pinax"). A program that embeds the library therefore has to update with such a release. The [changelog](https://github.com/GravionLabs/pinax/blob/main/CHANGELOG.md) marks a change with a new migration as **Breaking**.
+- The same schema does not mean the same behavior. An older library on a shared store refreshes it by its older rules, and no error shows it. For example, a library older than v0.22.0 moves the [watermark](/refresh#when-the-watermark-moves) and asks GitHub after [a rate-limit answer](/refresh#after-a-rate-limit-answer) by its old rules, which can undo part of what a newer pinax saves.
+
 ## Example
 
 ```rust
@@ -58,7 +65,7 @@ A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirr
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
 | `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
-| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). Its `rate_limited_until` is `None` until `Status::read_rate_limit_in(environment, account)` looks for [a wait](/refresh#after-a-rate-limit-answer). |
+| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). Its `rate_limited_until` is `None` until `Status::read_rate_limit_in(environment, account)` looks for [a wait](/refresh#after-a-rate-limit-answer). `last_failure_at` and `last_failure_reason` hold the time and reason of the [last failed refresh](/refresh#what-a-failed-refresh-leaves), both `None` without a record. |
 | `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `repository` | The `RepositoryInfo` of the last full resync: node id, name, `name_with_owner`, URL, owner and default branch, in the case GitHub writes them. `None` before the first one. `default_branch` is `None` without a branch or when the token could not read it. |
@@ -161,9 +168,13 @@ The store keeps the index in step with every write and fills it when a store of 
 
 After [a rate-limit answer](/refresh#after-a-rate-limit-answer) every refresh with that token, of any repository of the host and also `Mirror::refresh`, sends no request before the named time and fails with `Error::Transport`, whose reason names the time. The record is below the root of the store (`rate-limit/`), so mirrors opened with `Mirror::open_in` in one directory share it.
 
+After a refresh that could not reach the host or got a server error, a refresh of any repository of that host fails with `Error::Transport` and sends no request during [the pause](/refresh#after-a-failed-connection), unless `RefreshOptions::force` is set. Its record is below the root of the store too (`outage/`).
+
 ## Token and environment
 
 `refresh` chooses the token by the [account rules](/configuration#accounts). `Mirror::refresh_in` takes an implementation of `pinax::sync::Environment` instead of the process environment: variables, `gh` tokens, the configuration file, the API endpoints and the clock.
+
+The free check of a refresh holds only for [the token that stored the `ETag`s](/refresh#the-token-and-the-etags), so a program that refreshes a shared copy with another token than the refresh before pays for every list once, and the token after it pays again.
 
 ## Other modules
 

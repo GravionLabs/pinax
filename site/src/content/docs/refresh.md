@@ -11,7 +11,7 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 The [`gh` wrapper](/gh-wrapper) refreshes in the same way, with one exception: for `gh issue view` of an issue an old copy holds and has no stale mark for, it [reads that issue alone](/gh-wrapper#an-old-copy-one-read-of-the-issue) through its `ETag` cache. Such a read is not a refresh: the copy and its age stay as they are, and it is in the call log, not in the refresh log.
 
-`pinax refresh` always asks GitHub, and fails when GitHub does.
+`pinax refresh` always asks GitHub, also during [the pause after an outage](#after-a-failed-connection), and fails when GitHub does.
 
 When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
 
@@ -29,9 +29,22 @@ Such an answer is always marked. The JSON has `"stale": true` beside `as_of` (th
 pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
 ```
 
-The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again, after a rate-limit answer only once [the wait](#after-a-rate-limit-answer) is over. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
+The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so a later query tries again: after a rate-limit answer once [the wait](#after-a-rate-limit-answer) is over, after a failed connection or a server error once [the pause](#after-a-failed-connection) is. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
 
 Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+
+## After a failed connection
+
+A refresh that could not reach the host, or got a server error (HTTP 5xx), pauses that host: for 30 seconds no refresh of any of its repositories sends a request. Each further failure in a row doubles the pause, up to 15 minutes, and a successful refresh ends it. Refreshes that fail at the same time count as one failure.
+
+During the pause:
+
+- a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr says until when no attempt is made (`outage: no attempt before <time>`), also for a repository that did not fail itself,
+- a first query without a copy fails and names the time,
+- the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
+- `pinax refresh` (also `--full` and `--missing`), [`pinax init`](/commands) and the MCP tool `refresh` ignore the pause and ask GitHub.
+
+No other failure starts a pause: no token, HTTP 401 or 404, a missing permission, or a [rate-limit answer](#after-a-rate-limit-answer), which names its own time. The pause is per host, whatever the token; another host is not held back. Where the record is: [Where the data is](/configuration#where-the-data-is).
 
 ## After a rate-limit answer
 
@@ -54,15 +67,29 @@ The first query after that time refreshes again, and a successful refresh remove
 
 ## What a refresh reads
 
-The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL.
+The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments and the milestones in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
 
-The four lists are asked for at the same time; the further pages of one list follow each other, and the GraphQL queries come after the lists. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others, and its cost has all of them.
+The four lists are asked for at the same time; the further pages of one list follow each other. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
 
 ### When the watermark moves
 
-The changed issues and the changed comments are asked for with `since=<watermark>`, and each list has a watermark of its own. It stays where it is while the list is one page (up to 100 entries), so that the next refresh asks the same URL with its `ETag` and pays nothing when nothing changed. An issue or pull request the list names again with the `updatedAt` of the copy is not fetched again, and a comment listed again replaces its copy. When GraphQL does not know a listed number yet, or answers with an older state than the list had, the `ETag` of the issue list is not kept, so that the next refresh gets the list again and reads it.
+The changed issues and the changed comments are asked for with `since=<watermark>`, and each list has a watermark of its own. It stays where it is while the list is one page (up to 30 changed issues, up to 100 changed comments), so that the next refresh asks the same URL with its `ETag` and pays nothing when nothing changed. An issue or pull request the list names again with the `updatedAt` of the copy is not fetched again, and a comment listed again replaces its copy. When GraphQL does not know a listed number yet, or answers with an older state than the list had, the `ETag` of the issue list is not kept, so that the next refresh gets the list again and reads it.
 
 The watermark moves to the newest `updated_at` of the list when the answer has a second page, and every [full resync](#full-resync) sets it anew.
+
+### The token and the `ETag`s
+
+The free check holds for the token that stored the `ETag`s. The copy keeps them by URL, whichever token got them, and GitHub does not confirm an `ETag` for another token. A refresh with another token than the one before therefore pays for every list once, and for the read of each [blocker in another repository](#blockers-in-other-repositories), although nothing changed. It stores its own `ETag`s, so the next refresh with the first token pays all of that once more.
+
+The token of a refresh comes from the first of these, the order of [Accounts](/configuration#accounts): the account the caller names (`--account`), the token variable of the host (such as `GH_TOKEN`), the account of the configuration file, the active `gh` account. A refresh of the [`gh` wrapper](/gh-wrapper) has no named account and takes the rest of that order. So two tokens meet on one copy when, for example, one shell sets `GH_TOKEN` and another does not, or one caller names an account.
+
+Measured on 2026-12-25 with gh 2.108.0 and two tokens of one machine for the same host, the one of `GH_TOKEN` and the one `gh` keeps, on `GET repos/cli/cli/labels?per_page=1`:
+
+- the two bodies were identical and the two `ETag`s differed,
+- the second token with the `ETag` of the first got `200`, and each token with its own `ETag` got `304`,
+- the `Vary` header of the answer names `Authorization`.
+
+Both were tokens of a user. A GitHub App installation token was not measured.
 
 ## Pull requests
 
@@ -80,17 +107,36 @@ A change of a Status does not change the `updatedAt` of the issue; a refresh lea
 
 ## Full resync
 
-All issues, comments and pull requests are read again once a day, with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 
 A failed refresh leaves the copy unchanged.
 
+### The quota reserve
+
+A full resync is the most expensive refresh. When it is due only because a day has passed, the refresh first asks `GET /rate_limit`, which GitHub does not count against the quota and which is not in the cost. No other refresh asks it. When less than 20 % of the limit of `core` or of `graphql` remains, the refresh is incremental and the full resync stays due: it runs with the first refresh after both are at 20 % or more again. A full resync more than 72 hours after the last one runs whatever is left. There is no setting for either value.
+
+Until it runs, deleted and transferred issues, deleted comments and renamed labels stay in the copy. [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 24 hours after the last full resync.
+
+The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
+
+## What a failed refresh leaves
+
+The issues, comments, watermarks and stale marks stay as they are. Beside `store.db`, the file `last-failure.json` gets the time and the reason, readable by its owner only; [`pinax status`](/commands#refresh-and-status) shows both. The reason is one line of at most 500 characters, without the token and without the parameters of a URL. A successful refresh removes the file.
+
+Nothing is recorded:
+
+- when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer) or [the pause after an outage](#after-a-failed-connection), without a token or with a configuration that cannot be read,
+- when the first refresh of a repository fails, which leaves no file and no directory.
+
+A file that cannot be written changes neither the error nor the exit code of the refresh. A program that embeds an older pinax refreshes without removing the file, so a failure older than the last refresh can still show.
+
 ## Blockers in other repositories
 
-A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
+A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), up to 4 at the same time, and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
 
-`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh.
+`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh. After a failed request no further blocker is asked for.
 
 ## How fresh an answer is
 
@@ -100,4 +146,22 @@ A read that decides a write, for example claiming an issue, should read GitHub l
 
 ## Cost
 
-Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, and the REST calls answered with `304`, which GitHub does not charge. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, the REST calls answered with `304`, which GitHub does not charge, and the charged requests by kind. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+
+The last column has `<kind>:<count>` for each kind with a charged request, joined by `,`, in this order, and `-` when none was charged:
+
+| Kind | Requests |
+| --- | --- |
+| `issues` | the list of the issues |
+| `events` | `issues/events` |
+| `comments` | `issues/comments` |
+| `milestones` | the milestones |
+| `blockers` | one issue of another repository per [blocker](#blockers-in-other-repositories) |
+
+```text
+2026-12-25T07:00:00Z	github.com/o/r	5	2	3	issues:1,blockers:1
+```
+
+The kind is the route of the request, in an incremental refresh and in a full resync alike, and a further page of a list counts for its list. The counts add up to the REST calls minus those answered with `304`; a request that got no answer counts as charged, as it is among the REST calls. `GET /rate_limit` and the GraphQL queries are in none.
+
+[`pinax report`](/report) of pinax 0.22 and older skips a line with this column, so its sums miss the refreshes of a newer pinax on the same machine.

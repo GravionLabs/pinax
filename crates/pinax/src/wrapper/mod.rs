@@ -1,6 +1,6 @@
 //! The `gh` wrapper: `pinax gh …` logs one line per call, answers
 //! `gh issue view --json` from the mirror when it can do so exactly, revalidates
-//! plain REST reads, `gh pr view <n> --json` and the comments of `gh issue view`
+//! plain REST reads, `gh pr view --json` and the comments of `gh issue view`
 //! with an `ETag` cache (a `304` costs no quota) and runs every other call of
 //! the real `gh` unchanged. Of a read the caller revalidates itself (`-i` with
 //! an `If-*` header) it reads the status on the way through.
@@ -97,6 +97,7 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     let gh = Gh {
         path: real,
         skip: env::join_paths(&skip).unwrap_or_default(),
+        environment,
     };
     let reason = match mirror::answer(&gh, args, environment) {
         Ok((stdout, None)) => {
@@ -119,13 +120,19 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         Err(reason) => reason,
     };
     let mut unconfirmed = None;
-    let answer = pull::answer(&gh, args)
+    let answer = pull::answer(&gh, args, environment)
         .or_else(|| comments::answer(&gh, args, environment, &mut unconfirmed))
-        .or_else(|| cache::answer(&gh, args));
-    if let Some(answer) = answer {
-        return answered(line.as_deref(), &answer);
-    }
-    let reason = mirror::is_read(args).then(|| unconfirmed.unwrap_or(reason).to_string());
+        .map_or_else(|| cache::answer(&gh, args), Ok);
+    let uncached = match answer {
+        Ok(answer) => return answered(line.as_deref(), &answer),
+        Err(uncached) => uncached,
+    };
+    let reason = if mirror::is_read(args) {
+        Some(unconfirmed.unwrap_or(reason))
+    } else {
+        is_uncached_get(args).then_some(uncached)
+    };
+    let reason = reason.map(|reason| reason.to_string());
     let route = route(args, logged, std::io::stdout().is_terminal());
     if route == Route::Conditional {
         // Logged after the call, which tells the outcome.
@@ -192,17 +199,27 @@ fn route(args: &[OsString], logged: bool, terminal: bool) -> Route {
     }
 }
 
+/// A `gh api` call with the method GET; GraphQL is a POST.
+fn is_api_get(args: &[&str]) -> bool {
+    args.first() == Some(&"api") && log::method_and_call(args).0.eq_ignore_ascii_case("GET")
+}
+
+/// A call whose log line says why the `ETag` cache did not answer it: a `gh
+/// api` GET that is no conditional read of the caller, on a terminal too.
+fn is_uncached_get(args: &[OsString]) -> bool {
+    let words: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    is_api_get(&words) && !is_conditional_read(args)
+}
+
 /// A `gh api` GET with `-i` and an `If-None-Match` or `If-Modified-Since`
 /// header: the caller has its own cache and may get a free `304`.
 fn is_conditional_read(args: &[OsString]) -> bool {
     let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let Some((&"api", rest)) = args.split_first() else {
+    let Some((_, rest)) = args.split_first().filter(|_| is_api_get(&args)) else {
         return false;
     };
-    if !log::method_and_call(&args).0.eq_ignore_ascii_case("GET") {
-        return false;
-    }
     let (mut include, mut conditional) = (false, false);
     let mut rest = rest.iter().copied();
     while let Some(arg) = rest.next() {
@@ -249,12 +266,14 @@ fn reentered() -> bool {
 }
 
 /// The real `gh` and what its children have to know.
-struct Gh {
+struct Gh<'a> {
     path: PathBuf,
     skip: OsString,
+    /// Where the settings of the wrapper come from.
+    environment: &'a dyn Environment,
 }
 
-impl Gh {
+impl Gh<'_> {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
         command
@@ -432,5 +451,18 @@ mod tests {
         ] {
             assert_eq!(routed(args, true, false), Route::Exec, "{args:?}");
         }
+    }
+
+    #[test]
+    fn only_a_get_that_is_no_conditional_read_is_uncached() {
+        let uncached = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(Into::into).collect();
+            is_uncached_get(&args)
+        };
+        let conditional = ["api", "r", "-i", "-H", "If-None-Match: \"x\""];
+        assert!(!uncached(&conditional), "conditional read");
+        assert!(uncached(&["api", "r"]), "plain GET");
+        assert!(!uncached(&["api", "-X", "POST", "r"]), "POST");
+        assert!(!uncached(&["api", "graphql", "-f", "query={a}"]), "graphql");
     }
 }

@@ -140,7 +140,7 @@ fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture.pinax(&["ready", "--milestone", "M9", "--repo", "o/r"])?;
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "pinax: no milestone \"M9\"\n"
@@ -270,7 +270,7 @@ fn ready_with_an_unknown_order_exits_2() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture.pinax(&["ready", "--sort", "size", "--repo", "o/r"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     Ok(())
 }
 
@@ -310,6 +310,26 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
         fixture.json("refresh", &["refresh", "--full"])?["outcome"],
         "full"
     );
+    Ok(())
+}
+
+#[test]
+fn status_says_that_a_full_resync_is_deferred_a_day_after_the_last_one() -> TestResult {
+    let fixture = Fixture::new()?;
+    let status = || fixture.text(&["status", "--repo", "o/r"]);
+    let deferred = "full resync: deferred";
+    assert!(!status()?.contains(deferred), "never refreshed");
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    assert!(!status()?.contains(deferred), "just read in full");
+
+    // As after incremental refreshes since a full resync long ago.
+    let mut mirror = Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r")?;
+    let mut state = mirror.sync_state()?;
+    state.last_full_resync = Some("2026-11-01T00:00:00Z".to_owned());
+    mirror.write_sync_state(&state)?;
+
+    let text = status()?;
+    assert!(text.contains(deferred), "{text}");
     Ok(())
 }
 
@@ -394,6 +414,39 @@ fn config_takes_true_or_false_for_the_project_status() -> TestResult {
         fixture.text(&["config", "list"])?,
         "max-age = 60\nproject-status = false\n"
     );
+    Ok(())
+}
+
+#[test]
+fn config_takes_a_whole_number_of_mib_for_the_cache_size() -> TestResult {
+    let fixture = Fixture::new()?;
+    let config = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let text = fixture.text(&[&["config"], args, &["--json"]].concat())?;
+        let answer: Value = serde_json::from_str(&text)?;
+        let schema = include_str!("../../../../schema/config.schema.json");
+        check(&answer, &serde_json::from_str(schema)?)?;
+        Ok(answer["settings"].clone())
+    };
+    let set = json!([{ "key": "cache-size", "value": 1 }]);
+
+    assert_eq!(config(&["set", "cache-size", "1"])?, set);
+    assert_eq!(config(&["get", "cache-size"])?, set);
+    assert_eq!(config(&["list"])?, set);
+    for value in ["0", "1.5", "big", ""] {
+        let out = fixture.pinax(&["config", "set", "cache-size", value])?;
+        assert_eq!(out.status.code(), Some(1), "{value:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("invalid value for cache-size: expected a whole number of MiB from 1 up"),
+            "{value:?}"
+        );
+    }
+    assert_eq!(fixture.text(&["config", "list"])?, "cache-size = 1\n");
+    assert_eq!(
+        config(&["unset", "cache-size"])?,
+        json!([{ "key": "cache-size", "value": null }])
+    );
+    assert_eq!(fixture.text(&["config", "list"])?, "");
     Ok(())
 }
 
@@ -637,10 +690,49 @@ fn a_refused_refresh_exits_1_without_the_token() -> TestResult {
         .output()?;
 
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     let message = String::from_utf8_lossy(&out.stderr);
     assert!(message.contains("401"), "{message}");
     assert!(!message.contains("wrong-token"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn status_shows_why_the_last_refresh_failed_until_one_succeeds() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["last_failure_at"], Value::Null);
+    assert_eq!(json["last_failure_reason"], Value::Null);
+    assert!(
+        !fixture
+            .text(&["status", "--repo", "o/r"])?
+            .contains("failed")
+    );
+
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["refresh", "--repo", "o/r"])
+        .env("GH_TOKEN", "wrong-token")
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+
+    let json = fixture.json("status", &["status"])?;
+    let at = json["last_failure_at"].as_str().ok_or("no time")?;
+    let reason = json["last_failure_reason"].as_str().ok_or("no reason")?;
+    assert!(reason.contains("401"), "{reason}");
+    assert!(
+        !reason.contains("wrong-token") && !reason.contains('?'),
+        "{reason}"
+    );
+    let text = fixture.text(&["status", "--repo", "o/r"])?;
+    let line = format!("last failed refresh: {at}: {reason}");
+    assert!(text.lines().any(|found| found == line), "{text}");
+
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["last_failure_at"], Value::Null);
+    assert_eq!(json["last_failure_reason"], Value::Null);
     Ok(())
 }
 
@@ -742,7 +834,7 @@ fn during_an_outage_every_query_answers_with_json_of_its_schema() -> TestResult 
     // A refresh that was asked for still fails.
     let refresh = fixture.pinax(&["refresh", "--repo", "o/r"])?;
     assert_eq!(refresh.status.code(), Some(1));
-    assert!(refresh.stdout.is_empty());
+    assert_eq!(refresh.stdout, Vec::<u8>::new());
     Ok(())
 }
 
@@ -777,6 +869,36 @@ fn a_refusal_or_a_missing_copy_is_an_error_and_no_answer_from_the_copy() -> Test
         .env("PATH", &fixture.root)
         .output()?;
     fails(&out, "no token for github.com");
+    Ok(())
+}
+
+#[test]
+fn during_the_pause_after_an_outage_only_a_forced_refresh_asks_github() -> TestResult {
+    for (failure, reason) in [(None, NOWHERE), (Some("r 502\n"), "answered 502")] {
+        let fixture = Fixture::new()?;
+        fixture.text(&["refresh", "--repo", "o/r"])?;
+        match failure {
+            Some(failure) => fs::write(fixture.root.join("broken"), failure)?,
+            None => disconnect(&fixture)?,
+        }
+        stale_json(&aged(&fixture, &["ready", "--json"])?, "ready", reason)?;
+        // GitHub would answer again.
+        fs::remove_file(fixture.root.join(match failure {
+            Some(_) => "broken",
+            None => "unreachable",
+        }))?;
+        let requests = fixture.requests();
+
+        let out = aged(&fixture, &["ready", "--json"])?;
+        stale_json(&out, "ready", "outage: no attempt before 2")?;
+        assert_eq!(fixture.requests(), requests, "{failure:?}");
+
+        fixture.text(&["refresh", "--repo", "o/r"])?;
+        assert_ne!(fixture.requests(), requests, "{failure:?}");
+        // Its success ended the pause.
+        let out = aged(&fixture, &["ready", "--json"])?;
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{failure:?}");
+    }
     Ok(())
 }
 
@@ -1188,7 +1310,7 @@ fn search_without_a_word_exits_2() -> TestResult {
 
     let out = fixture.pinax(&["search", "+++", "\"", "--repo", "o/r"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "pinax: no word to search for\n"
@@ -1202,7 +1324,7 @@ fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
 
     let out = fixture.pinax(&["search", "--fts", "\"body", "--repo", "o/r", "--json"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     let message = String::from_utf8_lossy(&out.stderr);
     assert!(
         message.starts_with("pinax: invalid search query: "),
@@ -1400,6 +1522,11 @@ fn a_repository_that_fails_shows_in_failed_and_the_others_answer() -> TestResult
 fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
     let fixture = two_repositories()?;
     fs::write(fixture.root.join("broken"), "r2 502\n")?;
+    // The pause of the host after the failure would hold `o/r` back too.
+    let end_pause = || match fs::remove_dir_all(fixture.root.join("pinax/outage")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
 
     for (name, args, count) in [
         ("ready", &["ready"][..], 4),
@@ -1409,6 +1536,7 @@ fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
         ("ready", &["ready", "--milestone", "M2"], 2),
     ] {
         let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        end_pause()?;
         let out = fixture.pinax(&args)?;
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         let answer: Value = serde_json::from_slice(&out.stdout)?;
@@ -1430,6 +1558,7 @@ fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
     }
 
     fs::remove_file(fixture.root.join("broken"))?;
+    end_pause()?;
     let fresh = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
     assert_eq!(fresh.get("stale"), None);
     Ok(())
@@ -1898,6 +2027,8 @@ fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
             "last_cost": null,
             "project_scope_missing": false,
             "rate_limited_until": null,
+            "last_failure_at": null,
+            "last_failure_reason": null,
         })
     );
     assert!(text.contains("never"), "{text}");

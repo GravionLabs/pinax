@@ -70,6 +70,7 @@ pub struct Report {
     pub mirror: Refreshes,
     pub answers: Answers,
     pub not_mirrored: NotMirrored,
+    pub not_cached: NotCached,
     /// The hours with a call, a refresh or an answer, in order.
     pub hours: Vec<Hour>,
 }
@@ -128,6 +129,115 @@ pub struct Refreshes {
     /// the refreshes of an older pinax, which did not log them.
     pub rest_not_modified: u64,
     pub graphql_points: u64,
+    /// The charged REST requests by route, of the refreshes that logged them.
+    pub charged: Charged,
+    /// The refreshes of an older pinax, which did not log the routes: their
+    /// requests are not in `charged`.
+    pub charged_unknown: u64,
+}
+
+/// The route of a REST request of a refresh.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Route {
+    Issues,
+    Events,
+    Comments,
+    Milestones,
+    Blockers,
+}
+
+impl Route {
+    /// In the order of the column of the refresh log.
+    const ALL: [Self; 5] = [
+        Self::Issues,
+        Self::Events,
+        Self::Comments,
+        Self::Milestones,
+        Self::Blockers,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Issues => "issues",
+            Self::Events => "events",
+            Self::Comments => "comments",
+            Self::Milestones => "milestones",
+            Self::Blockers => "blockers",
+        }
+    }
+}
+
+/// REST requests GitHub charged, those not answered with `304`, by route. A
+/// further page of a list counts for its list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Charged {
+    /// The list of the issues.
+    pub issues: u64,
+    /// The issue events.
+    pub events: u64,
+    /// The list of the issue comments.
+    pub comments: u64,
+    pub milestones: u64,
+    /// Blockers in other repositories, one request each.
+    pub blockers: u64,
+}
+
+impl Charged {
+    fn of(self, route: Route) -> u64 {
+        match route {
+            Route::Issues => self.issues,
+            Route::Events => self.events,
+            Route::Comments => self.comments,
+            Route::Milestones => self.milestones,
+            Route::Blockers => self.blockers,
+        }
+    }
+
+    pub(crate) fn of_mut(&mut self, route: Route) -> &mut u64 {
+        match route {
+            Route::Issues => &mut self.issues,
+            Route::Events => &mut self.events,
+            Route::Comments => &mut self.comments,
+            Route::Milestones => &mut self.milestones,
+            Route::Blockers => &mut self.blockers,
+        }
+    }
+
+    pub(crate) fn join(&mut self, other: Self) {
+        for route in Route::ALL {
+            let count = self.of_mut(route);
+            *count = count.saturating_add(other.of(route));
+        }
+    }
+
+    /// The column of the refresh log: `<route>:<count>` joined by `,`, without
+    /// the routes with no request; `-` without any.
+    pub(crate) fn column(self) -> String {
+        let counts: Vec<String> = Route::ALL
+            .into_iter()
+            .filter(|&route| self.of(route) > 0)
+            .map(|route| format!("{}:{}", route.name(), self.of(route)))
+            .collect();
+        if counts.is_empty() {
+            EMPTY.to_owned()
+        } else {
+            counts.join(",")
+        }
+    }
+
+    /// [`Charged::column`] read again; `None` when it is not one.
+    fn parse(column: &str) -> Option<Self> {
+        let mut charged = Self::default();
+        if column == EMPTY {
+            return Some(charged);
+        }
+        for part in column.split(',') {
+            let (name, count) = part.split_once(':')?;
+            let route = Route::ALL.into_iter().find(|route| route.name() == name)?;
+            *charged.of_mut(route) = count.parse().ok()?;
+        }
+        Some(charged)
+    }
 }
 
 /// What the mirror answered, by who asked.
@@ -142,8 +252,8 @@ pub struct Answers {
     pub total: u64,
 }
 
-/// The reads of the day that the call log gives a reason for: why the mirror
-/// did not answer them.
+/// The reads of the day, other than `gh api`, that the call log gives a reason
+/// for: why the mirror did not answer them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct NotMirrored {
     pub calls: u64,
@@ -151,11 +261,23 @@ pub struct NotMirrored {
     pub reasons: Vec<ReasonCount>,
     /// The repositories without a copy, the most frequent first, then by name.
     pub without_mirror: Vec<RepoCount>,
+    /// The repositories whose refresh failed, the most frequent first, then by
+    /// name; a log of an older pinax does not name them.
+    pub failed_refresh: Vec<RepoCount>,
+}
+
+/// The `gh api` GETs of the day that the call log gives a reason for: why the
+/// `ETag` cache did not answer them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotCached {
+    pub calls: u64,
+    /// The most frequent first, then by name.
+    pub reasons: Vec<ReasonCount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReasonCount {
-    /// As in the log, `no-store` without its repository.
+    /// As in the log, `no-store` and `refresh` without their repository.
     pub reason: String,
     pub calls: u64,
 }
@@ -278,13 +400,14 @@ struct Entry<'a> {
     agent: &'a str,
     call: &'a str,
     cache: &'a str,
-    /// Why the mirror did not answer the read, when the line says so.
+    /// Why the mirror, or for `api` the cache, did not answer the read, when
+    /// the line says so.
     reason: Option<&'a str>,
 }
 
 impl<'a> Entry<'a> {
     /// The columns of the log; older lines lack `cache`, and only a read the
-    /// mirror did not answer has the reason behind it.
+    /// mirror or the cache did not answer has the reason behind it.
     fn parse(line: &'a str) -> Option<Self> {
         let values: Vec<&str> = line.split('\t').collect();
         let (&[time, parent, grandparent, cwd, _, agent, _, _, call], rest) =
@@ -493,10 +616,16 @@ impl Report {
         let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
         for line in refresh_log.lines() {
             let values: Vec<&str> = line.split('\t').collect();
-            // A line of an older pinax lacks the free requests.
-            let (time, rest, points, free) = match *values.as_slice() {
-                [time, _repository, rest, points] => (time, rest, points, "0"),
-                [time, _repository, rest, points, free] => (time, rest, points, free),
+            // A line of an older pinax lacks the free requests or the routes.
+            let (time, rest, points, free, charged) = match *values.as_slice() {
+                [time, _repository, rest, points] => (time, rest, points, "0", None),
+                [time, _repository, rest, points, free] => (time, rest, points, free, None),
+                [time, _repository, rest, points, free, charged] => {
+                    let Some(charged) = Charged::parse(charged) else {
+                        continue;
+                    };
+                    (time, rest, points, free, Some(charged))
+                }
                 _ => continue,
             };
             let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
@@ -504,11 +633,11 @@ impl Report {
                 continue;
             };
             if is_time(time) && time.starts_with(&day) {
-                mirror.add(rest, free, points);
+                mirror.add(rest, free, points, charged);
                 mirror_hours
                     .entry(two_digits(time, 11))
                     .or_default()
-                    .add(rest, free, points);
+                    .add(rest, free, points, charged);
             }
         }
         let mut answers = Answers::default();
@@ -564,6 +693,7 @@ impl Report {
             mirror,
             answers,
             not_mirrored: NotMirrored::of(&entries),
+            not_cached: NotCached::of(&entries),
             hours,
             day,
         }
@@ -629,35 +759,97 @@ impl Calls {
 
 impl NotMirrored {
     fn of(entries: &[Entry]) -> Self {
-        let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry.reason).collect();
-        let kinds = reasons.iter().map(|reason| {
-            if reason.starts_with("no-store:") {
-                "no-store"
-            } else {
-                reason
-            }
+        let reasons = reasons(entries, false);
+        let kinds = reasons.iter().map(|reason| match reason.split_once(':') {
+            Some((kind @ ("no-store" | "refresh"), _)) => kind,
+            _ => reason,
         });
-        let repositories = reasons
-            .iter()
-            .filter_map(|reason| reason.strip_prefix("no-store:"));
         Self {
             calls: reasons.len() as u64,
-            reasons: tally(kinds, |reason| (*reason).to_owned())
-                .into_iter()
-                .map(|(reason, calls)| ReasonCount {
-                    reason: reason.to_owned(),
-                    calls,
-                })
-                .collect(),
-            without_mirror: tally(repositories, |repo| (*repo).to_owned())
-                .into_iter()
-                .map(|(repo, calls)| RepoCount {
-                    repo: repo.to_owned(),
-                    calls,
-                })
-                .collect(),
+            reasons: reason_counts(kinds),
+            without_mirror: repositories(&reasons, "no-store:"),
+            failed_refresh: repositories(&reasons, "refresh:"),
         }
     }
+}
+
+impl NotCached {
+    fn of(entries: &[Entry]) -> Self {
+        let reasons = reasons(entries, true);
+        Self {
+            calls: reasons.len() as u64,
+            reasons: reason_counts(reasons.into_iter()),
+        }
+    }
+}
+
+/// The reasons of the `api` lines, or of all the others.
+fn reasons<'a>(entries: &[Entry<'a>], api: bool) -> Vec<&'a str> {
+    entries
+        .iter()
+        .filter(|entry| (entry.call.split(' ').next() == Some("api")) == api)
+        .filter_map(|entry| entry.reason)
+        .collect()
+}
+
+/// The calls per reason, the most frequent first, then by name.
+fn reason_counts<'a>(reasons: impl Iterator<Item = &'a str>) -> Vec<ReasonCount> {
+    tally(reasons, |reason| (*reason).to_owned())
+        .into_iter()
+        .map(|(reason, calls)| ReasonCount {
+            reason: reason.to_owned(),
+            calls,
+        })
+        .collect()
+}
+
+/// `<title>: <n> calls: <reason> <calls>, …`
+fn write_reasons(
+    f: &mut fmt::Formatter<'_>,
+    title: &str,
+    calls: u64,
+    reasons: &[ReasonCount],
+) -> fmt::Result {
+    let plural = if calls == 1 { "" } else { "s" };
+    let reasons: Vec<String> = reasons
+        .iter()
+        .map(|count| format!("{} {}", count.reason, count.calls))
+        .collect();
+    writeln!(f, "{title}: {calls} call{plural}: {}", reasons.join(", "))
+}
+
+/// The line under the totals of the day, none without a reason.
+impl fmt::Display for NotCached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.calls == 0 {
+            return Ok(());
+        }
+        write_reasons(f, "not from the cache", self.calls, &self.reasons)
+    }
+}
+
+/// The repositories the reasons with `prefix` name, the most frequent first,
+/// then by name.
+fn repositories(reasons: &[&str], prefix: &str) -> Vec<RepoCount> {
+    let named = reasons
+        .iter()
+        .filter_map(|reason| reason.strip_prefix(prefix));
+    tally(named, |repo| (*repo).to_owned())
+        .into_iter()
+        .map(|(repo, calls)| RepoCount {
+            repo: repo.to_owned(),
+            calls,
+        })
+        .collect()
+}
+
+/// `<owner>/<repo> <calls>`, separated by commas.
+fn counted(repositories: &[RepoCount]) -> String {
+    let counted: Vec<String> = repositories
+        .iter()
+        .map(|count| format!("{} {}", count.repo, count.calls))
+        .collect();
+    counted.join(", ")
 }
 
 /// The lines under the totals of the day, none without a reason.
@@ -666,31 +858,18 @@ impl fmt::Display for NotMirrored {
         if self.calls == 0 {
             return Ok(());
         }
-        let plural = if self.calls == 1 { "" } else { "s" };
-        let reasons: Vec<String> = self
-            .reasons
-            .iter()
-            .map(|count| format!("{} {}", count.reason, count.calls))
-            .collect();
-        writeln!(
-            f,
-            "not from the mirror: {} call{plural}: {}",
-            self.calls,
-            reasons.join(", ")
-        )?;
+        write_reasons(f, "not from the mirror", self.calls, &self.reasons)?;
+        if !self.failed_refresh.is_empty() {
+            writeln!(f, "failed refresh: {}", counted(&self.failed_refresh))?;
+        }
         if self.without_mirror.is_empty() {
             return Ok(());
         }
-        let repositories: Vec<String> = self
-            .without_mirror
-            .iter()
-            .map(|count| format!("{} {}", count.repo, count.calls))
-            .collect();
         writeln!(
             f,
             "without a mirror: {} (pinax refresh --repo <owner/repo> creates one, \
              pinax refresh --missing those with {MISSING_CALLS} calls or more)",
-            repositories.join(", ")
+            counted(&self.without_mirror)
         )
     }
 }
@@ -736,11 +915,35 @@ impl Calls {
 }
 
 impl Refreshes {
-    fn add(&mut self, rest_calls: u64, rest_not_modified: u64, graphql_points: u64) {
+    fn add(
+        &mut self,
+        rest_calls: u64,
+        rest_not_modified: u64,
+        graphql_points: u64,
+        charged: Option<Charged>,
+    ) {
         self.refreshes += 1;
         self.rest_calls = self.rest_calls.saturating_add(rest_calls);
         self.rest_not_modified = self.rest_not_modified.saturating_add(rest_not_modified);
         self.graphql_points = self.graphql_points.saturating_add(graphql_points);
+        match charged {
+            Some(charged) => self.charged.join(charged),
+            None => self.charged_unknown += 1,
+        }
+    }
+
+    /// The line of the day with the charged requests by route.
+    fn write_charged(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts: Vec<String> = Route::ALL
+            .into_iter()
+            .map(|route| format!("{} {}", route.name(), self.charged.of(route)))
+            .collect();
+        write!(f, "charged REST requests: {}", counts.join(", "))?;
+        match self.charged_unknown {
+            0 => writeln!(f),
+            1 => writeln!(f, "; unknown for 1 refresh"),
+            unknown => writeln!(f, "; unknown for {unknown} refreshes"),
+        }
     }
 }
 
@@ -908,9 +1111,10 @@ impl fmt::Display for Report {
         }
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
+            self.mirror.write_charged(f)?;
         }
         write_balance(f, "", self.answers, self.mirror)?;
-        write!(f, "{}", self.not_mirrored)?;
+        write!(f, "{}{}", self.not_mirrored, self.not_cached)?;
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
             if hour.calls.total > 0 {

@@ -10,9 +10,13 @@
 //! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
+//! While less than a fifth of the quota is left, that daily read waits, for
+//! 72 hours after the last one at most, and the refresh is incremental.
 //!
-//! The four lists of an incremental refresh are asked at the same time, in
-//! threads that end before the refresh does. The GraphQL queries follow them.
+//! The four lists of an incremental refresh are asked at the same time, then
+//! the changed issues and the changed pull requests, and the blockers in other
+//! repositories up to [`BLOCKER_READS`] at once, all in threads that end before
+//! the refresh does.
 //!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
@@ -29,8 +33,16 @@
 //!
 //! After a rate-limit answer no refresh with that token sends a request to that
 //! host before the time the answer named (see `limit`).
+//!
+//! A refresh of a filled copy that fails after a request leaves its time and
+//! reason beside the database until one succeeds (see `failure`).
+//!
+//! After a refresh that could not reach the host, or got a server error, only a
+//! forced refresh sends a request to that host during a pause, which each
+//! further such failure doubles.
 
 mod account;
+mod failure;
 mod github;
 mod limit;
 
@@ -38,6 +50,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, io, panic, thread};
 
@@ -45,14 +59,16 @@ use serde_json::Value;
 
 pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
+pub(crate) use failure::read as last_failure;
 use github::{Client, Page};
 pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
+use crate::report::{Charged, Route};
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
-    RefreshLock, RefreshState, Stale, State, SyncState, Update,
+    self, BlockerState, Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequest,
+    PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
 /// How long a refresh that ran without the lock waits for another process to
@@ -60,9 +76,17 @@ use crate::store::{
 const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
-/// More new events than this many pages of 100 are caught up by a full resync.
-const EVENT_PAGES: usize = 10;
+/// A due full resync waits for quota no longer than this after the last one.
+const FULL_RESYNC_LATEST: Duration = Duration::from_hours(72);
+/// The page of the events and of the changed issues. With 100 entries they are
+/// the slowest requests of a refresh, also when the answer is `304`.
+const CHANGE_PAGE: usize = 30;
+/// More new events than these pages hold, about 1,000, are caught up by a full
+/// resync.
+const EVENT_PAGES: usize = 1000_usize.div_ceil(CHANGE_PAGE);
 const MILESTONE_PAGE: usize = 100;
+/// The most blockers in other repositories asked for at once.
+const BLOCKER_READS: usize = 4;
 
 /// How [`Mirror::refresh`] behaves.
 #[derive(Debug, Clone)]
@@ -71,7 +95,8 @@ pub struct RefreshOptions {
     pub account: Option<String>,
     /// Read all issues again.
     pub full: bool,
-    /// Ask GitHub although the last refresh is younger than `min_age`.
+    /// Ask GitHub although the last refresh is younger than `min_age`, and
+    /// although the host is paused after an outage.
     pub force: bool,
     /// N of the ADR.
     pub min_age: Duration,
@@ -125,7 +150,7 @@ pub struct Refresh {
     pub cost: Cost,
 }
 
-/// Why a refresh failed. The store is then unchanged.
+/// Why a refresh failed. The data of the store is then unchanged.
 #[derive(Debug)]
 pub enum Error {
     Store(store::Error),
@@ -152,7 +177,7 @@ pub enum Error {
         message: String,
     },
     /// GitHub could not be reached, or may not be asked before the time a
-    /// rate-limit answer named.
+    /// rate-limit answer named or the pause after an outage ends.
     Transport {
         url: String,
         reason: String,
@@ -166,7 +191,7 @@ pub enum Error {
 impl Error {
     /// Whether GitHub could not answer at all: it cannot be reached, has a
     /// server error or the quota is spent, also while a refresh waits for the
-    /// time a rate-limit answer named. A caller may then answer from the
+    /// time a rate-limit answer named or for the end of a pause. A caller may then answer from the
     /// copy, which is unchanged. A refusal (no token, a missing permission, an
     /// unknown repository) is none.
     #[must_use]
@@ -184,6 +209,19 @@ impl Error {
             _ => false,
         }
     }
+}
+
+/// Whether a refresh that failed with `error` pauses its host: it could not be
+/// reached or had a server error.
+fn starts_pause(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Transport { .. }
+            | Error::Http {
+                status: 500..=599,
+                ..
+            }
+    )
 }
 
 /// Whether the message of a `403` is about the quota, not about a permission.
@@ -245,6 +283,15 @@ pub const DEFAULT_MAX_AGE: u64 = 30;
 pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> {
     Ok(match configured(environment, &Key::MaxAge)? {
         Some(Setting::Seconds(seconds)) => Some(seconds),
+        _ => None,
+    })
+}
+
+/// `cache-size` of the configuration file of `environment`, in MiB; `None`
+/// without a file or without the setting.
+pub(crate) fn configured_cache_size(environment: &dyn Environment) -> Result<Option<u64>> {
+    Ok(match configured(environment, &Key::CacheSize)? {
+        Some(Setting::Mebibytes(size)) => Some(size),
         _ => None,
     })
 }
@@ -346,8 +393,12 @@ impl Mirror {
     /// # Errors
     ///
     /// Fails without a token, when GitHub cannot be reached or refuses a
-    /// request, until the time a rate-limit answer named, and when the store or the log cannot be written. The store is
-    /// then unchanged.
+    /// request, until the time a rate-limit answer named, during the pause
+    /// after an outage (unless [`RefreshOptions::force`] is set), and when the
+    /// store or the log cannot be written. The data of the store is then
+    /// unchanged. When the store was filled before and a request was sent,
+    /// [`Mirror::status`] names the time and the reason of the failure until a
+    /// refresh succeeds.
     pub fn refresh(&mut self, options: &RefreshOptions) -> Result<Refresh> {
         self.refresh_in(&System, options)
     }
@@ -396,7 +447,18 @@ impl Mirror {
                 reason: format!("rate limit: no request before {}", rfc3339_of(until)),
             });
         }
-        let mut client = Client::new(api, token, &owner, &repo, project_status);
+        // Also read under the lock, for the same reason.
+        let asked = environment.now();
+        let pause = limit::Pause::read(self.root(), &host, asked);
+        if !options.force
+            && let Some(until) = pause.until(asked)
+        {
+            return Err(Error::Transport {
+                url: api.rest,
+                reason: format!("outage: no attempt before {}", rfc3339_of(until)),
+            });
+        }
+        let mut client = Client::new(api, token.clone(), &owner, &repo, project_status);
         let fetched =
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
@@ -414,20 +476,39 @@ impl Mirror {
         if let Some(until) = waits.iter().map(|wait| wait.end(answered)).max() {
             let _ = record.add(until);
         }
-        // A failed refresh used quota too; its own error matters more.
-        let logged = self.log_cost(client.cost, now);
-        let (outcome, mut update) = fetched?;
-        logged.map_err(Error::Log)?;
-
-        update.refresh.last_refresh = Some(unix_seconds(now));
-        update.refresh.poll_interval = client.poll_interval;
-        if !project_status {
-            update.refresh.project_scope = ProjectScope::Present;
-        } else if let Some(missing) = client.project_scope_missing {
-            update.refresh.project_scope = update.refresh.project_scope.after(missing);
+        // A rate-limit answer names its own time.
+        if waits.is_empty() && fetched.as_ref().is_err_and(starts_pause) {
+            let _ = pause.failed(answered);
         }
-        self.apply(&update)?;
+        // A failed refresh used quota too; its own error matters more.
+        let logged = self.log_cost(client.cost, client.charged, now);
+        let applied = fetched.and_then(|(outcome, mut update)| {
+            logged.map_err(Error::Log)?;
+            update.refresh.last_refresh = Some(unix_seconds(now));
+            update.refresh.poll_interval = client.poll_interval;
+            if !project_status {
+                update.refresh.project_scope = ProjectScope::Present;
+            } else if let Some(missing) = client.project_scope_missing {
+                update.refresh.project_scope = update.refresh.project_scope.after(missing);
+            }
+            self.apply(&update)?;
+            Ok(outcome)
+        });
+        let outcome = match applied {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A first refresh that fails leaves nothing behind, and one that
+                // sent no request is not recorded. A record that cannot be
+                // written changes nothing else.
+                if !first && client.sent {
+                    let _ = failure::write(self.path(), environment.now(), &error, &token);
+                }
+                return Err(error);
+            }
+        };
+        failure::remove(self.path());
         record.remove_passed(environment.now());
+        pause.end();
         // Without the lock, a first refresh that failed may be removing this
         // store just now: that takes a moment, and the lock is free when it is
         // done. The limit was waited for already, so no second full wait.
@@ -483,7 +564,12 @@ impl Mirror {
     ) -> Result<(Outcome, Update)> {
         let state = self.sync_state()?;
         let refresh = self.refresh_state()?;
-        if full || marks.all || is_full_resync_due(state.last_full_resync.as_deref(), now) {
+        let last = state.last_full_resync.as_deref();
+        // The quota is asked for only when the age alone calls for a full resync.
+        if full
+            || marks.all
+            || is_full_resync_due(last, now) && !(may_wait(last, now) && client.is_quota_low()?)
+        {
             let events = ask(client, |client, etags| {
                 read_events(client, &state, refresh.last_event_id, true, etags)
             });
@@ -517,10 +603,7 @@ impl Mirror {
                 changed.pull_requests.insert(number);
             }
         }
-        let numbers: Vec<u64> = changed.issues.iter().copied().collect();
-        let mut issues = client.issues(&numbers)?;
-        let numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
-        let pull_requests = client.pull_requests(&numbers)?;
+        let (mut issues, pull_requests) = read_listed(client, &changed)?;
         // The merge of a pull request the store did not have marks its number
         // alone: the issues it closed are known just now, and an event may not
         // name them yet.
@@ -599,12 +682,14 @@ impl Mirror {
         let repo = self.names().2;
         wanted.retain(|blocker| blocker.repo != repo);
         let mut stored = self.blocker_states()?;
-        let mut states = BTreeMap::new();
-        for blocker in wanted {
-            let state = client.blocker_state(&blocker, stored.remove(&blocker))?;
-            states.extend(state.map(|state| (blocker, state)));
-        }
-        Ok(states)
+        let wanted = wanted
+            .into_iter()
+            .map(|blocker| {
+                let previous = stored.remove(&blocker);
+                (blocker, previous)
+            })
+            .collect();
+        read_blocker_states(client, wanted)
     }
 
     /// Adds the listed issues and pull requests that differ from their copy.
@@ -634,14 +719,17 @@ impl Mirror {
         let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
     }
 
-    fn log_cost(&self, cost: Cost, now: SystemTime) -> io::Result<()> {
+    fn log_cost(&self, cost: Cost, charged: Charged, now: SystemTime) -> io::Result<()> {
         if cost == Cost::default() {
             return Ok(());
         }
-        // The free requests come last: the columns before keep their meaning.
+        // New columns come last: the columns before keep their meaning.
         let columns = format!(
-            "{}\t{}\t{}",
-            cost.rest_calls, cost.graphql_points, cost.rest_not_modified
+            "{}\t{}\t{}\t{}",
+            cost.rest_calls,
+            cost.graphql_points,
+            cost.rest_not_modified,
+            charged.column()
         );
         self.append_log("refresh", now, &columns)
     }
@@ -770,6 +858,74 @@ fn read_lists(
     })
 }
 
+/// Reads the `changed` issues and pull requests at the same time. When one
+/// fails, the other one is waited for, and the error of the issues comes first;
+/// `client` has the cost of both.
+fn read_listed(
+    client: &mut Client<'_>,
+    changed: &Changed,
+) -> Result<(Vec<Issue>, Vec<PullRequest>)> {
+    let issue_numbers: Vec<u64> = changed.issues.iter().copied().collect();
+    let pull_numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
+    let mut other = client.sibling();
+    // The issues are read with `client` itself: it keeps what their queries
+    // learn about the scope for the Projects.
+    let (issues, pull_requests) = thread::scope(|scope| {
+        let pull_requests = scope.spawn(|| other.pull_requests(&pull_numbers));
+        (client.issues(&issue_numbers), joined(pull_requests))
+    });
+    client.join(&other);
+    Ok((issues?, pull_requests?))
+}
+
+/// Asks for the state of each of the `wanted` blockers, given with the stored
+/// one, up to [`BLOCKER_READS`] at once; one the token cannot read is left out.
+/// After a failure no further one is asked for, those asked already are waited
+/// for, and the error of the first one in the order of `wanted` is returned;
+/// `client` has the cost of all.
+fn read_blocker_states<'a>(
+    client: &mut Client<'a>,
+    wanted: Vec<(IssueRef, Option<BlockerState>)>,
+) -> Result<BTreeMap<IssueRef, BlockerState>> {
+    let threads = wanted.len().min(BLOCKER_READS);
+    let queue = Mutex::new(wanted.into_iter().enumerate());
+    let failed = AtomicBool::new(false);
+    let work = |mut client: Client<'a>| {
+        let mut answers = Vec::new();
+        while !failed.load(Ordering::SeqCst) {
+            // A statement of its own: the queue is free during the request.
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((index, (blocker, previous))) = next else {
+                break;
+            };
+            let answer = client.blocker_state(&blocker, previous);
+            failed.fetch_or(answer.is_err(), Ordering::SeqCst);
+            answers.push((index, blocker, answer));
+        }
+        (client, answers)
+    };
+    let done: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                let sibling = client.sibling();
+                scope.spawn(|| work(sibling))
+            })
+            .collect();
+        threads.into_iter().map(joined).collect()
+    });
+    let mut answers = Vec::new();
+    for (sibling, more) in done {
+        client.join(&sibling);
+        answers.extend(more);
+    }
+    answers.sort_by_key(|(index, ..)| *index);
+    let mut states = BTreeMap::new();
+    for (_, blocker, answer) in answers {
+        states.extend(answer?.map(|state| (blocker, state)));
+    }
+    Ok(states)
+}
+
 /// The answer to one read, with its `ETag`s and the client that has its cost.
 struct Asked<'a, T> {
     answer: Result<T>,
@@ -844,14 +1000,14 @@ fn read_events(
     full: bool,
     etags: &mut BTreeMap<String, String>,
 ) -> Result<Events> {
-    let url = client.repository_url("issues/events?per_page=100");
+    let url = client.repository_url(&format!("issues/events?per_page={CHANGE_PAGE}"));
     let stored = state.etags.get(&url);
     let mut events = Events {
         changed: Changed::default(),
         last_id,
         complete: true,
     };
-    let mut page = client.get(&url, stored.map(String::as_str))?;
+    let mut page = client.get(Route::Events, &url, stored.map(String::as_str))?;
     if matches!(page, Page::NotModified) {
         etags.extend(stored.map(|etag| (url, etag.clone())));
         return Ok(events);
@@ -883,7 +1039,7 @@ fn read_events(
         }
         match next {
             Some(next) if !reached && !full && count < EVENT_PAGES => {
-                page = client.get(&next, None)?;
+                page = client.get(Route::Events, &next, None)?;
             }
             next => {
                 events.complete = reached || next.is_none();
@@ -901,7 +1057,7 @@ fn read_changed(
     etags: &mut BTreeMap<String, String>,
 ) -> Result<ChangedIssues> {
     // Newest first: any change shows on the first page, which has the ETag.
-    let mut path = "issues?state=all&sort=updated&direction=desc&per_page=100".to_owned();
+    let mut path = format!("issues?state=all&sort=updated&direction=desc&per_page={CHANGE_PAGE}");
     if let Some(since) = &state.since {
         path.push_str("&since=");
         path.push_str(since);
@@ -913,15 +1069,16 @@ fn read_changed(
         items: Vec::new(),
         since: state.since.clone(),
     };
-    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-        Page::NotModified => {
-            etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok(changed);
-        }
-        Page::Modified { items, etag, next } => (items, etag, next),
-    };
+    let (mut items, etag, next) =
+        match client.get(Route::Issues, &url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok(changed);
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
     let paged = next.is_some();
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Issues, &mut items, next)?;
     for item in &items {
         let (Some(number), Some(updated_at)) =
             (item["number"].as_u64(), item["updated_at"].as_str())
@@ -981,7 +1138,7 @@ fn read_milestones(
             "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
         ));
         let etag = stored.get(&url).filter(|_| conditional);
-        match client.get(&url, etag.map(String::as_str))? {
+        match client.get(Route::Milestones, &url, etag.map(String::as_str))? {
             Page::NotModified => {
                 let Some(etag) = etag else {
                     return Err(Error::Response(format!("{url} answered 304 unasked")));
@@ -1020,14 +1177,14 @@ fn all_comments(client: &mut Client<'_>) -> Result<(Vec<Comment>, Option<String>
     let url = client.repository_url("issues/comments?sort=created&direction=desc&per_page=100");
     let Page::Modified {
         mut items, next, ..
-    } = client.get(&url, None)?
+    } = client.get(Route::Comments, &url, None)?
     else {
         return Err(Error::Response(format!("{url} answered 304 unasked")));
     };
     // Of the first page only: a later page may hold an edit made during the
     // listing, and a newer watermark would skip other edits made until then.
     let since = newest_update(&items).map(str::to_owned);
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Comments, &mut items, next)?;
     Ok((issue_comments(&items)?, since))
 }
 
@@ -1046,15 +1203,16 @@ fn read_changed_comments(
     }
     let url = client.repository_url(&path);
     let stored = state.etags.get(&url);
-    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-        Page::NotModified => {
-            etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok((Vec::new(), since.map(str::to_owned)));
-        }
-        Page::Modified { items, etag, next } => (items, etag, next),
-    };
+    let (mut items, etag, next) =
+        match client.get(Route::Comments, &url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok((Vec::new(), since.map(str::to_owned)));
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
     let paged = next.is_some();
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Comments, &mut items, next)?;
     let newest = watermark(since, &items, paged);
     if newest == since {
         // An ETag belongs to one URL: a moved watermark asks another one.
@@ -1106,9 +1264,22 @@ fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
     let Some(last) = last else {
         return true;
     };
-    let oldest = rfc3339(now.checked_sub(FULL_RESYNC_AFTER).unwrap_or(UNIX_EPOCH));
     // Timestamps of one format sort as text.
-    last <= oldest.as_str() || last > rfc3339(now).as_str()
+    last <= before(now, FULL_RESYNC_AFTER).as_str() || last > rfc3339(now).as_str()
+}
+
+/// Whether a due full resync may wait for quota. Not the first one, not the one
+/// a migration forces (both have no `last`), not after the clock was set back,
+/// and not when the last one is more than [`FULL_RESYNC_LATEST`] old.
+fn may_wait(last: Option<&str>, now: SystemTime) -> bool {
+    last.is_some_and(|last| {
+        last >= before(now, FULL_RESYNC_LATEST).as_str() && last <= rfc3339(now).as_str()
+    })
+}
+
+/// The time `age` before `now`, as pinax prints it.
+fn before(now: SystemTime, age: Duration) -> String {
+    rfc3339(now.checked_sub(age).unwrap_or(UNIX_EPOCH))
 }
 
 fn unix_seconds(time: SystemTime) -> u64 {

@@ -71,7 +71,7 @@ fn short_version_flag_prints_the_same() -> std::io::Result<()> {
 fn no_argument_is_a_usage_error() -> std::io::Result<()> {
     let out = pinax(&[])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: pinax"));
     Ok(())
 }
@@ -168,7 +168,7 @@ fn the_fixed_values_of_options_are_completed() -> Result<(), Box<dyn std::error:
 fn an_unknown_shell_is_a_usage_error_that_names_the_shells() -> std::io::Result<()> {
     let out = pinax(&["completions", "tcsh"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     let error = String::from_utf8_lossy(&out.stderr);
     for shell in SHELLS {
         assert!(error.contains(shell), "{shell}: {error}");
