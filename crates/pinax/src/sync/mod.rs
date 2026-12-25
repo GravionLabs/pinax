@@ -69,8 +69,12 @@ const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
 /// A due full resync waits for quota no longer than this after the last one.
 const FULL_RESYNC_LATEST: Duration = Duration::from_hours(72);
-/// More new events than this many pages of 100 are caught up by a full resync.
-const EVENT_PAGES: usize = 10;
+/// The page of the events and of the changed issues. With 100 entries they are
+/// the slowest requests of a refresh, also when the answer is `304`.
+const CHANGE_PAGE: usize = 30;
+/// More new events than these pages hold, about 1,000, are caught up by a full
+/// resync.
+const EVENT_PAGES: usize = 1000_usize.div_ceil(CHANGE_PAGE);
 const MILESTONE_PAGE: usize = 100;
 
 /// How [`Mirror::refresh`] behaves.
@@ -892,7 +896,7 @@ fn read_events(
     full: bool,
     etags: &mut BTreeMap<String, String>,
 ) -> Result<Events> {
-    let url = client.repository_url("issues/events?per_page=100");
+    let url = client.repository_url(&format!("issues/events?per_page={CHANGE_PAGE}"));
     let stored = state.etags.get(&url);
     let mut events = Events {
         changed: Changed::default(),
@@ -949,7 +953,7 @@ fn read_changed(
     etags: &mut BTreeMap<String, String>,
 ) -> Result<ChangedIssues> {
     // Newest first: any change shows on the first page, which has the ETag.
-    let mut path = "issues?state=all&sort=updated&direction=desc&per_page=100".to_owned();
+    let mut path = format!("issues?state=all&sort=updated&direction=desc&per_page={CHANGE_PAGE}");
     if let Some(since) = &state.since {
         path.push_str("&since=");
         path.push_str(since);
