@@ -77,7 +77,7 @@ pub(super) fn answer(
     };
 
     let route = format!("repos/{owner}/{repo}/issues/{number}/comments?per_page={PAGE}");
-    let mut read = cache::fetch(gh, &cache::Read::of(&route, &host))?;
+    let mut read = cache::fetch(gh, &cache::Read::of(&route, &host)).ok()?;
     let listed: Vec<Value> = serde_json::from_slice(&read.stdout).ok()?;
     if listed.len() >= PAGE {
         return None;
@@ -87,7 +87,7 @@ pub(super) fn answer(
         // For the number of a pull request `gh` prints an error in this form.
         if comments.is_empty() {
             let route = format!("repos/{owner}/{repo}/issues/{number}");
-            let issue = cache::fetch(gh, &cache::Read::of(&route, &host))?;
+            let issue = cache::fetch(gh, &cache::Read::of(&route, &host)).ok()?;
             let found: Value = serde_json::from_slice(&issue.stdout).ok()?;
             if !found.is_object() || found.get("pull_request").is_some() {
                 return None;
@@ -107,7 +107,7 @@ pub(super) fn answer(
 
     let mut viewer = None;
     if !comments.is_empty() {
-        let user = cache::fetch(gh, &cache::Read::of("user", &host))?;
+        let user = cache::fetch(gh, &cache::Read::of("user", &host)).ok()?;
         let account: Value = serde_json::from_slice(&user.stdout).ok()?;
         viewer = Some(account.get("login")?.as_str()?.to_owned());
         read.hit &= user.hit;

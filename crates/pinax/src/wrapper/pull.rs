@@ -77,7 +77,7 @@ pub(super) fn answer(
         (_, None) => return None,
     };
     let route = format!("repos/{owner}/{repo}/pulls/{number}");
-    let read = cache::fetch(gh, &cache::Read::of(&route, &host))?;
+    let read = cache::fetch(gh, &cache::Read::of(&route, &host)).ok()?;
     let pull: Value = serde_json::from_slice(&read.stdout).ok()?;
     if let Some(branch) = &branch
         && !is_head(&pull, branch)

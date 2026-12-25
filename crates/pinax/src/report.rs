@@ -70,6 +70,7 @@ pub struct Report {
     pub mirror: Refreshes,
     pub answers: Answers,
     pub not_mirrored: NotMirrored,
+    pub not_cached: NotCached,
     /// The hours with a call, a refresh or an answer, in order.
     pub hours: Vec<Hour>,
 }
@@ -251,8 +252,8 @@ pub struct Answers {
     pub total: u64,
 }
 
-/// The reads of the day that the call log gives a reason for: why the mirror
-/// did not answer them.
+/// The reads of the day, other than `gh api`, that the call log gives a reason
+/// for: why the mirror did not answer them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct NotMirrored {
     pub calls: u64,
@@ -263,6 +264,15 @@ pub struct NotMirrored {
     /// The repositories whose refresh failed, the most frequent first, then by
     /// name; a log of an older pinax does not name them.
     pub failed_refresh: Vec<RepoCount>,
+}
+
+/// The `gh api` GETs of the day that the call log gives a reason for: why the
+/// `ETag` cache did not answer them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotCached {
+    pub calls: u64,
+    /// The most frequent first, then by name.
+    pub reasons: Vec<ReasonCount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -390,13 +400,14 @@ struct Entry<'a> {
     agent: &'a str,
     call: &'a str,
     cache: &'a str,
-    /// Why the mirror did not answer the read, when the line says so.
+    /// Why the mirror, or for `api` the cache, did not answer the read, when
+    /// the line says so.
     reason: Option<&'a str>,
 }
 
 impl<'a> Entry<'a> {
     /// The columns of the log; older lines lack `cache`, and only a read the
-    /// mirror did not answer has the reason behind it.
+    /// mirror or the cache did not answer has the reason behind it.
     fn parse(line: &'a str) -> Option<Self> {
         let values: Vec<&str> = line.split('\t').collect();
         let (&[time, parent, grandparent, cwd, _, agent, _, _, call], rest) =
@@ -682,6 +693,7 @@ impl Report {
             mirror,
             answers,
             not_mirrored: NotMirrored::of(&entries),
+            not_cached: NotCached::of(&entries),
             hours,
             day,
         }
@@ -747,23 +759,72 @@ impl Calls {
 
 impl NotMirrored {
     fn of(entries: &[Entry]) -> Self {
-        let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry.reason).collect();
+        let reasons = reasons(entries, false);
         let kinds = reasons.iter().map(|reason| match reason.split_once(':') {
             Some((kind @ ("no-store" | "refresh"), _)) => kind,
             _ => reason,
         });
         Self {
             calls: reasons.len() as u64,
-            reasons: tally(kinds, |reason| (*reason).to_owned())
-                .into_iter()
-                .map(|(reason, calls)| ReasonCount {
-                    reason: reason.to_owned(),
-                    calls,
-                })
-                .collect(),
+            reasons: reason_counts(kinds),
             without_mirror: repositories(&reasons, "no-store:"),
             failed_refresh: repositories(&reasons, "refresh:"),
         }
+    }
+}
+
+impl NotCached {
+    fn of(entries: &[Entry]) -> Self {
+        let reasons = reasons(entries, true);
+        Self {
+            calls: reasons.len() as u64,
+            reasons: reason_counts(reasons.into_iter()),
+        }
+    }
+}
+
+/// The reasons of the `api` lines, or of all the others.
+fn reasons<'a>(entries: &[Entry<'a>], api: bool) -> Vec<&'a str> {
+    entries
+        .iter()
+        .filter(|entry| (entry.call.split(' ').next() == Some("api")) == api)
+        .filter_map(|entry| entry.reason)
+        .collect()
+}
+
+/// The calls per reason, the most frequent first, then by name.
+fn reason_counts<'a>(reasons: impl Iterator<Item = &'a str>) -> Vec<ReasonCount> {
+    tally(reasons, |reason| (*reason).to_owned())
+        .into_iter()
+        .map(|(reason, calls)| ReasonCount {
+            reason: reason.to_owned(),
+            calls,
+        })
+        .collect()
+}
+
+/// `<title>: <n> calls: <reason> <calls>, …`
+fn write_reasons(
+    f: &mut fmt::Formatter<'_>,
+    title: &str,
+    calls: u64,
+    reasons: &[ReasonCount],
+) -> fmt::Result {
+    let plural = if calls == 1 { "" } else { "s" };
+    let reasons: Vec<String> = reasons
+        .iter()
+        .map(|count| format!("{} {}", count.reason, count.calls))
+        .collect();
+    writeln!(f, "{title}: {calls} call{plural}: {}", reasons.join(", "))
+}
+
+/// The line under the totals of the day, none without a reason.
+impl fmt::Display for NotCached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.calls == 0 {
+            return Ok(());
+        }
+        write_reasons(f, "not from the cache", self.calls, &self.reasons)
     }
 }
 
@@ -797,18 +858,7 @@ impl fmt::Display for NotMirrored {
         if self.calls == 0 {
             return Ok(());
         }
-        let plural = if self.calls == 1 { "" } else { "s" };
-        let reasons: Vec<String> = self
-            .reasons
-            .iter()
-            .map(|count| format!("{} {}", count.reason, count.calls))
-            .collect();
-        writeln!(
-            f,
-            "not from the mirror: {} call{plural}: {}",
-            self.calls,
-            reasons.join(", ")
-        )?;
+        write_reasons(f, "not from the mirror", self.calls, &self.reasons)?;
         if !self.failed_refresh.is_empty() {
             writeln!(f, "failed refresh: {}", counted(&self.failed_refresh))?;
         }
@@ -1064,7 +1114,7 @@ impl fmt::Display for Report {
             self.mirror.write_charged(f)?;
         }
         write_balance(f, "", self.answers, self.mirror)?;
-        write!(f, "{}", self.not_mirrored)?;
+        write!(f, "{}{}", self.not_mirrored, self.not_cached)?;
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
             if hour.calls.total > 0 {

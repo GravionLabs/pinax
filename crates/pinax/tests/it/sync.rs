@@ -3673,7 +3673,10 @@ fn after_a_failed_blocker_read_no_further_one_starts_and_the_first_is_reported()
     assert_eq!(blocker_requests(&requests), 4);
     // Four lists and four blockers, and the two queries of the issue.
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    assert!(log.ends_with("\tgithub.com/o/r\t8\t2\t2\n"), "{log}");
+    assert!(
+        log.ends_with("\tgithub.com/o/r\t8\t2\t2\tissues:1,events:1,blockers:4\n"),
+        "{log}"
+    );
     Ok(())
 }
 
