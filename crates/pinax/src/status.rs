@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::store::{Mirror, ProjectScope, Result, state_directory, store_path};
-use crate::sync::rfc3339;
+use crate::sync::{Environment, rfc3339, rfc3339_of, waiting};
 
 /// The state of one store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -26,6 +26,10 @@ pub struct Status {
     /// The token of the last refresh that read issues lacks the scope
     /// `read:project`, so their Project Status is not known.
     pub project_scope_missing: bool,
+    /// As RFC 3339: the time before which no refresh with the token asks
+    /// GitHub, after a rate-limit answer. `None` without a wait, and until
+    /// [`Status::read_rate_limit_in`] looked for one.
+    pub rate_limited_until: Option<String>,
 }
 
 /// A line of the cost log: the quota of one refresh.
@@ -54,8 +58,25 @@ impl Status {
             last_full_resync: None,
             last_cost: last_cost(&root.join("refresh"), &repository)?,
             project_scope_missing: false,
+            rate_limited_until: None,
             repository,
         })
+    }
+
+    /// Sets [`Status::rate_limited_until`] for the token a refresh of the
+    /// repository would use in `environment`, with the `gh` account `account`
+    /// when one is named. Asks GitHub nothing, and `gh` for the token only when
+    /// the host has a record of a wait.
+    pub fn read_rate_limit_in(&mut self, environment: &dyn Environment, account: Option<&str>) {
+        // The store is `<root>/<host>/<owner>/<repo>/store.db`.
+        let mut names = self.repository.split('/');
+        let (Some(root), Some(host), Some(owner)) =
+            (self.store.ancestors().nth(4), names.next(), names.next())
+        else {
+            return;
+        };
+        self.rate_limited_until =
+            waiting(root, (host, owner), environment, account).map(rfc3339_of);
     }
 }
 
@@ -81,6 +102,7 @@ impl Mirror {
             last_full_resync: self.sync_state()?.last_full_resync,
             last_cost: last_cost(&self.root().join("refresh"), &repository)?,
             project_scope_missing: refresh.project_scope != ProjectScope::Present,
+            rate_limited_until: None,
             repository,
         })
     }

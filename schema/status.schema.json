@@ -11,7 +11,8 @@
     "age_seconds",
     "last_full_resync",
     "last_cost",
-    "project_scope_missing"
+    "project_scope_missing",
+    "rate_limited_until"
   ],
   "additionalProperties": false,
   "properties": {
@@ -69,6 +70,13 @@
     "project_scope_missing": {
       "type": "boolean",
       "description": "The token of the last refresh that read issues lacks the scope read:project, so their Project Status is not known."
+    },
+    "rate_limited_until": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "RFC 3339: the time before which no refresh with the token it would use asks GitHub, after a rate-limit answer. null without a wait."
     }
   }
 }

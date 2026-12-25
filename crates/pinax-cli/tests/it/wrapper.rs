@@ -1090,6 +1090,11 @@ mod issue_view {
                 .output()
         }
 
+        /// The file that makes the fake GitHub of a refresh fail.
+        pub(super) fn broken(&self) -> PathBuf {
+            self.fixture.root.join("broken")
+        }
+
         /// The requests to the fake GitHub a refresh asks.
         pub(super) fn requests(&self) -> usize {
             self.fixture.requests().len()
@@ -1266,6 +1271,23 @@ mod issue_view {
         fs::write(mirrored.fixture.root.join("broken"), "r 404\n")?;
         let list = ["issue", "list", "--json", "title", "-R", "o/r"];
         mirrored.passes_for(&list, &[], "refresh")
+    }
+
+    #[test]
+    fn during_the_wait_of_a_rate_limit_a_read_runs_gh_without_a_request() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let config = mirrored.fixture.root.join("pinax").join("config.toml");
+        fs::write(&config, "max-age = 0\n")?;
+        fs::write(mirrored.fixture.root.join("broken"), "r 429\n")?;
+        let list = ["issue", "list", "--json", "title", "-R", "o/r"];
+        mirrored.passes_for(&list, &[], "refresh")?;
+        fs::remove_file(mirrored.fixture.root.join("broken"))?;
+        let requests = mirrored.requests();
+
+        mirrored.passes_for(&list, &[], "refresh")?;
+
+        assert_eq!(mirrored.requests(), requests);
+        Ok(())
     }
 
     #[test]
@@ -2984,6 +3006,17 @@ mod confirmed_issue {
         assert!(old.marks()?.is_empty());
         assert_eq!(old.mirrored.report()?["calls"]["saved"]["cache_hit"], 1);
         Ok(())
+    }
+
+    #[test]
+    fn the_wait_of_a_rate_limit_leaves_the_read_of_one_issue() -> Outcome {
+        let old = Old::new()?;
+        let broken = old.mirrored.broken();
+        fs::write(&broken, "r 429\n")?;
+        old.gh(&["issue", "list", "--json", "title", "-R", "o/r"])?;
+        assert_eq!(old.mirrored.outcome(), "pass");
+
+        old.confirmed(&VIEW, TITLE, "miss")
     }
 
     #[test]

@@ -2149,7 +2149,7 @@ pub(crate) fn state_directory() -> Result<PathBuf> {
 /// Opens or creates a file for the owner only. The database is created this way
 /// before SQLite would do it with the default mode; SQLite gives the WAL files
 /// the mode of the database.
-fn create_private(path: &Path) -> io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]

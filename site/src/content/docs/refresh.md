@@ -29,9 +29,28 @@ Such an answer is always marked. The JSON has `"stale": true` beside `as_of` (th
 pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
 ```
 
-The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
+The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again, after a rate-limit answer only once [the wait](#after-a-rate-limit-answer) is over. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
 
 Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+
+## After a rate-limit answer
+
+A refresh remembers the time GitHub named, per host and token, and no refresh of any repository of that host with that token sends a request before it. A rate-limit answer is:
+
+- HTTP 429,
+- HTTP 403 with `retry-after`, with `x-ratelimit-remaining: 0` or with a message that names the rate limit,
+- a GraphQL `RATE_LIMITED` or `RATE_LIMIT`.
+
+The time is that of `retry-after`, else that of `x-ratelimit-reset` when `x-ratelimit-remaining` is `0`; an answer that names neither means 60 seconds. When several parallel requests of one refresh are refused, the latest time counts, and the refresh sends no further request after the first refusal. A wait is at most one hour from the answer. A 403 without a sign of a rate limit starts no wait.
+
+Until then:
+
+- a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr names the time,
+- `pinax refresh` (also `--full` and `--missing`) and a first query without a copy fail and name the time,
+- the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
+- [`pinax status`](/commands#refresh-and-status) shows the time.
+
+The first query after that time refreshes again, and a successful refresh removes the record. Another token of the host, and the same token on another host, are not held back. Where the record is: [Where the data is](/configuration#where-the-data-is).
 
 ## What a refresh reads
 

@@ -143,7 +143,7 @@ enum Verb {
         #[command(flatten)]
         account: Account,
     },
-    /// Store path, age, last full resync and last quota cost
+    /// Store path, age, last full resync, last quota cost and rate-limit wait
     Status(Target),
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
@@ -663,12 +663,16 @@ fn discard_unfilled(mirror: Mirror) {
 /// created, and an empty one is removed.
 pub(crate) fn status_of(
     repository: Option<&Repository>,
+    account: Option<&str>,
 ) -> Result<(Status, Option<Mirror>), Failure> {
     let Repository { host, owner, name } = &named(repository)?;
     let Some(mirror) = Mirror::existing(host, owner, name)? else {
-        return Ok((Status::without_store(host, owner, name)?, None));
+        let mut status = Status::without_store(host, owner, name)?;
+        status.read_rate_limit_in(&Process, account);
+        return Ok((status, None));
     };
-    let status = mirror.status()?;
+    let mut status = mirror.status()?;
+    status.read_rate_limit_in(&Process, account);
     if mirror.is_refreshed()? {
         return Ok((status, Some(mirror)));
     }
@@ -1967,7 +1971,7 @@ fn detail(detail: &IssueDetail) -> String {
 }
 
 fn status_command(target: &Target) -> Result<String, Failure> {
-    let (status, mut mirror) = status_of(target.repo.as_ref())?;
+    let (status, mut mirror) = status_of(target.repo.as_ref(), None)?;
     // Only the text says it, so only the text counts as having said it.
     let scope_notice = !target.json
         && status.project_scope_missing
@@ -2019,6 +2023,9 @@ fn status_table(status: &Status) -> String {
         ),
     ] {
         line(&mut text, &row);
+    }
+    if let Some(until) = &status.rate_limited_until {
+        line(&mut text, &format!("rate limit: no refresh before {until}"));
     }
     text
 }

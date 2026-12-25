@@ -182,6 +182,32 @@ struct Data {
     projects_refused: Option<Refusal>,
     /// How long every answer takes.
     delay: Duration,
+    /// The first one whose text is in the path of a request refuses it.
+    refusals: Vec<Refused>,
+    /// A list that answers this much later.
+    slow: Option<(&'static str, Duration)>,
+}
+
+/// A refusal: of the requests with `path` in their path, with this status, these
+/// header lines and `message`. With the status `200` it is a GraphQL answer
+/// whose error has the type `message`.
+#[derive(Clone)]
+struct Refused {
+    path: &'static str,
+    status: u16,
+    headers: String,
+    message: &'static str,
+}
+
+impl Refused {
+    fn new(path: &'static str, status: u16, headers: &str, message: &'static str) -> Self {
+        Self {
+            path,
+            status,
+            headers: headers.to_owned(),
+            message,
+        }
+    }
 }
 
 /// The lists an incremental refresh asks for, by their route.
@@ -343,7 +369,20 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     let if_none_match = headers.get("if-none-match").cloned();
     let access = authorization == format!("Bearer {}", data.token);
     let mut extra = String::new();
-    let (mut status, mut answer) = if method == "POST" {
+    let refused = data
+        .refusals
+        .iter()
+        .find(|refused| path.contains(refused.path))
+        .cloned();
+    let (mut status, mut answer) = if let Some(refused) = refused {
+        extra = refused.headers;
+        let answer = if refused.status == 200 {
+            json!({ "errors": [{ "type": refused.message, "message": "the quota is spent" }] })
+        } else {
+            json!({ "message": refused.message })
+        };
+        (refused.status, answer.to_string())
+    } else if method == "POST" {
         (200, graphql(&data, access, &body).to_string())
     } else if !access {
         (404, json!({ "message": "Not Found" }).to_string())
@@ -400,7 +439,8 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let (Some(pace), Some(list)) = (&pacing, list) {
         pace.answered(list, &mut data);
     }
-    let delay = data.delay;
+    let slow = data.slow.filter(|slow| Some(slow.0) == list);
+    let delay = data.delay + slow.map_or(Duration::ZERO, |slow| slow.1);
     drop(data);
     thread::sleep(delay);
     let length = answer.len();
@@ -3113,6 +3153,8 @@ fn a_blocker_that_is_forbidden_is_unknown_but_a_spent_quota_fails_the_refresh() 
 
     fixture.server.data().elsewhere_refusal =
         Some((403, "Resource protected by organization SAML enforcement."));
+    // Past the wait of a rate-limit answer that names no time.
+    fixture.environment.wait(60);
     fixture.refresh()?;
     assert_eq!(ready(&fixture)?, [0_u64; 0]);
     Ok(())
@@ -3814,5 +3856,396 @@ fn an_issue_or_pull_request_that_graphql_answers_older_is_read_again() -> TestRe
         };
         assert_eq!(pull_requests(&fixture)?, [(7, state)]);
     }
+    Ok(())
+}
+
+/// `2026-12-20T00:00:00Z`, when the clock of [`FakeEnvironment`] starts.
+const START: u64 = 499_368 * 3600;
+
+fn clock(environment: &FakeEnvironment) -> u64 {
+    let now = environment.now.get().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs())
+}
+
+/// `START + seconds`, within the first day, as pinax prints a time.
+fn printed(seconds: u64) -> String {
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    format!("2026-12-20T{hours:02}:{minutes:02}:{:02}Z", seconds % 60)
+}
+
+/// A refresh of `repo`, whatever its age.
+fn forced(
+    fixture: &Fixture,
+    environment: &FakeEnvironment,
+    repo: &str,
+) -> Result<Refresh, pinax::sync::Error> {
+    let mut mirror = Mirror::open_in(&fixture.root.0, "github.com", "o", repo)?;
+    let options = RefreshOptions {
+        force: true,
+        ..RefreshOptions::default()
+    };
+    mirror.refresh_in(environment, &options)
+}
+
+/// The names of the recorded waits of `host`, each with its token directory.
+fn records(fixture: &Fixture, host: &str) -> std::io::Result<Vec<(String, String)>> {
+    let directory = fixture.root.0.join("rate-limit").join(host);
+    let mut records = Vec::new();
+    if !directory.is_dir() {
+        return Ok(records);
+    }
+    for token in fs::read_dir(directory)? {
+        let token = token?;
+        for time in fs::read_dir(token.path())? {
+            records.push((
+                token.file_name().to_string_lossy().into_owned(),
+                time?.file_name().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    records.sort();
+    Ok(records)
+}
+
+/// Refuses as `refused` says, then expects no request until `seconds` after the
+/// answer and a full refresh from then on.
+fn waits(refused: Refused, seconds: u64) -> TestResult {
+    let fixture = Fixture::synced()?;
+    let case = format!(
+        "{} {:?} {}",
+        refused.status, refused.headers, refused.message
+    );
+    // Something to read with GraphQL.
+    update_issue(&mut fixture.server.data(), 1, "2026-12-10T00:00:01Z");
+    fixture.environment.wait(31);
+    let answered = clock(&fixture.environment) - START;
+    fixture.server.data().refusals = vec![refused];
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+    assert!(error.is_outage(), "{case}: {error}");
+    fixture.server.data().refusals.clear();
+    fixture.server.take_requests();
+
+    fixture.environment.wait(seconds - 1);
+    for repo in ["r", "other"] {
+        let error = forced(&fixture, &fixture.environment, repo)
+            .err()
+            .ok_or("no error")?;
+        assert!(error.is_outage(), "{case}: {error}");
+        let until = printed(answered + seconds);
+        assert!(error.to_string().contains(&until), "{case}: {error}");
+    }
+    assert!(fixture.server.take_requests().is_empty(), "{case}");
+
+    fixture.environment.wait(1);
+    forced(&fixture, &fixture.environment, "r")?;
+    assert!(!fixture.server.take_requests().is_empty(), "{case}");
+    assert!(records(&fixture, "github.com")?.is_empty(), "{case}");
+    Ok(())
+}
+
+#[test]
+fn no_refresh_asks_before_the_time_a_rate_limit_answer_named() -> TestResult {
+    let reset =
+        |seconds: u64| format!("x-ratelimit-remaining: 0\r\nx-ratelimit-reset: {seconds}\r\n");
+    // The answer comes 93 seconds after the start.
+    let in_ten_minutes = reset(START + 93 + 600);
+    let after = "retry-after: 120\r\n".to_owned();
+    let both = format!("{after}{in_ten_minutes}");
+    let quota = "API rate limit exceeded";
+    for (path, status, headers, message, seconds) in [
+        ("/issues/events", 403, &after, "slow down", 120),
+        ("/issues/events", 429, &after, "slow down", 120),
+        ("/issues/events", 403, &in_ten_minutes, "spent", 600),
+        ("/issues/events", 429, &in_ten_minutes, "spent", 600),
+        ("/issues/events", 403, &both, "spent", 120),
+        ("/graphql", 200, &after, "RATE_LIMITED", 120),
+        ("/graphql", 200, &in_ten_minutes, "RATE_LIMIT", 600),
+        // Without a time.
+        ("/graphql", 200, &String::new(), "RATE_LIMITED", 60),
+        ("/issues/events", 429, &String::new(), "too many", 60),
+        ("/issues/events", 403, &String::new(), quota, 60),
+        // A reset that is not the one of a spent quota.
+        (
+            "/issues/events",
+            429,
+            &format!(
+                "x-ratelimit-remaining: 5\r\nx-ratelimit-reset: {}\r\n",
+                START + 900
+            ),
+            "too many",
+            60,
+        ),
+        // At most one hour.
+        ("/issues/events", 403, &reset(START + 36_000), "spent", 3600),
+        (
+            "/issues/events",
+            429,
+            &"retry-after: 7200\r\n".to_owned(),
+            "x",
+            3600,
+        ),
+    ] {
+        waits(Refused::new(path, status, headers, message), seconds)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_blocker_starts_the_wait_too() -> TestResult {
+    let fixture = blocked_elsewhere()?;
+    fixture.refresh()?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/repos/stranger/",
+        403,
+        "retry-after: 120\r\n",
+        "slow down",
+    )];
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_403_without_a_sign_of_a_rate_limit_starts_no_wait() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/issues/events",
+        403,
+        "x-ratelimit-remaining: 4999\r\nx-ratelimit-reset: 1798000000\r\n",
+        "Resource not accessible by personal access token",
+    )];
+    assert!(fixture.refresh().is_err());
+    fixture.server.data().refusals.clear();
+
+    assert!(records(&fixture, "github.com")?.is_empty());
+    forced(&fixture, &fixture.environment, "r")?;
+    Ok(())
+}
+
+#[test]
+fn the_latest_time_of_parallel_refusals_is_kept() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    let answered = clock(&fixture.environment);
+    {
+        let mut data = fixture.server.data();
+        // All four are asked for before the first is answered.
+        data.pace = Some(Pace::new(Order::Together));
+        data.refusals = [
+            ("/issues/events", "retry-after: 100\r\n"),
+            ("/issues?", "retry-after: 300\r\n"),
+            ("/issues/comments", "retry-after: 200\r\n"),
+            ("/milestones", "retry-after: 50\r\n"),
+        ]
+        .into_iter()
+        .map(|(path, headers)| Refused::new(path, 429, headers, "too many"))
+        .collect();
+    }
+
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+
+    let times: Vec<_> = records(&fixture, "github.com")?
+        .into_iter()
+        .map(|(_, time)| time)
+        .collect();
+    assert_eq!(times, [(answered + 300).to_string()]);
+    Ok(())
+}
+
+#[test]
+fn a_refused_refresh_sends_no_further_page() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues_per_page = 1;
+        // Each is changed, so that the list has three pages.
+        for number in 1..=3 {
+            update_issue(&mut data, number, "2026-12-10T00:00:01Z");
+        }
+        data.slow = Some(("issues", Duration::from_millis(500)));
+        data.refusals = vec![Refused::new("/issues/comments", 429, "", "too many")];
+    }
+
+    assert!(fixture.refresh().is_err());
+
+    let requests = fixture.server.take_requests();
+    let pages = requests
+        .iter()
+        .filter(|request| list(&request.path) == Some("issues"));
+    assert_eq!(pages.count(), 1, "{requests:?}");
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_waited_for_a_refused_one_sends_nothing() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.delay = Duration::from_secs(1);
+        data.refusals = vec![Refused::new("/", 429, "", "too many")];
+    }
+    let root = fixture.root.0.clone();
+    let server = fixture.server.url.clone();
+    let first = thread::spawn(move || {
+        let mut environment = FakeEnvironment::new(&root, &[]).set("GH_TOKEN", "secret-token");
+        environment.servers.insert("github.com".to_owned(), server);
+        // The time of the second one.
+        environment.wait(93);
+        let options = RefreshOptions {
+            force: true,
+            ..RefreshOptions::default()
+        };
+        Mirror::open_in(&root, "github.com", "o", "r")
+            .map_err(pinax::sync::Error::from)
+            .and_then(|mut mirror| mirror.refresh_in(&environment, &options))
+            .is_err()
+    });
+    // It holds the lock while its requests wait for their answers.
+    let started = Instant::now();
+    while fixture.server.data().requests.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "no request");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    fixture.environment.wait(31);
+    let second = forced(&fixture, &fixture.environment, "r");
+
+    assert!(first.join().map_err(|_| "the first refresh panicked")?);
+    assert!(second.is_err(), "{second:?}");
+    // The four lists of the first one alone.
+    assert_eq!(fixture.server.take_requests().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn another_token_and_another_host_are_not_held_back() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    let enterprise = FakeGitHub::start("secret-token")?;
+    fixture
+        .environment
+        .servers
+        .insert("ghe.example.com".to_owned(), enterprise.url.clone());
+    let variables = &mut fixture.environment.variables;
+    variables.insert("GH_ENTERPRISE_TOKEN".to_owned(), "secret-token".to_owned());
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(fixture.refresh().is_err());
+    fixture.server.data().refusals.clear();
+    fixture.server.take_requests();
+
+    let mut mirror = Mirror::open_in(&fixture.root.0, "ghe.example.com", "o", "r")?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    assert!(!enterprise.take_requests().is_empty());
+
+    "second-token".clone_into(&mut fixture.server.data().token);
+    let variables = &mut fixture.environment.variables;
+    variables.insert("GH_TOKEN".to_owned(), "second-token".to_owned());
+    forced(&fixture, &fixture.environment, "r")?;
+    assert!(!fixture.server.take_requests().is_empty());
+    // The wait of the first token stays.
+    assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_record_is_private_holds_no_token_and_is_no_store() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(fixture.refresh().is_err());
+
+    let records = records(&fixture, "github.com")?;
+    let [(token, time)] = records.as_slice() else {
+        return Err(format!("{records:?}").into());
+    };
+    assert_eq!(token.len(), 64, "{token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    let path = fixture.root.0.join("rate-limit/github.com").join(token);
+    assert_eq!(fs::read(path.join(time))?, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| fs::metadata(path).map(|found| found.permissions().mode() & 0o777);
+        assert_eq!(mode(&path)?, 0o700);
+        assert_eq!(mode(&path.join(time))?, 0o600);
+    }
+    for (host, owner) in [("rate-limit", "github.com"), ("github.com", "rate-limit")] {
+        assert!(Mirror::all_of_in(&fixture.root.0, host, owner)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_record_of_a_wrong_clock_or_a_damaged_one_counts_as_none() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(fixture.refresh().is_err());
+    fixture.server.data().refusals.clear();
+    let [(token, time)] = &records(&fixture, "github.com")?[..] else {
+        return Err("no record".into());
+    };
+    let directory = fixture.root.0.join("rate-limit/github.com").join(token);
+
+    // Further ahead than one hour.
+    let far = clock(&fixture.environment) + 3601;
+    fs::rename(directory.join(time), directory.join(far.to_string()))?;
+    forced(&fixture, &fixture.environment, "r")?;
+    fs::remove_file(directory.join(far.to_string()))?;
+
+    fs::write(directory.join("soon"), "")?;
+    forced(&fixture, &fixture.environment, "r")?;
+
+    fs::remove_dir_all(&directory)?;
+    fs::write(&directory, "99999999999")?;
+    forced(&fixture, &fixture.environment, "r")?;
+    Ok(())
+}
+
+#[test]
+fn a_record_that_cannot_be_written_does_not_change_the_error() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fs::write(fixture.root.0.join("rate-limit"), "a file")?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+
+    assert!(
+        matches!(error, pinax::sync::Error::Http { status: 429, .. }),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_status_names_the_wait_of_the_token_a_refresh_would_use() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture.environment = fixture
+        .environment
+        .account("github.com", Some("jdoe"), "other-token");
+    let read = |fixture: &Fixture, account: Option<&str>| {
+        let mut status = fixture.mirror()?.status()?;
+        status.read_rate_limit_in(&fixture.environment, account);
+        Ok::<_, pinax::Error>(status.rate_limited_until)
+    };
+    assert_eq!(read(&fixture, Some("jdoe"))?, None);
+    // No record, no question to `gh`.
+    assert!(fixture.environment.gh_calls.borrow().is_empty());
+
+    fixture.environment.wait(31);
+    let until = printed(clock(&fixture.environment) - START + 60);
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    fixture.server.take_requests();
+
+    assert_eq!(read(&fixture, None)?, Some(until));
+    assert_eq!(read(&fixture, Some("jdoe"))?, None);
+    assert_eq!(fixture.mirror()?.status()?.rate_limited_until, None);
+    assert!(fixture.server.take_requests().is_empty());
+
+    fixture.environment.wait(60);
+    assert_eq!(read(&fixture, None)?, None);
     Ok(())
 }

@@ -26,9 +26,13 @@
 //!
 //! An event of a blocker is one of its own repository, so every refresh asks for
 //! the state of each blocker an open issue has in another repository.
+//!
+//! After a rate-limit answer no refresh with that token sends a request to that
+//! host before the time the answer named (see `limit`).
 
 mod account;
 mod github;
+mod limit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -42,6 +46,7 @@ use serde_json::Value;
 pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
 use github::{Client, Page};
+pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
@@ -146,7 +151,8 @@ pub enum Error {
         url: String,
         message: String,
     },
-    /// GitHub could not be reached.
+    /// GitHub could not be reached, or may not be asked before the time a
+    /// rate-limit answer named.
     Transport {
         url: String,
         reason: String,
@@ -159,7 +165,8 @@ pub enum Error {
 
 impl Error {
     /// Whether GitHub could not answer at all: it cannot be reached, has a
-    /// server error or the quota is spent. A caller may then answer from the
+    /// server error or the quota is spent, also while a refresh waits for the
+    /// time a rate-limit answer named. A caller may then answer from the
     /// copy, which is unchanged. A refusal (no token, a missing permission, an
     /// unknown repository) is none.
     #[must_use]
@@ -339,7 +346,7 @@ impl Mirror {
     /// # Errors
     ///
     /// Fails without a token, when GitHub cannot be reached or refuses a
-    /// request, and when the store or the log cannot be written. The store is
+    /// request, until the time a rate-limit answer named, and when the store or the log cannot be written. The store is
     /// then unchanged.
     pub fn refresh(&mut self, options: &RefreshOptions) -> Result<Refresh> {
         self.refresh_in(&System, options)
@@ -379,7 +386,17 @@ impl Mirror {
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
         let project_status = configured_project_status(environment)?;
         let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
-        let mut client = Client::new(environment.api(&host), token, &owner, &repo, project_status);
+        // Read under the lock: the refresh that was waited for may have been
+        // refused.
+        let record = limit::Record::new(self.root(), &host, &token);
+        let api = environment.api(&host);
+        if let Some(until) = record.until(environment.now()) {
+            return Err(Error::Transport {
+                url: api.rest,
+                reason: format!("rate limit: no request before {}", rfc3339_of(until)),
+            });
+        }
+        let mut client = Client::new(api, token, &owner, &repo, project_status);
         let fetched =
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
@@ -391,6 +408,12 @@ impl Mirror {
                     }
                     Ok((outcome, update))
                 });
+        // A record that cannot be written changes nothing else.
+        let waits = client.waits();
+        let answered = environment.now();
+        if let Some(until) = waits.iter().map(|wait| wait.end(answered)).max() {
+            let _ = record.add(until);
+        }
         // A failed refresh used quota too; its own error matters more.
         let logged = self.log_cost(client.cost, now);
         let (outcome, mut update) = fetched?;
@@ -404,6 +427,7 @@ impl Mirror {
             update.refresh.project_scope = update.refresh.project_scope.after(missing);
         }
         self.apply(&update)?;
+        record.remove_passed(environment.now());
         // Without the lock, a first refresh that failed may be removing this
         // store just now: that takes a moment, and the lock is free when it is
         // done. The limit was waited for already, so no second full wait.
@@ -1090,6 +1114,11 @@ fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
 fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+/// [`rfc3339`] of a Unix time.
+pub(crate) fn rfc3339_of(seconds: u64) -> String {
+    rfc3339(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, the form GitHub uses.
