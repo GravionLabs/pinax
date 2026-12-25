@@ -140,7 +140,7 @@ fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture.pinax(&["ready", "--milestone", "M9", "--repo", "o/r"])?;
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "pinax: no milestone \"M9\"\n"
@@ -270,7 +270,7 @@ fn ready_with_an_unknown_order_exits_2() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture.pinax(&["ready", "--sort", "size", "--repo", "o/r"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     Ok(())
 }
 
@@ -637,7 +637,7 @@ fn a_refused_refresh_exits_1_without_the_token() -> TestResult {
         .output()?;
 
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     let message = String::from_utf8_lossy(&out.stderr);
     assert!(message.contains("401"), "{message}");
     assert!(!message.contains("wrong-token"), "{message}");
@@ -742,7 +742,7 @@ fn during_an_outage_every_query_answers_with_json_of_its_schema() -> TestResult 
     // A refresh that was asked for still fails.
     let refresh = fixture.pinax(&["refresh", "--repo", "o/r"])?;
     assert_eq!(refresh.status.code(), Some(1));
-    assert!(refresh.stdout.is_empty());
+    assert_eq!(refresh.stdout, Vec::<u8>::new());
     Ok(())
 }
 
@@ -1188,7 +1188,7 @@ fn search_without_a_word_exits_2() -> TestResult {
 
     let out = fixture.pinax(&["search", "+++", "\"", "--repo", "o/r"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "pinax: no word to search for\n"
@@ -1202,7 +1202,7 @@ fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
 
     let out = fixture.pinax(&["search", "--fts", "\"body", "--repo", "o/r", "--json"])?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     let message = String::from_utf8_lossy(&out.stderr);
     assert!(
         message.starts_with("pinax: invalid search query: "),

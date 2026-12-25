@@ -180,8 +180,7 @@ impl<'a> Client<'a> {
         let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         refused
             .as_ref()
-            .map(|refused| refused.waits.clone())
-            .unwrap_or_default()
+            .map_or_default(|refused| refused.waits.clone())
     }
 
     /// The first rate-limit answer again, instead of a further request.

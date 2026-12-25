@@ -169,7 +169,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[8]["result"][0]["number"], 2);
     assert_eq!(answers[9]["result"][0]["number"], 10);
 
-    assert!(!fixture.requests().is_empty());
+    assert_ne!(fixture.requests(), Vec::<String>::new());
     assert_eq!(fixture.writes(), Vec::<String>::new());
     Ok(())
 }
@@ -744,7 +744,7 @@ fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
         .arg("mcp")
         .output()?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--repo"));
 
     for args in [

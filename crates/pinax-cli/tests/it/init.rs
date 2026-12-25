@@ -357,7 +357,7 @@ fn init_registers_with_the_named_harnesses_only() -> TestResult {
 
     let unknown = machine.pinax(&[&init[..], &["claude,vim"]].concat())?;
     assert_eq!(unknown.status.code(), Some(2));
-    assert!(unknown.stdout.is_empty());
+    assert_eq!(unknown.stdout, Vec::<u8>::new());
     let said = String::from_utf8_lossy(&unknown.stderr);
     assert!(said.contains("vim"), "{said}");
     Ok(())
@@ -414,7 +414,7 @@ fn init_refuses_an_unknown_account_and_names_how_to_keep_a_known_one() -> TestRe
 
     let refused = machine.pinax(&[&INIT[..], &["--account", "nobody", "--mcp"]].concat())?;
     assert_eq!(refused.status.code(), Some(1));
-    assert!(refused.stdout.is_empty());
+    assert_eq!(refused.stdout, Vec::<u8>::new());
 
     // The fake server knows only one token, the fake gh prints another.
     let known = machine.pinax(&[&INIT[..], &["--account", "jdoe"]].concat())?;

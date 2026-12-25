@@ -176,8 +176,7 @@ impl Sandbox {
 
     fn cache_files(&self) -> Vec<PathBuf> {
         fs::read_dir(self.root.join("state").join("gh-cache"))
-            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-            .unwrap_or_default()
+            .map_or_default(|entries| entries.flatten().map(|entry| entry.path()).collect())
     }
 }
 
@@ -254,7 +253,7 @@ fn a_conditional_read_passes_through_and_logs_its_status() -> Outcome {
         assert_eq!(sandbox.outcome(), outcome);
     }
     assert_eq!(sandbox.log().len(), 2);
-    assert!(sandbox.cache_files().is_empty());
+    assert_eq!(sandbox.cache_files(), Vec::<PathBuf>::new());
     Ok(())
 }
 
@@ -1155,8 +1154,7 @@ mod issue_view {
                 .flatten()
                 .flatten()
                 .find(|day| day.path().extension().is_some_and(|kind| kind == "tsv"));
-            day.map(|day| fs::read_to_string(day.path()).unwrap_or_default())
-                .unwrap_or_default()
+            day.map_or_default(|day| fs::read_to_string(day.path()).unwrap_or_default())
         }
 
         /// The columns of the last line from `cache` on.
@@ -3003,7 +3001,7 @@ mod confirmed_issue {
         let old = Old::new()?;
         old.confirmed(&VIEW, TITLE, "miss")?;
         old.confirmed(&VIEW, TITLE, "hit")?;
-        assert!(old.marks()?.is_empty());
+        assert_eq!(old.marks()?, Vec::<u64>::new());
         assert_eq!(old.mirrored.report()?["calls"]["saved"]["cache_hit"], 1);
         Ok(())
     }
@@ -3101,7 +3099,7 @@ mod confirmed_issue {
         assert_eq!(printed(&output), ok("write ok\n"));
         assert_eq!(old.mirrored.runs(before), 1);
         assert_eq!(old.mirrored.tail(), ["pass", "read"]);
-        assert!(old.marks()?.is_empty());
+        assert_eq!(old.marks()?, Vec::<u64>::new());
         Ok(())
     }
 

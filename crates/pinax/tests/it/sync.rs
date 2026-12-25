@@ -4030,7 +4030,10 @@ fn a_403_without_a_sign_of_a_rate_limit_starts_no_wait() -> TestResult {
     assert!(fixture.refresh().is_err());
     fixture.server.data().refusals.clear();
 
-    assert!(records(&fixture, "github.com")?.is_empty());
+    assert_eq!(
+        records(&fixture, "github.com")?,
+        Vec::<(String, String)>::new()
+    );
     forced(&fixture, &fixture.environment, "r")?;
     Ok(())
 }
