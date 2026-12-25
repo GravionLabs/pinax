@@ -1020,7 +1020,7 @@ mod issue_view {
 
         /// The copy as the first refresh makes it, with `files` in the root of
         /// the fixture.
-        fn with_files(files: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
+        pub(super) fn with_files(files: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
             let fixture = Fixture::new()?;
             for (name, text) in files {
                 fs::write(fixture.root.join(name), text)?;
@@ -1121,6 +1121,20 @@ mod issue_view {
                 .filter(|args| args.first().is_some_and(|arg| arg == "api"))
                 .filter_map(|args| args.get(1).cloned())
                 .collect()
+        }
+
+        /// The reads of one pull request the fake `gh` was asked for.
+        pub(super) fn pull_reads(&self) -> usize {
+            fs::read_to_string(self.fixture.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("repos/o/r/pulls/"))
+                .count()
+        }
+
+        /// A directory for `git`: the one the wrapper runs in.
+        pub(super) fn run_git(&self, args: &[&str]) -> Outcome {
+            self.git(args)
         }
 
         /// The calls the fake `gh` got.
@@ -2315,6 +2329,7 @@ mod live_pull {
     use super::issue_view::Mirrored;
     use super::{Outcome, Sandbox, ok, printed, which};
     use serde_json::{Value, json};
+    use std::fs;
 
     const ROUTE: &str = "repos/o/r/pulls/10";
     const FIELDS: &str = "number,title,state,isDraft,headRefName,headRefOid,baseRefName,url,body,\
@@ -2487,7 +2502,7 @@ mod live_pull {
                 "field:headRefOid",
                 0,
             ),
-            // The branch and the current branch are never read live.
+            // Without a number `-R` is an error of `gh`: nothing is read live.
             (
                 &["pr", "view", "--json", "headRefOid,mergeable"][..],
                 &[][..],
@@ -2500,6 +2515,7 @@ mod live_pull {
                 "field:body",
                 0,
             ),
+            // No copy of the repository, so none has the number of a branch.
             (
                 &["pr", "view", "feat/10-x", "--json", "headRefOid"],
                 &[],
@@ -2564,6 +2580,207 @@ mod live_pull {
         Ok(())
     }
 
+    /// The REST answer as for a pull request whose head is in its own
+    /// repository, with `changes` on top.
+    fn of_branch(changes: &[(&str, Value)]) -> String {
+        let mut pull = pull("c1");
+        pull["head"]["repo"] = json!({ "full_name": "O/r" });
+        pull["base"]["repo"] = json!({ "full_name": "O/r", "default_branch": "main" });
+        for (name, value) in changes {
+            match pull.pointer_mut(name) {
+                Some(slot) => *slot = value.clone(),
+                None => return String::new(),
+            }
+        }
+        pull.to_string()
+    }
+
+    const ON_BRANCH: [&str; 7] = [
+        "pr",
+        "view",
+        "feat/10-x",
+        "--json",
+        "number,headRefOid",
+        "-R",
+        "o/r",
+    ];
+
+    #[test]
+    fn a_branch_is_read_live_under_the_number_of_the_copy() -> Outcome {
+        let mirrored = Mirrored::started(true)?;
+        let sandbox = Sandbox::new()?;
+        let server = [("FAKE_GH_SERVER", sandbox.server.as_str())];
+        sandbox.upstream(ROUTE, "W/\"1\"", &of_branch(&[]));
+        let expected = ok("{\"headRefOid\":\"c1\",\"number\":10}\n");
+        for outcome in ["miss", "hit"] {
+            let output = mirrored.gh(&ON_BRANCH, &server)?;
+            assert_eq!(printed(&output), expected, "{outcome}");
+            assert_eq!(mirrored.outcome(), outcome);
+        }
+
+        // Every field, byte for byte as for the number.
+        let by_number = mirrored.gh(
+            &["pr", "view", "10", "--json", FIELDS, "-R", "o/r"],
+            &server,
+        )?;
+        let by_branch = mirrored.gh(
+            &["pr", "view", "feat/10-x", "--json", FIELDS, "-R", "o/r"],
+            &server,
+        )?;
+        assert_eq!(printed(&by_number).2, Some(0));
+        assert_eq!(printed(&by_branch), printed(&by_number));
+
+        // The branch that is checked out.
+        mirrored.run_git(&["init", "-q", "-b", "feat/10-x"])?;
+        let current = ["pr", "view", "--json", "number,headRefOid"];
+        let env = [server[0], ("GH_REPO", "o/r")];
+        let output = mirrored.gh(&current, &env)?;
+        assert_eq!(printed(&output), expected);
+        assert_eq!(mirrored.outcome(), "hit");
+        // No `gh pr view` ran.
+        assert_eq!(mirrored.runs(0), 0);
+
+        // The copy is refreshed by `max-age` before it is asked.
+        mirrored.configure("max-age = 0\n")?;
+        let requests = mirrored.requests();
+        let output = mirrored.gh(&ON_BRANCH, &server)?;
+        assert_eq!(printed(&output), expected);
+        assert!(mirrored.requests() > requests, "no refresh");
+
+        // A pull request of the default branch is found while it is open.
+        sandbox.upstream(
+            ROUTE,
+            "W/\"default\"",
+            &of_branch(&[("/base/repo/default_branch", json!("feat/10-x"))]),
+        );
+        let output = mirrored.gh(&ON_BRANCH, &server)?;
+        assert_eq!(printed(&output), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rest_answer_that_is_not_of_the_branch_runs_gh() -> Outcome {
+        let mirrored = Mirrored::started(true)?;
+        let sandbox = Sandbox::new()?;
+        let server = [("FAKE_GH_SERVER", sandbox.server.as_str())];
+        for (etag, answer) in [
+            (
+                "W/\"renamed\"",
+                of_branch(&[("/head/ref", json!("feat/other"))]),
+            ),
+            (
+                "W/\"fork\"",
+                of_branch(&[("/head/repo/full_name", json!("x/r"))]),
+            ),
+            ("W/\"gone\"", of_branch(&[("/head/repo", Value::Null)])),
+            // `gh` finds no closed pull request of the default branch.
+            (
+                "W/\"default\"",
+                of_branch(&[
+                    ("/state", json!("closed")),
+                    ("/base/repo/default_branch", json!("feat/10-x")),
+                ]),
+            ),
+        ] {
+            sandbox.upstream(ROUTE, etag, &answer);
+            let before = mirrored.calls();
+            let output = mirrored.gh(&ON_BRANCH, &server)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{etag}");
+            assert_eq!(mirrored.runs(before), 1, "{etag}");
+            assert_eq!(mirrored.last_call(), ON_BRANCH, "{etag}");
+            assert_eq!(mirrored.tail(), ["pass", "field:headRefOid"], "{etag}");
+        }
+        assert_eq!(mirrored.pull_reads(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_branch_the_copy_cannot_tell_runs_gh_without_a_read() -> Outcome {
+        // Pull requests 11 and 14 have one head.
+        let mirrored = Mirrored::with_files(&[
+            ("no-closes", ""),
+            ("pulls.json", r#"{"14": {"head": "feat/11-x"}}"#),
+        ])?;
+        let view = |selector: &'static str| ["pr", "view", selector, "--json", "headRefOid"];
+        let env = [("GH_REPO", "o/r")];
+        for (selector, reason) in [
+            ("feat/99-x", "field:headRefOid"),
+            ("feat/11-x", "field:headRefOid"),
+            ("o:feat/10-x", "other"),
+            ("https://github.com/o/r/pull/10", "other"),
+        ] {
+            let args = view(selector);
+            let before = mirrored.calls();
+            let output = mirrored.gh(&args, &env)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{selector}");
+            assert_eq!(mirrored.runs(before), 1, "{selector}");
+            assert_eq!(mirrored.tail(), ["pass", reason], "{selector}");
+        }
+
+        // The rule for the reason is that of a number.
+        mirrored.run_git(&["init", "-q", "-b", "feat/10-x"])?;
+        for (args, reason) in [
+            (
+                &["pr", "view", "feat/10-x", "--json", "headRefOid,mergeable"][..],
+                "field:mergeable",
+            ),
+            (
+                &["pr", "view", "--json", "number,body,mergeable"],
+                "field:mergeable",
+            ),
+            (
+                &["pr", "view", "feat/10-x", "--json", "headRefOid,labels"],
+                "field:headRefOid",
+            ),
+            (&["pr", "view", "--json", "labels,body"], "field:body"),
+        ] {
+            let before = mirrored.calls();
+            let output = mirrored.gh(args, &env)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
+            assert_eq!(mirrored.runs(before), 1, "{args:?}");
+            assert_eq!(mirrored.tail(), ["pass", reason], "{args:?}");
+        }
+
+        // Detached, and a repository without a copy.
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"];
+        mirrored.run_git(&[&commit[..], &["--allow-empty", "-m", "x"]].concat())?;
+        mirrored.run_git(&["checkout", "-q", "--detach"])?;
+        for (args, variables) in [
+            (&["pr", "view", "--json", "headRefOid"][..], &env),
+            (
+                &["pr", "view", "feat/10-x", "--json", "headRefOid"],
+                &[("GH_REPO", "o/other")],
+            ),
+        ] {
+            let before = mirrored.calls();
+            let output = mirrored.gh(args, variables)?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
+            assert_eq!(mirrored.runs(before), 1, "{args:?}");
+            assert_eq!(mirrored.tail(), ["pass", "field:headRefOid"], "{args:?}");
+        }
+        assert_eq!(mirrored.pull_reads(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_refresh_is_not_repeated_for_fields_the_copy_holds() -> Outcome {
+        let mirrored = Mirrored::started(true)?;
+        mirrored.configure("max-age = 0\n")?;
+        fs::write(mirrored.broken(), "r 404\n")?;
+        let requests_of = |args: &[&str]| -> Result<usize, Box<dyn std::error::Error>> {
+            let before = mirrored.requests();
+            let output = mirrored.gh(args, &[("GH_REPO", "o/r")])?;
+            assert_eq!(printed(&output), ok("write ok\n"), "{args:?}");
+            assert_eq!(mirrored.tail(), ["pass", "refresh:o/r"], "{args:?}");
+            Ok(mirrored.requests() - before)
+        };
+        let once = requests_of(&["pr", "list", "--json", "number"])?;
+        assert!(once > 0);
+        let view = ["pr", "view", "feat/10-x", "--json", "number"];
+        assert_eq!(requests_of(&view)?, once);
+        Ok(())
+    }
+
     #[test]
     fn the_copy_still_answers_what_it_holds() -> Outcome {
         let mirrored = Mirrored::started(true)?;
@@ -2592,6 +2809,7 @@ mod live_comments {
     use super::issue_view::Mirrored;
     use super::{Outcome, Sandbox, ok, printed, which};
     use serde_json::{Value, json};
+    use std::fs;
 
     const ROUTE: &str = "repos/o/r/issues/7/comments?per_page=100";
     const RAW: [&str; 6] = ["issue", "view", "7", "--comments", "-R", "o/r"];
