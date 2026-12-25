@@ -5,12 +5,23 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.24.0] — 2026-12-25
+
+### Features
+- **report**: The quota of the token as GitHub counts it, beside the local estimate (#238)
+
+
+### Performance
+- **sync**: A young copy with marked issues reads those alone, without the lists (#239)
+
+
 ## [0.23.0] — 2026-12-25
 
 ### Documentation
 - **site**: Say what a schema change means for programs that embed pinax (#224)
 - **adr**: Accept ADR 0002 on the Project Status (#225)
 - **site**: The refresh page says that an ETag holds for one token (#234)
+- Update CHANGELOG.md for v0.23.0 [skip ci]
 
 
 ### Features
