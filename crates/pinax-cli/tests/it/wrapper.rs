@@ -1311,13 +1311,16 @@ mod issue_view {
             (&["--json", "title,hidden_three"], "field"),
             (
                 &["--json", "title", "--search", "hidden four"],
-                "flag:--search",
+                "search:text",
             ),
             (
-                &["--json", "title", "--search=hidden-five"],
-                "flag:--search",
+                &["--json", "title", "--search=label:\"hidden five\""],
+                "search:label",
             ),
-            (&["--json", "title", "-Shidden-six"], "flag:-S"),
+            (
+                &["--json", "title", "-Shidden:six -hidden_six:x"],
+                "search:other+-other",
+            ),
             (&["--json", "title", "--hidden_seven"], "flag"),
             (
                 &["--json", "title", "--state", "hidden-eight"],
@@ -1330,6 +1333,27 @@ mod issue_view {
         let log = mirrored.log();
         assert!(!log.contains("hidden"), "{log}");
         assert_eq!(log.lines().count(), 8, "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_that_reaches_gh_is_logged_and_reported_by_its_qualifiers() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let issues = ["issue", "list", "--json", "title", "-R", "o/r"];
+        let labeled = [&issues[..], &["--search", "label:a -no:assignee"]].concat();
+        mirrored.passes_for(&labeled, &[], "search:label+-no")?;
+        let pulls = ["pr", "list", "-R", "o/r", "-S", "label:b -no:label x"];
+        mirrored.passes_for(&pulls, &[], "search:label+-no+text")?;
+        mirrored.passes_for(&labeled, &[], "search:label+-no")?;
+
+        let report = mirrored.report()?;
+        assert_eq!(
+            report["not_mirrored"]["reasons"],
+            serde_json::json!([
+                {"reason": "search:label+-no", "calls": 2},
+                {"reason": "search:label+-no+text", "calls": 1},
+            ])
+        );
         Ok(())
     }
 

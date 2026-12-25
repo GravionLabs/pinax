@@ -108,6 +108,9 @@ pub(super) struct Client<'a> {
     /// The REST requests of [`Client::cost`] that were not answered with `304`,
     /// by route.
     pub(super) charged: Charged,
+    /// Whether a request was sent, which [`Client::cost`] does not tell: it
+    /// leaves out `GET /rate_limit`.
+    pub(super) sent: bool,
     /// The longest `X-Poll-Interval` GitHub sent, in seconds.
     pub(super) poll_interval: Option<u64>,
     /// Whether the queries for issues ask for their Projects.
@@ -151,6 +154,7 @@ impl<'a> Client<'a> {
             repo,
             cost: Cost::default(),
             charged: Charged::default(),
+            sent: false,
             poll_interval: None,
             projects,
             project_scope_missing: None,
@@ -167,6 +171,7 @@ impl<'a> Client<'a> {
             token: self.token.clone(),
             cost: Cost::default(),
             charged: Charged::default(),
+            sent: false,
             poll_interval: None,
             refused: Arc::clone(&self.refused),
             ..*self
@@ -175,6 +180,7 @@ impl<'a> Client<'a> {
 
     /// Takes over what a [`Client::sibling`] spent, and the longest interval.
     pub(super) fn join(&mut self, sibling: &Self) {
+        self.sent |= sibling.sent;
         self.cost.rest_calls += sibling.cost.rest_calls;
         self.cost.rest_not_modified += sibling.cost.rest_not_modified;
         self.cost.graphql_points += sibling.cost.graphql_points;
@@ -190,11 +196,15 @@ impl<'a> Client<'a> {
             .map_or_default(|refused| refused.waits.clone())
     }
 
-    /// The first rate-limit answer again, instead of a further request.
-    fn may_ask(&self) -> Result<()> {
+    /// Called before each request, and notes that it is sent. After a
+    /// rate-limit answer it is that answer again, instead of a further request.
+    fn may_ask(&mut self) -> Result<()> {
         let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         match &*refused {
-            None => Ok(()),
+            None => {
+                self.sent = true;
+                Ok(())
+            }
             Some(refused) => Err(Error::Http {
                 status: refused.status,
                 url: refused.url.clone(),

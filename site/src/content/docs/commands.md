@@ -18,7 +18,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
 | [`pinax refresh`](#refresh-and-status) | Bring the copy up to date now |
 | [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
-| [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost, rate-limit wait |
+| [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost, rate-limit wait, last failed refresh |
 | [`pinax init`](#init) | First sync, then gh wrapper and MCP server |
 | [`pinax mcp`](/mcp) | Serve the queries over MCP on stdio |
 | [`pinax config list`](/configuration#configuration-file) | The settings of the configuration file |
@@ -237,6 +237,8 @@ pinax refresh --full
 
 After a rate-limit answer `status` also shows the time before which [no refresh asks GitHub](/refresh#after-a-rate-limit-answer), as the line `rate limit: no refresh before <time>` and in JSON as `rate_limited_until`, `null` when there is none. It is the time of the token a refresh of the repository would use (the MCP tool `status` takes the `--account` of its server). To find the token it may run `gh auth token`; it still sends no request.
 
+When the last refresh of a copy failed, `status` shows when and why, as the line `last failed refresh: <time>: <reason>` and in JSON as `last_failure_at` and `last_failure_reason`, both `null` otherwise. So a copy that is old because every refresh fails (a token without access, a renamed repository) can be told from one nobody asked for. See [What a failed refresh leaves](/refresh#what-a-failed-refresh-leaves).
+
 ### Create the missing copies
 
 The [gh wrapper](/gh-wrapper) never creates a copy. `refresh --missing` creates those that were missed most: it reads the [call log](/gh-wrapper#log) of one UTC day and takes each repository with at least 5 calls of the reason `no-store:<owner>/<repo>`.
@@ -321,7 +323,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `prs` | [`prs`](https://github.com/GravionLabs/pinax/blob/main/schema/prs.schema.json) | `{"as_of", "result": [{"number", "title", "state", "is_draft", "head_ref_name", "closes", …}, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `refresh --missing` | [`refresh-missing`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-missing.schema.json) | `{"created": [{"repo", "calls", "rest_calls", "graphql_points"}, …], "skipped": [{"repo", "calls"}, …], "failed": [{"repo", "calls", "error"}, …]}` |
-| `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost", "project_scope_missing", "rate_limited_until"}` |
+| `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost", "project_scope_missing", "rate_limited_until", "last_failure_at", "last_failure_reason"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
 | `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "hours"}` |
