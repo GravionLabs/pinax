@@ -52,7 +52,7 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<cache::Answer> {
         return None;
     }
     let route = format!("repos/{owner}/{repo}/pulls/{number}");
-    let read = cache::fetch(gh, &cache::Read::of(&route, &host))?;
+    let read = cache::fetch(gh, &cache::Read::of(&route, &host)).ok()?;
     let pull: Value = serde_json::from_slice(&read.stdout).ok()?;
     let json = render(&pull, &call.fields)? + "\n";
     let stdout = match jq {

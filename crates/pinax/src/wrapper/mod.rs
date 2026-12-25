@@ -121,11 +121,17 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     let mut unconfirmed = None;
     let answer = pull::answer(&gh, args)
         .or_else(|| comments::answer(&gh, args, environment, &mut unconfirmed))
-        .or_else(|| cache::answer(&gh, args));
-    if let Some(answer) = answer {
-        return answered(line.as_deref(), &answer);
-    }
-    let reason = mirror::is_read(args).then(|| unconfirmed.unwrap_or(reason).to_string());
+        .map_or_else(|| cache::answer(&gh, args), Ok);
+    let uncached = match answer {
+        Ok(answer) => return answered(line.as_deref(), &answer),
+        Err(uncached) => uncached,
+    };
+    let reason = if mirror::is_read(args) {
+        Some(unconfirmed.unwrap_or(reason))
+    } else {
+        is_uncached_get(args).then_some(uncached)
+    };
+    let reason = reason.map(|reason| reason.to_string());
     let route = route(args, logged, std::io::stdout().is_terminal());
     if route == Route::Conditional {
         // Logged after the call, which tells the outcome.
@@ -192,17 +198,27 @@ fn route(args: &[OsString], logged: bool, terminal: bool) -> Route {
     }
 }
 
+/// A `gh api` call with the method GET; GraphQL is a POST.
+fn is_api_get(args: &[&str]) -> bool {
+    args.first() == Some(&"api") && log::method_and_call(args).0.eq_ignore_ascii_case("GET")
+}
+
+/// A call whose log line says why the `ETag` cache did not answer it: a `gh
+/// api` GET that is no conditional read of the caller, on a terminal too.
+fn is_uncached_get(args: &[OsString]) -> bool {
+    let words: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    is_api_get(&words) && !is_conditional_read(args)
+}
+
 /// A `gh api` GET with `-i` and an `If-None-Match` or `If-Modified-Since`
 /// header: the caller has its own cache and may get a free `304`.
 fn is_conditional_read(args: &[OsString]) -> bool {
     let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let Some((&"api", rest)) = args.split_first() else {
+    let Some((_, rest)) = args.split_first().filter(|_| is_api_get(&args)) else {
         return false;
     };
-    if !log::method_and_call(&args).0.eq_ignore_ascii_case("GET") {
-        return false;
-    }
     let (mut include, mut conditional) = (false, false);
     let mut rest = rest.iter().copied();
     while let Some(arg) = rest.next() {

@@ -2,7 +2,8 @@
 //! `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, with the
 //! columns of `github-quota`: time, parent, grandparent, cwd, run, agent,
 //! token, method, call and cache. A `gh issue|pr view|list` call the mirror did
-//! not answer has an 11th column, the reason.
+//! not answer and a `gh api` GET the `ETag` cache did not answer have an 11th
+//! column, the reason.
 //!
 //! It holds no token, header or field value: only the command words, the API
 //! route, the operation name of a GraphQL query and the kind of token. A log that cannot be written is skipped.
@@ -68,8 +69,8 @@ fn column(value: &str) -> String {
     }
 }
 
-/// Appends the line with its cache column and, for a read the mirror did not
-/// answer, the reason.
+/// Appends the line with its cache column and, for a read the mirror or the
+/// cache did not answer, the reason.
 pub(super) fn append(line: &str, cache: &str, reason: Option<&str>) {
     let Some(directory) = directory() else { return };
     // The day of the file is the day of the line.

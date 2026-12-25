@@ -24,7 +24,7 @@ pub(super) fn confirm(
         return Err(Reason::Other);
     }
     let route = format!("repos/{owner}/{repo}/issues/{}", issue.number);
-    let read = cache::fetch(gh, &cache::Read::of(&route, host)).ok_or(Reason::Read)?;
+    let read = cache::fetch(gh, &cache::Read::of(&route, host)).map_err(|_| Reason::Read)?;
     let found: Value = serde_json::from_slice(&read.stdout).map_err(|_| Reason::Read)?;
     if same(&found, issue).ok_or(Reason::Read)? {
         return Ok(read);

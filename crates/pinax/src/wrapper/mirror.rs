@@ -147,7 +147,8 @@ enum StateFilter {
 /// The `--limit` of `gh issue list` when none is given.
 const DEFAULT_LIMIT: usize = 30;
 
-/// Why the mirror does not answer a call: the last column of its log line. The
+/// Why the mirror does not answer a read, or the `ETag` cache a `gh api` GET:
+/// the last column of its log line. The
 /// name of a field or flag is kept only when it is made of letters, digits and
 /// `-`, that of a repository also with `_` and `.`, and no value of a flag is
 /// kept.
@@ -171,6 +172,12 @@ pub(super) enum Reason {
     Changed,
     /// The read of the issue failed.
     Read,
+    /// No `jq` on `PATH`, or its filter failed.
+    Jq,
+    /// The status GitHub answered the read of the cache with.
+    Status(u16),
+    /// A route the cache does not take.
+    Route,
     Other,
 }
 
@@ -179,7 +186,7 @@ impl Reason {
         Self::Field(loggable(name))
     }
 
-    fn flag(name: &str) -> Self {
+    pub(super) fn flag(name: &str) -> Self {
         Self::Flag(loggable(name))
     }
 
@@ -206,6 +213,9 @@ fn plain_repository(owner: &str, repo: &str) -> Option<String> {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (kind, name) = match self {
+            Self::Status(status) => return write!(f, "status:{status}"),
+            Self::Jq => ("jq", None),
+            Self::Route => ("route", None),
             Self::Off => ("off", None),
             Self::Tty => ("tty", None),
             Self::NoJson => ("no-json", None),
@@ -594,7 +604,7 @@ fn plain(value: &str) -> Option<&str> {
 
 /// `--name=value`, `-Nvalue`, `-N=value` or the value in the next word: the
 /// name and the value when it is attached.
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+pub(super) fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
     if arg.starts_with("--") {
         return Some(match arg.split_once('=') {
             Some((name, value)) => (name, Some(value)),

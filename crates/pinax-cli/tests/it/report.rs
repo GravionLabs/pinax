@@ -848,6 +848,65 @@ fn reasons_without_a_missing_mirror_print_one_line() -> TestResult {
     Ok(())
 }
 
+/// The call tells the mirror's reasons and the cache's apart.
+#[test]
+fn counts_the_reasons_of_gh_api_reads_apart_from_those_of_the_mirror() -> TestResult {
+    let state = State::new("not-cached")?;
+    let log = [
+        ("api repos/o/r/issues", "status:404"),
+        ("api repos/o/r/issues/1/comments", "flag:--paginate"),
+        ("api repos/o/r/pulls", "flag:--paginate"),
+        ("api", "route"),
+        ("issue view", "tty"),
+        // An older pinax gave an `api` line no reason.
+        ("api repos/o/r", ""),
+    ]
+    .map(|(call, reason)| {
+        let time = format!("{DAY}T07:00:00Z");
+        let line = line(&time, "/w/a", "claude", "GET", call, "pass");
+        if reason.is_empty() {
+            line
+        } else {
+            format!("{line}\t{reason}")
+        }
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "\nnot from the mirror: 1 call: tty 1
+not from the cache: 4 calls: flag:--paginate 2, route 1, status:404 1
+
+07:00 UTC"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("not from the cache").count(), 1, "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_cached"],
+        json!({
+            "calls": 4,
+            "reasons": [
+                {"reason": "flag:--paginate", "calls": 2},
+                {"reason": "route", "calls": 1},
+                {"reason": "status:404", "calls": 1}
+            ]
+        })
+    );
+    assert_eq!(report["not_mirrored"]["calls"], 1);
+    assert_eq!(
+        report["not_mirrored"]["reasons"],
+        json!([{"reason": "tty", "calls": 1}])
+    );
+    Ok(())
+}
+
 #[test]
 fn a_log_without_reasons_has_empty_lists() -> TestResult {
     let state = State::new("no-reasons")?;
@@ -861,6 +920,7 @@ fn a_log_without_reasons_has_empty_lists() -> TestResult {
         report["not_mirrored"],
         json!({"calls": 0, "reasons": [], "without_mirror": [], "failed_refresh": []})
     );
+    assert_eq!(report["not_cached"], json!({"calls": 0, "reasons": []}));
     Ok(())
 }
 

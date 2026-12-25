@@ -378,6 +378,98 @@ fn every_other_call_passes_through_unchanged_and_logs_pass() -> Outcome {
 }
 
 #[test]
+fn a_gh_api_get_that_reaches_gh_logs_why() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let route = "repos/o/r/milestones";
+    let token = ("GH_TOKEN", "ghp_why");
+    for (args, variable, reason) in [
+        (&["api", route][..], ("GITHUB_QUOTA_CACHE", "off"), "off"),
+        (&["api", route], ("GH_FORCE_TTY", "1"), "tty"),
+        (
+            &["api", route, "--paginate", "--slurp"],
+            token,
+            "flag:--paginate",
+        ),
+        (
+            &["api", route, "--template=hidden1"],
+            token,
+            "flag:--template",
+        ),
+        (&["api", route, "-thidden2"], token, "flag:-t"),
+        (&["api", route, "--hidden_3"], token, "flag"),
+        // The fake `gh` is alone on `PATH`.
+        (&["api", route, "--jq", ".hidden4"], token, "jq"),
+        (&["api", "repos/o/r/hidden5"], token, "status:404"),
+        (
+            &["api", "-XGET", "repos/{owner}/{repo}/labels"],
+            token,
+            "route",
+        ),
+        (&["api", "https://example.com/hidden6"], token, "route"),
+        (
+            &["api", route, "-H", "If-None-Match: hidden7"],
+            token,
+            "other",
+        ),
+    ] {
+        sandbox.gh(args, &[variable])?;
+        let line = sandbox.log().pop().ok_or("no log line")?;
+        assert_eq!(line[9..], ["pass", reason], "{args:?}");
+        assert!(!line.join("\t").contains("hidden_"), "{args:?}");
+        for value in ["hidden1", "hidden2", "hidden4", "hidden7", "ghp_why"] {
+            assert!(!line.join("\t").contains(value), "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_jq_filter_logs_jq() -> Outcome {
+    let name = if cfg!(windows) { "jq.exe" } else { "jq" };
+    let Some(jq) = which(name) else {
+        eprintln!("skipped: no jq");
+        return Ok(());
+    };
+    let sandbox = Sandbox::new()?;
+    let directory = jq.parent().ok_or("jq has no directory")?;
+    let path = std::env::join_paths([sandbox.root.join("fake"), directory.to_owned()])?;
+    let path = path.to_str().ok_or("PATH is not UTF-8")?;
+    let args = ["api", "repos/o/r/milestones", "--jq", ".[0] | error"];
+    sandbox.gh(&args, &[("PATH", path)])?;
+    let line = sandbox.log().pop().ok_or("no log line")?;
+    assert_eq!(line[9..], ["pass", "jq"]);
+    assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+    Ok(())
+}
+
+#[test]
+fn graphql_another_method_and_a_conditional_read_log_no_reason() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let route = "repos/o/r/milestones";
+    let condition = "If-None-Match: W/\"e1\"";
+    for (args, variables) in [
+        (&["api", "graphql", "-f", "query={a}"][..], &[][..]),
+        (&["api", "-X", "POST", route], &[]),
+        (&["api", "-XHEAD", route], &[]),
+        (&["api", route, "-f", "name=x"], &[]),
+        (&["api", route, "-i", "-H", condition], &[]),
+        (
+            &["api", route, "-i", "-H", condition],
+            &[("GITHUB_QUOTA_CACHE", "off")],
+        ),
+        (
+            &["api", route, "-i", "-H", condition],
+            &[("GH_FORCE_TTY", "1")],
+        ),
+    ] {
+        sandbox.gh(args, variables)?;
+        let line = sandbox.log().pop().ok_or("no log line")?;
+        assert_eq!(line.len(), 10, "{args:?} {variables:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn stdin_stderr_and_the_exit_code_are_those_of_gh() -> Outcome {
     let sandbox = Sandbox::new()?;
     let failing = sandbox.gh(&["fail"], &[])?;

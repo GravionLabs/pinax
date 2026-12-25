@@ -40,6 +40,16 @@ without a mirror: gravionlabs/partition 37, gravionlabs/ci 4 (pinax refresh --re
 
 The reasons are those of the [call log](/gh-wrapper#log), ordered by number of calls, then by name. `no-store:<owner>/<repo>` counts as `no-store` in the first line and by repository in the `without a mirror` line; `refresh:<owner>/<repo>` counts as `refresh` and by repository in the `failed refresh` line, most calls first. A day without such calls has no such line. A call an older pinax logged with the plain reason `refresh` is counted, but names no repository. [`pinax refresh --missing`](/commands#create-the-missing-copies) creates the copies of the repositories with 5 calls or more. A day without reasons has none of these lines. `--json` has the same as `not_mirrored`: `calls`, `reasons` (`reason`, `calls`), `without_mirror` and `failed_refresh` (`repo`, `calls`), with empty lists on such a day.
 
+## Reads not answered from the cache
+
+In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache):
+
+```text
+not from the cache: 1012 calls: flag:--paginate 954, status:404 31, jq 20, off 7
+```
+
+The reasons are those of the [call log](/gh-wrapper#log), the most frequent first, then by name. A reason on an `api` line counts here, any other for the mirror. A `gh api` GET an older pinax logged without a reason counts for neither. A day without such reasons has no such line. `--json` has the same as `not_cached`: `calls` and `reasons` (`reason`, `calls`), with an empty list on such a day.
+
 ## Estimated quota
 
 Under the calls of the day and of each hour the report adds two lines, also in `--json` as `calls.quota` and `calls.saved`:

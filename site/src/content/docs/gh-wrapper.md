@@ -130,7 +130,7 @@ The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 
-A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and any error of the cache, runs the real `gh`.
+A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and an error answer of GitHub or of the filter, runs the real `gh`; the [log](#log) says why.
 
 `GITHUB_QUOTA_CACHE=off` turns the cache off.
 
@@ -161,9 +161,23 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `read` | the read of the issue failed |
 | `other` | anything else |
 
-A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged. Every other call has 10 columns.
+A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged. Every other call but the following has 10 columns.
 
-A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns.
+A `gh api` call with the method `GET` that reaches `gh` has one reason in the 11th column too:
+
+| Reason | The call reached `gh` because |
+|---|---|
+| `off` | `GITHUB_QUOTA_CACHE=off` |
+| `tty` | the output goes to a terminal |
+| `flag:<name>` | the first flag off the list of the [cache](#cache), such as `flag:--paginate` |
+| `jq` | there is no `jq` on `PATH`, or the filter failed |
+| `status:<code>` | GitHub answered the read with an error |
+| `route` | the route has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
+| `other` | anything else, such as an `If-*` header without `-i` |
+
+The first that applies, from the top: with `off` or a terminal the call is not looked at, and a flag comes before the route. The flag name is logged under the same rule, without its value, else the reason is `flag`. `gh api graphql`, a call with another method and a [conditional read](#conditional-reads-of-the-caller) have 10 columns.
+
+A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns. The report of pinax 0.22 and older counts a `gh api` line with a reason among the [reads the mirror did not answer](/report#reads-not-answered-from-the-mirror).
 
 ## Writes mark the mirror stale
 
