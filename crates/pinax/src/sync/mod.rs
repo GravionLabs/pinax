@@ -470,6 +470,19 @@ impl Mirror {
         issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
         let mut etags = lists.event_etags;
         etags.extend(lists.other_etags);
+        // GraphQL may answer with an older state than the list had. The next
+        // refresh must get the list again, not a 304, to read it once more.
+        let read = issues
+            .iter()
+            .map(|issue| (issue.number, false, issue.updated_at.as_str()))
+            .chain(
+                pull_requests
+                    .iter()
+                    .map(|pull| (pull.number, true, pull.updated_at.as_str())),
+            );
+        if is_behind(read, &lists.issues.items) {
+            etags.remove(&lists.issues.url);
+        }
         let update = Update {
             issues,
             comments: lists.comments,
@@ -594,6 +607,8 @@ struct Listed {
 }
 
 struct ChangedIssues {
+    /// Under which its `ETag` is kept.
+    url: String,
     items: Vec<Listed>,
     /// The new watermark.
     since: Option<String>,
@@ -815,6 +830,7 @@ fn read_changed(
     let url = client.repository_url(&path);
     let stored = state.etags.get(&url);
     let mut changed = ChangedIssues {
+        url: url.clone(),
         items: Vec::new(),
         since: state.since.clone(),
     };
@@ -845,6 +861,21 @@ fn read_changed(
         etags.extend(etag.map(|etag| (url, etag)));
     }
     Ok(changed)
+}
+
+/// Whether one of `read` (number, pull request, `updated_at`) is older than the
+/// list said.
+fn is_behind<'a>(mut read: impl Iterator<Item = (u64, bool, &'a str)>, listed: &[Listed]) -> bool {
+    let listed: BTreeMap<_, _> = listed
+        .iter()
+        .map(|item| ((item.number, item.pull_request), item.updated_at.as_str()))
+        .collect();
+    // Timestamps of one format sort as text.
+    read.any(|(number, pull_request, updated_at)| {
+        listed
+            .get(&(number, pull_request))
+            .is_some_and(|listed| updated_at < *listed)
+    })
 }
 
 /// All milestones, or `None` when every page of the stored ones is

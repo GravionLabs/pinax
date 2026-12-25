@@ -141,6 +141,10 @@ struct Data {
     issues: BTreeMap<u64, FakeIssue>,
     /// Numbered apart from the issues, as on GitHub.
     pull_requests: BTreeMap<u64, FakePullRequest>,
+    /// Older states that the queries by number answer with, although the lists
+    /// have the newer ones.
+    issues_behind: BTreeMap<u64, FakeIssue>,
+    pull_requests_behind: BTreeMap<u64, FakePullRequest>,
     /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
@@ -588,10 +592,12 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
             let value = if alias == 'p' {
-                let pull_request = data.pull_requests.get(&number);
+                let behind = data.pull_requests_behind.get(&number);
+                let pull_request = behind.or_else(|| data.pull_requests.get(&number));
                 pull_request.map(|pull_request| pull_request_node(data, number, pull_request))
             } else {
-                let issue = data.issues.get(&number);
+                let behind = data.issues_behind.get(&number);
+                let issue = behind.or_else(|| data.issues.get(&number));
                 issue.map(|issue| node(data, number, issue, query))
             };
             if value.is_none() {
@@ -3635,5 +3641,56 @@ fn an_issue_changed_while_the_lists_are_read_is_read_and_then_costs_nothing() ->
 
     let requests = fixture.server.take_requests();
     assert_eq!(asked_list(&requests, "issues")?.status, 304);
+    Ok(())
+}
+
+#[test]
+fn an_issue_or_pull_request_that_graphql_answers_older_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let old = fake_pull_request("2026-12-10T00:00:00Z");
+    fixture.server.data().pull_requests.insert(7, old.clone());
+    fixture.refresh()?;
+    let body = || -> Result<String, Box<dyn Error + Send + Sync>> {
+        Ok(fixture.mirror()?.issue(1)?.ok_or("no issue 1")?.body)
+    };
+    // The list has the change of one of them, GraphQL not yet.
+    for pull_request in [false, true] {
+        {
+            let mut data = fixture.server.data();
+            if pull_request {
+                let newer = FakePullRequest {
+                    state: "CLOSED",
+                    ..fake_pull_request("2026-12-10T00:00:02Z")
+                };
+                data.pull_requests.insert(7, newer);
+                data.pull_requests_behind.insert(7, old.clone());
+            } else {
+                update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+                data.issues_behind.insert(1, fake_issue(1));
+            }
+        }
+        fixture.refresh()?;
+        {
+            let mut data = fixture.server.data();
+            data.issues_behind.clear();
+            data.pull_requests_behind.clear();
+        }
+        fixture.server.take_requests();
+
+        fixture.refresh()?;
+        let caught_up = fixture.server.take_requests();
+        fixture.refresh()?;
+        let unchanged = fixture.server.take_requests();
+
+        assert_eq!(asked_list(&caught_up, "issues")?.status, 200);
+        assert_eq!(asked_list(&unchanged, "issues")?.status, 304);
+        assert_eq!(body()?, "new 1");
+        let state = if pull_request {
+            PullRequestState::Closed
+        } else {
+            PullRequestState::Open
+        };
+        assert_eq!(pull_requests(&fixture)?, [(7, state)]);
+    }
     Ok(())
 }
