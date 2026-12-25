@@ -449,4 +449,17 @@ mod tests {
             assert_eq!(routed(args, true, false), Route::Exec, "{args:?}");
         }
     }
+
+    #[test]
+    fn only_a_get_that_is_no_conditional_read_is_uncached() {
+        let uncached = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(Into::into).collect();
+            is_uncached_get(&args)
+        };
+        let conditional = ["api", "r", "-i", "-H", "If-None-Match: \"x\""];
+        assert!(!uncached(&conditional), "conditional read");
+        assert!(uncached(&["api", "r"]), "plain GET");
+        assert!(!uncached(&["api", "-X", "POST", "r"]), "POST");
+        assert!(!uncached(&["api", "graphql", "-f", "query={a}"]), "graphql");
+    }
 }

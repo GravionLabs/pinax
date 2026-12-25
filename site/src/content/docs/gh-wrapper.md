@@ -170,9 +170,9 @@ A `gh api` call with the method `GET` that reaches `gh` has one reason in the 11
 | `off` | `GITHUB_QUOTA_CACHE=off` |
 | `tty` | the output goes to a terminal |
 | `flag:<name>` | the first flag off the list of the [cache](#cache), such as `flag:--paginate` |
+| `route` | the route has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
 | `jq` | there is no `jq` on `PATH`, or the filter failed |
 | `status:<code>` | GitHub answered the read with an error |
-| `route` | the route has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
 | `other` | anything else, such as an `If-*` header without `-i` |
 
 The first that applies, from the top: with `off` or a terminal the call is not looked at, and a flag comes before the route. The flag name is logged under the same rule, without its value, else the reason is `flag`. `gh api graphql`, a call with another method and a [conditional read](#conditional-reads-of-the-caller) have 10 columns.

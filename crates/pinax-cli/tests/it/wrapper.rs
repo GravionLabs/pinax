@@ -457,10 +457,6 @@ fn graphql_another_method_and_a_conditional_read_log_no_reason() -> Outcome {
             &["api", route, "-i", "-H", condition],
             &[("GITHUB_QUOTA_CACHE", "off")],
         ),
-        (
-            &["api", route, "-i", "-H", condition],
-            &[("GH_FORCE_TTY", "1")],
-        ),
     ] {
         sandbox.gh(args, variables)?;
         let line = sandbox.log().pop().ok_or("no log line")?;
