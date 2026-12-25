@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::account::{Api, Token};
 use super::limit::Wait;
-use super::{Cost, Error, Result, names_rate_limit};
+use super::{Cost, Count, Error, Result, names_rate_limit};
 use crate::report::{Charged, Route};
 use crate::store::{
     Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
@@ -24,6 +24,8 @@ use crate::store::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The last second of the year 9999, the latest one a time of the logs can be.
+const LAST_TIME: u64 = 253_402_300_799;
 /// For the name of the server, and again for the connection to it.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
@@ -184,6 +186,8 @@ impl<'a> Client<'a> {
         self.cost.rest_calls += sibling.cost.rest_calls;
         self.cost.rest_not_modified += sibling.cost.rest_not_modified;
         self.cost.graphql_points += sibling.cost.graphql_points;
+        self.cost.core = Count::later(self.cost.core, sibling.cost.core);
+        self.cost.graphql = Count::later(self.cost.graphql, sibling.cost.graphql);
         self.charged.join(sibling.charged);
         self.poll_interval = self.poll_interval.max(sibling.poll_interval);
     }
@@ -288,7 +292,28 @@ impl<'a> Client<'a> {
             self.cost.rest_not_modified += 1;
             *self.charged.of_mut(route) -= 1;
         }
+        self.count(&response);
         Ok(response)
+    }
+
+    /// Keeps the count of the quota the headers of an answer state, when they
+    /// state all of it.
+    fn count(&mut self, response: &ureq::http::Response<ureq::Body>) {
+        let kept = match header(response, "x-ratelimit-resource").as_deref() {
+            Some("core") => &mut self.cost.core,
+            Some("graphql") => &mut self.cost.graphql,
+            _ => return,
+        };
+        let number = |name| header(response, name)?.parse::<u64>().ok();
+        let count = || {
+            Some(Count {
+                limit: number("x-ratelimit-limit")?,
+                used: number("x-ratelimit-used")?,
+                remaining: number("x-ratelimit-remaining")?,
+                reset: number("x-ratelimit-reset").filter(|&reset| reset <= LAST_TIME)?,
+            })
+        };
+        *kept = Count::later(*kept, count());
     }
 
     /// Whether less than a fifth of the limit of `core` or of `graphql` is
@@ -464,6 +489,7 @@ impl<'a> Client<'a> {
             .send(request)
             .map_err(|error| transport(&url, &error))?;
         let status = response.status().as_u16();
+        self.count(&response);
         let mut answer = self.read(&url, status, response)?;
         let data = answer["data"].take();
         let errors = match answer["errors"].take() {
