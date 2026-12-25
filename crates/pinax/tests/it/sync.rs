@@ -2596,7 +2596,7 @@ fn a_store_removed_during_a_refresh_is_not_reported_as_refreshed() -> TestResult
 #[test]
 fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let mut fixture = Fixture::synced()?;
-    fixture.environment.refresh_wait = Duration::from_millis(200);
+    fixture.environment.refresh_wait = Duration::from_secs(2);
     let lock = fs::File::open(refresh_lock(&fixture))?;
     lock.try_lock()?;
     let started = Instant::now();
@@ -2604,7 +2604,28 @@ fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    assert!(started.elapsed() >= Duration::from_millis(200));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    // One wait, not a second one after the store is written.
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    Ok(())
+}
+
+#[test]
+fn a_first_refresh_waits_only_briefly_after_the_limit() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    fixture.environment.refresh_wait = Duration::from_secs(2);
+    fixture.mirror()?;
+    let lock = fs::File::create(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+    let started = Instant::now();
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     Ok(())
 }
 

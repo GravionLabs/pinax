@@ -650,7 +650,8 @@ pub struct Mirror {
 type Identity = (u64, u64);
 /// Windows does not remove a file SQLite holds open: it is the same one.
 #[cfg(not(unix))]
-type Identity = ();
+#[derive(Debug, PartialEq, Eq)]
+struct Identity;
 
 #[cfg(unix)]
 fn identity(metadata: &fs::Metadata) -> Identity {
@@ -659,7 +660,9 @@ fn identity(metadata: &fs::Metadata) -> Identity {
 }
 
 #[cfg(not(unix))]
-fn identity(_: &fs::Metadata) -> Identity {}
+fn identity(_: &fs::Metadata) -> Identity {
+    Identity
+}
 
 /// The `refresh.lock` of a store, held until this is dropped.
 pub(crate) struct RefreshLock(File);

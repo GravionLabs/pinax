@@ -50,6 +50,9 @@ use crate::store::{
     RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
+/// How long a refresh that ran without the lock waits for another process to
+/// finish removing an unfilled store.
+const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
 /// More new events than this many pages of 100 are caught up by a full resync.
@@ -330,7 +333,8 @@ impl Mirror {
     ///
     /// One refresh of a store asks GitHub at a time. Another one waits for it,
     /// up to [`Environment::refresh_wait`], and is [`Outcome::Skipped`] when the
-    /// store is then recent enough.
+    /// store is then recent enough. A first refresh that did not get its turn in
+    /// that time may wait half a second more before it returns.
     ///
     /// # Errors
     ///
@@ -368,6 +372,9 @@ impl Mirror {
             return Ok(skipped);
         };
 
+        // Only a store that was never filled can be removed as unfilled.
+        let first = !self.is_refreshed()?;
+
         let (host, owner, repo) = self.names();
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
         let project_status = configured_project_status(environment)?;
@@ -397,11 +404,12 @@ impl Mirror {
             update.refresh.project_scope = update.refresh.project_scope.after(missing);
         }
         self.apply(&update)?;
-        // Without the lock, a first refresh that failed may be removing the
-        // store just now: the lock is free when it is done.
+        // Without the lock, a first refresh that failed may be removing this
+        // store just now: that takes a moment, and the lock is free when it is
+        // done. The limit was waited for already, so no second full wait.
         let _late = match lock {
-            Some(_) => None,
-            None => self.lock_refresh(environment.refresh_wait()),
+            None if first => self.lock_refresh(environment.refresh_wait().min(REMOVAL_WAIT)),
+            _ => None,
         };
         if !self.is_on_disk() {
             return Err(removed().into());
