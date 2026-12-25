@@ -2078,6 +2078,22 @@ fn the_log_names_the_charged_requests_of_a_full_resync() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_request_without_an_answer_counts_as_charged() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture
+        .environment
+        .servers
+        .insert("github.com".to_owned(), "http://127.0.0.1:1".to_owned());
+
+    assert!(fixture.refresh().is_err());
+
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1\n";
+    assert!(log.ends_with(columns), "{log}");
+    Ok(())
+}
+
 fn files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(directory)? {
