@@ -1131,3 +1131,33 @@ fn each_description_names_the_gh_command_it_replaces() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_stale_answer_for_a_repo_says_on_stderr_which_one() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
+    fs::write(fixture.root.join("unreachable"), "")?;
+    // Its stderr is what is read here.
+    let mut child = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "ready", "arguments": { "repo": "o/r" } } });
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    writeln!(stdin, "{call}")?;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().ok_or("no stdout")?).read_line(&mut line)?;
+    drop(stdin);
+    let out = child.wait_with_output()?;
+
+    let response: Value = serde_json::from_str(&line)?;
+    assert_eq!(response["result"]["structuredContent"]["stale"], true);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("pinax: o/r: answered from"), "{said}");
+    Ok(())
+}
