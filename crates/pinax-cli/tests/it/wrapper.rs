@@ -2324,7 +2324,7 @@ mod issue_view {
     }
 }
 
-/// `gh pr view <n> --json` read live with the `ETag` cache.
+/// `gh pr view [<n>|<branch>] --json` read live with the `ETag` cache.
 mod live_pull {
     use super::issue_view::Mirrored;
     use super::{Outcome, Sandbox, ok, printed, which};
@@ -2809,7 +2809,6 @@ mod live_comments {
     use super::issue_view::Mirrored;
     use super::{Outcome, Sandbox, ok, printed, which};
     use serde_json::{Value, json};
-    use std::fs;
 
     const ROUTE: &str = "repos/o/r/issues/7/comments?per_page=100";
     const RAW: [&str; 6] = ["issue", "view", "7", "--comments", "-R", "o/r"];
