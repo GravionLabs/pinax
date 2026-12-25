@@ -203,7 +203,7 @@ Serve the queries over MCP on stdio until stdin closes
 Usage: pinax mcp [OPTIONS]
 
 Options:
-      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory; without one, each tool call names its `repo` or `owner`
       --account <NAME>            The `gh` account to use
   -h, --help                      Print help
 
