@@ -40,7 +40,7 @@ description: Every command and option of pinax, its output and its exit codes.
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
+| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. `mcp` also starts without one, and its tools take a [`repo`](/mcp#repositories) per call. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
 | `--json` | queries except `graph`, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
@@ -282,7 +282,7 @@ pinax refresh --missing --day 2026-01-15
 | Copilot CLI | the user configuration | the same |
 | OpenCode | 1.19.5: the user configuration; printed lines are for `opencode.json` of the project | the user configuration (`~/.config/opencode/`) |
 
-With `--global` the registered command has no `--repo`, so the server serves the repository of the directory it starts in, and only a registration for the user counts as present.
+With `--global` the registered command has no `--repo`, so the server takes the repository of the directory it starts in, and outside a clone each call [names its repository](/mcp#repositories); only a registration for the user counts as present.
 
 On a terminal it asks before each of the two and installs nothing without a yes. Without a terminal, or with `--json`, it asks nothing and prints the commands. `--wrapper` and `--mcp` answer with yes, for scripts.
 
