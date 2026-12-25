@@ -40,7 +40,7 @@ description: Every command and option of pinax, its output and its exit codes.
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. |
+| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. `mcp` also starts without one, and its tools take a [`repo`](/mcp#repositories) per call. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
 | `--json` | queries except `graph`, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
@@ -118,7 +118,7 @@ One issue: title, state, labels, milestone, assignees, author, timestamps, paren
 pinax show 12 --json
 ```
 
-- In JSON, `parent` is `{"repo", "number"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily full resync.
+- In JSON, `parent` is `{"repo", "number"}`, also for a parent in another repository, or `null` without one; `repo` is the name, or `owner/name` for another owner. A changed parent arrives with a [refresh](/refresh), at the latest with the daily [full resync](/refresh#full-resync).
 - The JSON also holds `node_id`, `author_details`, `milestone_details`, `label_details` and `assignee_details`, the [details](/library#issue-details) `gh` prints for them.
 - When open pull requests close the issue, `pull_requests` lists them by number with `number`, `title`, `is_draft` and `head_ref_name`; the field is left out when there are none.
 - `project_items` and the text line `project status:` show the Projects and their Status as for `list`; the text has no line for an issue in no Project.
@@ -233,7 +233,7 @@ A repository has a copy once a refresh of it succeeded. A query, an MCP tool, `r
 pinax refresh --full
 ```
 
-`status` asks nothing and creates nothing: without a copy it says `age: never` (`last_refresh: null`) and exits 0. It prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
+`status` asks nothing and creates nothing: without a copy it says `age: never` (`last_refresh: null`) and exits 0. It prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. When the last refresh is more than 24 hours after the last full resync, the text also says that [a full resync is deferred](/refresh#the-quota-reserve). In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
 
 After a rate-limit answer `status` also shows the time before which [no refresh asks GitHub](/refresh#after-a-rate-limit-answer), as the line `rate limit: no refresh before <time>` and in JSON as `rate_limited_until`, `null` when there is none. It is the time of the token a refresh of the repository would use (the MCP tool `status` takes the `--account` of its server). To find the token it may run `gh auth token`; it still sends no request.
 
@@ -284,7 +284,7 @@ pinax refresh --missing --day 2026-01-15
 | Copilot CLI | the user configuration | the same |
 | OpenCode | 1.19.5: the user configuration; printed lines are for `opencode.json` of the project | the user configuration (`~/.config/opencode/`) |
 
-With `--global` the registered command has no `--repo`, so the server serves the repository of the directory it starts in, and only a registration for the user counts as present.
+With `--global` the registered command has no `--repo`, so the server takes the repository of the directory it starts in, and outside a clone each call [names its repository](/mcp#repositories); only a registration for the user counts as present.
 
 On a terminal it asks before each of the two and installs nothing without a yes. Without a terminal, or with `--json`, it asks nothing and prints the commands. `--wrapper` and `--mcp` answer with yes, for scripts.
 

@@ -93,11 +93,19 @@ A change of a Status does not change the `updatedAt` of the issue; a refresh lea
 
 ## Full resync
 
-All issues, comments and pull requests are read again once a day, with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues, deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 
 A failed refresh leaves the copy unchanged.
+
+### The quota reserve
+
+A full resync is the most expensive refresh. When it is due only because a day has passed, the refresh first asks `GET /rate_limit`, which GitHub does not count against the quota and which is not in the cost. No other refresh asks it. When less than 20 % of the limit of `core` or of `graphql` remains, the refresh is incremental and the full resync stays due: it runs with the first refresh after both are at 20 % or more again. A full resync more than 72 hours after the last one runs whatever is left. There is no setting for either value.
+
+Until it runs, deleted and transferred issues, deleted comments and renamed labels stay in the copy. [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 24 hours after the last full resync.
+
+The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
 
 ## What a failed refresh leaves
 

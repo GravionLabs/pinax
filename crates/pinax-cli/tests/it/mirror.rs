@@ -314,6 +314,26 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
 }
 
 #[test]
+fn status_says_that_a_full_resync_is_deferred_a_day_after_the_last_one() -> TestResult {
+    let fixture = Fixture::new()?;
+    let status = || fixture.text(&["status", "--repo", "o/r"]);
+    let deferred = "full resync: deferred";
+    assert!(!status()?.contains(deferred), "never refreshed");
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    assert!(!status()?.contains(deferred), "just read in full");
+
+    // As after incremental refreshes since a full resync long ago.
+    let mut mirror = Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r")?;
+    let mut state = mirror.sync_state()?;
+    state.last_full_resync = Some("2026-11-01T00:00:00Z".to_owned());
+    mirror.write_sync_state(&state)?;
+
+    let text = status()?;
+    assert!(text.contains(deferred), "{text}");
+    Ok(())
+}
+
+#[test]
 fn status_names_a_missing_project_scope_once() -> TestResult {
     let fixture = Fixture::new()?;
     let status = || fixture.text(&["status", "--repo", "o/r"]);

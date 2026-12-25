@@ -3,7 +3,7 @@ title: MCP server
 description: Serve the queries over the Model Context Protocol, with the setup per harness.
 ---
 
-`pinax mcp [--repo [host/]owner/repo] [--account <name>]` speaks MCP over stdio, for harnesses without a shell step. The harness starts it and it ends when stdin closes. Without `--repo` it serves the repository of `origin` in the directory it is started in, and exits 2 when there is none. One server serves one repository.
+`pinax mcp [--repo [host/]owner/repo] [--account <name>]` speaks MCP over stdio, for harnesses without a shell step. The harness starts it and it ends when stdin closes. Without `--repo` it takes the repository of `origin` in the directory it is started in. One server answers for every mirrored repository: a call [names another one](#repositories) with `repo`.
 
 ## Setup
 
@@ -49,9 +49,17 @@ In `opencode.json` of the project, or `~/.config/opencode/opencode.json` for the
 
 ### Another harness
 
-Register a stdio server with the command `pinax` and the argument `mcp`. Add `--repo` when the harness does not start it in a clone of the repository.
+Register a stdio server with the command `pinax` and the argument `mcp`. Add `--repo` when calls without `repo` should answer for a repository and the harness does not start it in a clone of it.
+
+## Repositories
+
+Every tool takes an optional `repo` (`[host/]owner/repo`). Without it the tool answers for the repository of the server, and its first call creates and fills the copy when there is none. A `repo` has to have a copy already: else the call is an error that names `pinax refresh --repo`, and nothing is created. A call takes `repo` or `owner`, not both. Without a host, `repo` and `owner` are on the host of the server's repository.
+
+Started outside a clone and without `--repo`, the server has no repository of its own: each call names `repo` or `owner`, the host is github.com when left out, and a call with neither is an error.
 
 ## Tools
+
+Besides these arguments each tool takes [`repo`](#repositories). Its description in `tools/list` names the `gh` command it replaces.
 
 | Tool | Arguments | Answer |
 | --- | --- | --- |
@@ -65,6 +73,6 @@ Register a stdio server with the command `pinax` and the argument `mcp`. Add `--
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | | as the command with `--json`, plus `as_of` |
 
-With `owner` (a name on the host of the server's repository), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`.
+With `owner` (a name on the [host of the server](#repositories)), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`.
 
 The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. When GitHub [cannot be reached](/refresh#when-github-cannot-be-reached) or the quota is spent, they answer from the copy with `"stale": true`, which is no error; `refresh` fails then. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.
