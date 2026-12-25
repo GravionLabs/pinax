@@ -379,6 +379,11 @@ pub(super) fn holds(field: &str) -> bool {
     FIELDS.contains(&field)
 }
 
+/// Whether the store holds this field of a pull request.
+pub(super) fn holds_pull(field: &str) -> bool {
+    PULL_FIELDS.contains(&field)
+}
+
 /// The error of the first field `known` does not serve.
 fn served(fields: &[&str], known: impl Fn(&str) -> bool) -> Result<(), Reason> {
     match fields.iter().find(|field| !known(field)) {
@@ -399,7 +404,8 @@ fn parse<'a>(args: &[&'a str]) -> Result<Call<'a>, Reason> {
     }
 }
 
-/// The reason of a call the copy does not answer. A view of one number is read
+/// The reason of a call the copy does not answer. A view of one pull request
+/// (by number, branch or the current branch) or of one issue number is read
 /// live by its command as well (the pull request of [`pull::FIELDS`], the
 /// comments of an issue): then the reason is the first field that neither the
 /// copy nor that read serves. When each field is served by one of the two, it
@@ -408,12 +414,12 @@ fn view_reason(args: &[&str], reason: Reason) -> Reason {
     if !matches!(reason, Reason::Field(_)) {
         return reason;
     }
-    let (number, served_by_both) = match args {
+    let (read_live, served_by_both) = match args {
         ["pr", ..] => (
             matches!(
                 parse_pull(args, |_| true),
                 Ok(Call {
-                    target: Target::PullView(Selector::Number(_)),
+                    target: Target::PullView(_),
                     ..
                 })
             ),
@@ -435,7 +441,7 @@ fn view_reason(args: &[&str], reason: Reason) -> Reason {
         _ => return reason,
     };
     match served_by_both {
-        Some(named @ Reason::Field(_)) if number => named,
+        Some(named @ Reason::Field(_)) if read_live => named,
         _ => reason,
     }
 }
@@ -947,6 +953,19 @@ fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>) -> Reaso
     } else {
         Reason::Missing
     }
+}
+
+/// The number of the one pull request of the copy, refreshed by `max-age`, that
+/// has the branch as head, under the rule of [`find_pull`].
+pub(super) fn branch_pull_number(
+    gh: &Gh,
+    environment: &dyn Environment,
+    repository: (&str, &str, &str),
+    branch: &str,
+) -> Option<u64> {
+    let mirror = refreshed(gh, environment, repository).ok()?;
+    let pulls = stored_pull_requests(&mirror)?;
+    find_pull(&pulls, &Selector::Branch(branch)).map(|pull| pull.number)
 }
 
 /// The environment of the refresh: that of the caller, with the token of the
