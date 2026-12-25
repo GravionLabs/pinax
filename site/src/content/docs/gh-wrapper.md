@@ -156,12 +156,12 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `flag:<name>` | this flag, or its value, is not supported, the first such one, and the call was not read live |
 | `missing` | the issue or pull request is not in the copy |
 | `detail` | the copy lacks a detail `gh` prints |
-| `refresh` | the refresh of the copy failed |
+| `refresh:<owner>/<repo>` | the refresh of the copy failed; [`pinax report`](/report#reads-not-answered-from-the-mirror) names these repositories |
 | `changed` | GitHub has other values of the issue than the copy ([old copy](#an-old-copy-one-read-of-the-issue)) |
 | `read` | the read of the issue failed |
 | `other` | anything else |
 
-A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. No value of a flag is logged. Every other call has 10 columns.
+A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged. Every other call has 10 columns.
 
 A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns.
 

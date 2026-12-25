@@ -11,7 +11,7 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 The [`gh` wrapper](/gh-wrapper) refreshes in the same way, with one exception: for `gh issue view` of an issue an old copy holds and has no stale mark for, it [reads that issue alone](/gh-wrapper#an-old-copy-one-read-of-the-issue) through its `ETag` cache. Such a read is not a refresh: the copy and its age stay as they are, and it is in the call log, not in the refresh log.
 
-`pinax refresh` always asks GitHub, and fails when GitHub does.
+`pinax refresh` always asks GitHub, also during [the pause after an outage](#after-a-failed-connection), and fails when GitHub does.
 
 When several processes need to refresh the same copy at once, one asks GitHub while the others wait for it, up to 60 seconds, and use its result (`pinax refresh` asks again after the wait).
 
@@ -29,9 +29,22 @@ Such an answer is always marked. The JSON has `"stale": true` beside `as_of` (th
 pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
 ```
 
-The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so the next query tries again, after a rate-limit answer only once [the wait](#after-a-rate-limit-answer) is over. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
+The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so a later query tries again: after a rate-limit answer once [the wait](#after-a-rate-limit-answer) is over, after a failed connection or a server error once [the pause](#after-a-failed-connection) is. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
 
 Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+
+## After a failed connection
+
+A refresh that could not reach the host, or got a server error (HTTP 5xx), pauses that host: for 30 seconds no refresh of any of its repositories sends a request. Each further failure in a row doubles the pause, up to 15 minutes, and a successful refresh ends it. Refreshes that fail at the same time count as one failure.
+
+During the pause:
+
+- a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr says until when no attempt is made (`outage: no attempt before <time>`), also for a repository that did not fail itself,
+- a first query without a copy fails and names the time,
+- the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
+- `pinax refresh` (also `--full` and `--missing`), [`pinax init`](/commands) and the MCP tool `refresh` ignore the pause and ask GitHub.
+
+No other failure starts a pause: no token, HTTP 401 or 404, a missing permission, or a [rate-limit answer](#after-a-rate-limit-answer), which names its own time. The pause is per host, whatever the token; another host is not held back. Where the record is: [Where the data is](/configuration#where-the-data-is).
 
 ## After a rate-limit answer
 
@@ -92,7 +105,7 @@ The issues, comments, watermarks and stale marks stay as they are. Beside `store
 
 Nothing is recorded:
 
-- when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer), without a token or with a configuration that cannot be read,
+- when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer) or [the pause after an outage](#after-a-failed-connection), without a token or with a configuration that cannot be read,
 - when the first refresh of a repository fails, which leaves no file and no directory.
 
 A file that cannot be written changes neither the error nor the exit code of the refresh. A program that embeds an older pinax refreshes without removing the file, so a failure older than the last refresh can still show.

@@ -161,6 +161,8 @@ The store keeps the index in step with every write and fills it when a store of 
 
 After [a rate-limit answer](/refresh#after-a-rate-limit-answer) every refresh with that token, of any repository of the host and also `Mirror::refresh`, sends no request before the named time and fails with `Error::Transport`, whose reason names the time. The record is below the root of the store (`rate-limit/`), so mirrors opened with `Mirror::open_in` in one directory share it.
 
+After a refresh that could not reach the host or got a server error, a refresh of any repository of that host fails with `Error::Transport` and sends no request during [the pause](/refresh#after-a-failed-connection), unless `RefreshOptions::force` is set. Its record is below the root of the store too (`outage/`).
+
 ## Token and environment
 
 `refresh` chooses the token by the [account rules](/configuration#accounts). `Mirror::refresh_in` takes an implementation of `pinax::sync::Environment` instead of the process environment: variables, `gh` tokens, the configuration file, the API endpoints and the clock.

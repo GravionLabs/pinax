@@ -147,9 +147,10 @@ enum StateFilter {
 /// The `--limit` of `gh issue list` when none is given.
 const DEFAULT_LIMIT: usize = 30;
 
-/// Why the mirror does not answer a call: the last column of its log line. A
-/// name is kept only when it is made of letters, digits and `-`, and no value of
-/// a flag is kept.
+/// Why the mirror does not answer a call: the last column of its log line. The
+/// name of a field or flag is kept only when it is made of letters, digits and
+/// `-`, that of a repository also with `_` and `.`, and no value of a flag is
+/// kept.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Reason {
     /// `GITHUB_QUOTA_CACHE=off`.
@@ -164,7 +165,8 @@ pub(super) enum Reason {
     Missing,
     /// The copy lacks a detail `gh` prints.
     Detail,
-    Refresh,
+    /// The refresh of the copy of `<owner>/<repo>` failed.
+    Refresh(Option<String>),
     /// GitHub has other values of the issue than the copy.
     Changed,
     /// The read of the issue failed.
@@ -182,18 +184,23 @@ impl Reason {
     }
 
     fn no_store(owner: &str, repo: &str) -> Self {
-        let plain = |name: &str| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        };
-        if plain(owner) && plain(repo) {
-            Self::NoStore(format!("{owner}/{repo}"))
-        } else {
-            Self::Other
-        }
+        plain_repository(owner, repo).map_or(Self::Other, Self::NoStore)
     }
+
+    fn refresh(owner: &str, repo: &str) -> Self {
+        Self::Refresh(plain_repository(owner, repo))
+    }
+}
+
+/// `<owner>/<repo>`, when both names can be logged.
+fn plain_repository(owner: &str, repo: &str) -> Option<String> {
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    (plain(owner) && plain(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 impl fmt::Display for Reason {
@@ -207,7 +214,7 @@ impl fmt::Display for Reason {
             Self::Flag(name) => ("flag", name.as_ref()),
             Self::Missing => ("missing", None),
             Self::Detail => ("detail", None),
-            Self::Refresh => ("refresh", None),
+            Self::Refresh(repository) => ("refresh", repository.as_ref()),
             Self::Changed => ("changed", None),
             Self::Read => ("read", None),
             Self::Other => ("other", None),
@@ -706,10 +713,15 @@ fn opened((host, owner, repo): (&str, &str, &str)) -> Result<Mirror, Reason> {
     }
 }
 
-fn refresh(mirror: &mut Mirror, gh: &Gh, environment: &dyn Environment) -> Result<(), Reason> {
+fn refresh(
+    mirror: &mut Mirror,
+    gh: &Gh,
+    environment: &dyn Environment,
+    (_, owner, repo): (&str, &str, &str),
+) -> Result<(), Reason> {
     mirror
         .refresh_by_age_in(&Through { environment, gh }, None, None)
-        .map_err(|_| Reason::Refresh)?;
+        .map_err(|_| Reason::refresh(owner, repo))?;
     Ok(())
 }
 
@@ -720,7 +732,7 @@ fn refreshed(
     repository: (&str, &str, &str),
 ) -> Result<Mirror, Reason> {
     let mut mirror = opened(repository)?;
-    refresh(&mut mirror, gh, environment)?;
+    refresh(&mut mirror, gh, environment, repository)?;
     Ok(mirror)
 }
 
@@ -729,6 +741,7 @@ fn refreshed(
 fn to_confirm(
     mirror: &Mirror,
     environment: &dyn Environment,
+    (_, owner, repo): (&str, &str, &str),
     number: u64,
 ) -> Result<Option<Issue>, Reason> {
     let marks = mirror.stale().map_err(|_| Reason::Other)?;
@@ -737,7 +750,7 @@ fn to_confirm(
     }
     if mirror
         .is_young_in(environment)
-        .map_err(|_| Reason::Refresh)?
+        .map_err(|_| Reason::refresh(owner, repo))?
     {
         return Ok(None);
     }
@@ -755,13 +768,13 @@ pub(super) fn issue_members<'a>(
     fields: &[&'a str],
 ) -> Result<(BTreeMap<&'a str, String>, Option<cache::Answer>), Reason> {
     let mut mirror = opened(repository)?;
-    if let Some(issue) = to_confirm(&mirror, environment, number)? {
+    if let Some(issue) = to_confirm(&mirror, environment, repository, number)? {
         // Before the read: without the details `gh` answers all the same.
         let members = members_of(&mirror, repository, &issue, fields)?;
         let read = issue::confirm(gh, &mut mirror, repository, &issue)?;
         return Ok((members, Some(read)));
     }
-    refresh(&mut mirror, gh, environment)?;
+    refresh(&mut mirror, gh, environment, repository)?;
     let issue = mirror
         .issue(number)
         .map_err(|_| Reason::Other)?
@@ -1464,8 +1477,13 @@ mod tests {
             Reason::no_store("O-1", ".github_x").to_string(),
             "no-store:O-1/.github_x"
         );
+        assert_eq!(
+            Reason::refresh("O-1", ".github_x").to_string(),
+            "refresh:O-1/.github_x"
+        );
         for (owner, repo) in [("o", "r?token=x"), ("a b", "r"), ("o", "")] {
             assert_eq!(Reason::no_store(owner, repo), Reason::Other);
+            assert_eq!(Reason::refresh(owner, repo).to_string(), "refresh");
         }
     }
 

@@ -820,6 +820,36 @@ fn a_refusal_or_a_missing_copy_is_an_error_and_no_answer_from_the_copy() -> Test
 }
 
 #[test]
+fn during_the_pause_after_an_outage_only_a_forced_refresh_asks_github() -> TestResult {
+    for (failure, reason) in [(None, NOWHERE), (Some("r 502\n"), "answered 502")] {
+        let fixture = Fixture::new()?;
+        fixture.text(&["refresh", "--repo", "o/r"])?;
+        match failure {
+            Some(failure) => fs::write(fixture.root.join("broken"), failure)?,
+            None => disconnect(&fixture)?,
+        }
+        stale_json(&aged(&fixture, &["ready", "--json"])?, "ready", reason)?;
+        // GitHub would answer again.
+        fs::remove_file(fixture.root.join(match failure {
+            Some(_) => "broken",
+            None => "unreachable",
+        }))?;
+        let requests = fixture.requests();
+
+        let out = aged(&fixture, &["ready", "--json"])?;
+        stale_json(&out, "ready", "outage: no attempt before 2")?;
+        assert_eq!(fixture.requests(), requests, "{failure:?}");
+
+        fixture.text(&["refresh", "--repo", "o/r"])?;
+        assert_ne!(fixture.requests(), requests, "{failure:?}");
+        // Its success ended the pause.
+        let out = aged(&fixture, &["ready", "--json"])?;
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{failure:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_outage_keeps_the_marks_and_the_age_of_the_copy() -> TestResult {
     let fixture = Fixture::new()?;
     let fresh = fixture.json("ready", &["ready"])?;
@@ -1439,6 +1469,11 @@ fn a_repository_that_fails_shows_in_failed_and_the_others_answer() -> TestResult
 fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
     let fixture = two_repositories()?;
     fs::write(fixture.root.join("broken"), "r2 502\n")?;
+    // The pause of the host after the failure would hold `o/r` back too.
+    let end_pause = || match fs::remove_dir_all(fixture.root.join("pinax/outage")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
 
     for (name, args, count) in [
         ("ready", &["ready"][..], 4),
@@ -1448,6 +1483,7 @@ fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
         ("ready", &["ready", "--milestone", "M2"], 2),
     ] {
         let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        end_pause()?;
         let out = fixture.pinax(&args)?;
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         let answer: Value = serde_json::from_slice(&out.stdout)?;
@@ -1469,6 +1505,7 @@ fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
     }
 
     fs::remove_file(fixture.root.join("broken"))?;
+    end_pause()?;
     let fresh = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
     assert_eq!(fresh.get("stale"), None);
     Ok(())

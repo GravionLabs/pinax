@@ -712,6 +712,50 @@ fn ready_answers_from_the_copy_with_stale_when_github_cannot_be_reached() -> Tes
 }
 
 #[test]
+fn during_the_pause_after_an_outage_a_tool_answers_from_the_copy_without_a_request() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    server.call("ready", &json!({}))?;
+    std::fs::write(fixture.root.join("broken"), "r 502\n")?;
+    let refused = server.call("refresh", &json!({}))?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    std::fs::remove_file(fixture.root.join("broken"))?;
+    std::fs::write(fixture.root.join("pinax/config.toml"), "max-age = 0\n")?;
+    let requests = fixture.requests();
+
+    // Its stderr is what is read here.
+    let mut child = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["mcp", "--repo", "o/r"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "ready", "arguments": {} } });
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    writeln!(stdin, "{call}")?;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().ok_or("no stdout")?).read_line(&mut line)?;
+    // Only now: the end of stdin also ends a call in progress.
+    drop(stdin);
+    let out = child.wait_with_output()?;
+
+    let response: Value = serde_json::from_str(&line)?;
+    let answer = &response["result"]["structuredContent"];
+    assert_eq!(answer["stale"], true, "{response}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("outage: no attempt before 2"), "{said}");
+    assert_eq!(fixture.requests(), requests);
+
+    // The tool `refresh` ignores the pause.
+    let refreshed = server.call("refresh", &json!({}))?;
+    assert_eq!(refreshed["isError"], Value::Null, "{refreshed}");
+    assert_ne!(fixture.requests(), requests);
+    Ok(())
+}
+
+#[test]
 fn during_the_wait_of_a_rate_limit_the_tools_ask_nothing() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
