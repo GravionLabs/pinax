@@ -9,14 +9,14 @@ description: An optional gh wrapper that answers issue, pull request and reposit
 
 | Call | Answered from the mirror or the cache | Goes to `gh` |
 | --- | --- | --- |
-| `gh issue view <n>` | [From the mirror](#issue-view-from-the-mirror) with `--json` and fields of the copy; [read live](#issue-comments-read-live) with `--comments` or the field `comments` | No `--json` and no `--comments`, `--web`, `--template`, other fields such as `parent` |
+| `gh issue view <n>` | [From the mirror](#issue-view-from-the-mirror) with `--json` and fields of the copy, an old copy [confirmed by a read of the issue](#an-old-copy-one-read-of-the-issue); [read live](#issue-comments-read-live) with `--comments` or the field `comments` | No `--json` and no `--comments`, `--web`, `--template`, other fields such as `parent` |
 | `gh issue list` | [From the mirror](#issue-list-from-the-mirror) with `--json`, `--state`, `--label`, `--milestone`, `--assignee`, `--author`, `--limit` | `--search`, `--app`, `--mention`, `@me`, no `--json` |
 | `gh pr view` | [From the mirror](#pull-requests-from-the-mirror) with `--json` and fields of the copy; a number with `headRefOid` or `body` is [read live](#pull-request-read-live) | `statusCheckRollup`, `mergeable`, `reviews`, `files`, `--comments`, no `--json` |
 | `gh pr list` | [From the mirror](#pull-requests-from-the-mirror) with `--json`, `--state`, `--head`, `--base`, `--label`, `--author`, `--draft`, `--limit` | `--search`, `@me`, fields the copy does not hold, no `--json` |
 | `gh repo view` | [From the mirror](#repository-view-from-the-mirror) with `--json` and `id`, `name`, `nameWithOwner`, `url`, `owner`, `defaultBranchRef` | Other fields, `--web`, `--branch`, `--template`, no `--json` |
 | `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate`, fields, `{placeholder}`; a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
 
-- **From the mirror**: the local copy answers, refreshed first when it is older than `max-age`. The log says `mirror`.
+- **From the mirror**: the local copy answers, refreshed first when it is older than `max-age`. The log says `mirror`. For [`issue view` of an old copy](#an-old-copy-one-read-of-the-issue) one read of the issue takes the place of the refresh, and the log says `hit` or `miss`.
 - **Read live** and **from the cache**: GitHub is asked with an `ETag`, and an unchanged answer (`304`) costs no quota. The log says `hit` or `miss`.
 - For all of them, a terminal as output and `GITHUB_QUOTA_CACHE=off` run the real `gh`, and `--jq` needs `jq` on `PATH`.
 
@@ -41,7 +41,7 @@ pinax remove-wrapper [--dir <dir>]  # delete it; the log stays
 
 ## Issue view from the mirror
 
-`gh issue view <n> --json <fields>` is answered from the local copy, without asking GitHub, when all of these hold:
+`gh issue view <n> --json <fields>` is answered from the local copy when all of these hold:
 
 - the repository has a copy: the one of `-R`, else `GH_REPO`, else the git remote `gh` takes, on the host of `GH_HOST` (default github.com)
 - every field is one of `number`, `title`, `body`, `state`, `stateReason`, `closed`, `url`, `createdAt`, `updatedAt`, `closedAt`, `labels`, `milestone`, `author`, `assignees` and `id`
@@ -49,13 +49,26 @@ pinax remove-wrapper [--dir <dir>]  # delete it; the log stays
 - stdout is not a terminal and `GITHUB_QUOTA_CACHE` is not `off`
 - the copy holds the issue and every detail `gh` prints for the fields
 
-First the copy is refreshed when it is older than `max-age`, as the [queries](/commands) do; the token comes from `gh`. The output is that of `gh` byte for byte: the keys as `gh` orders them, labels in the order of their creation, `null` for a missing milestone or close date. Some fields need more than the copy has, and then the call goes to GitHub:
+A copy younger than `max-age` answers without asking GitHub; an old one is [confirmed or refreshed](#an-old-copy-one-read-of-the-issue) first. The output is that of `gh` byte for byte: the keys as `gh` orders them, labels in the order of their creation, `null` for a missing milestone or close date. Some fields need more than the copy has, and then the call goes to GitHub:
 
 - `url`: the copy keeps the repository name in lower case, so the URL takes its case from a milestone of the repository; without a milestone it is not answered
 - `assignees`: answered for at most one assignee, as the copy does not keep the order GitHub lists them in
 - `author`: answered for a user or a bot, not for a mannequin or a deleted account
 
-Comments are [read live](#issue-comments-read-live). Any other field (such as `parent`), flag (`--web`, `--template`), an issue the copy does not have, a failed refresh or a failed `jq` filter runs the real `gh`. The log line of an answered call has the cache result `mirror`.
+Comments are [read live](#issue-comments-read-live). Any other field (such as `parent`), flag (`--web`, `--template`), an issue the copy does not have, a failed refresh or read, an issue that differs or a failed `jq` filter runs the real `gh`. The log line of an answered call has the cache result `mirror`, after a read of the issue `hit` or `miss`.
+
+### An old copy: one read of the issue
+
+When the copy is older than `max-age`, holds the issue and has no [stale mark](#writes-mark-the-mirror-stale) for it (nor one for the whole repository), the repository is not refreshed. The issue alone is read with `gh api repos/<owner>/<repo>/issues/<n>` through the [`ETag` cache](#cache): an unchanged issue (`304`) costs no quota, a changed one or the first read with a token one REST request.
+
+The answer still comes from the copy, as REST lacks values `gh` prints, such as the name of the author. It is given only when every value that both the REST answer and the copy hold is equal: number, node id, title, body, state and its reason, the dates, the labels with their colors and descriptions, the milestone, the assignees and the author. This holds for a `304` too, where the answer is the cached one. An equal `updatedAt` alone is not enough: a renamed label or milestone may not move it. REST names a bot otherwise than `gh` does, so a bot is compared by its node id.
+
+- An equal issue is printed from the copy; the log says `hit` (`304`) or `miss`.
+- An issue that differs is marked stale in the copy, the real `gh` runs with the call unchanged and the log says `pass` with the reason `changed`. The next call for it refreshes the copy.
+- A failed read (network, `403`, `404`, `410`) or an answer that is no issue runs the real `gh`, marks nothing and gives the reason `read`.
+- When the copy lacks a detail `gh` prints, no read is made: the real `gh` runs with the reason `detail`.
+
+An issue the copy does not hold and an issue with a stale mark are refreshed for as before, and so are `issue list`, `pr view`, `pr list` and `repo view`.
 
 ## Issue comments read live
 
@@ -63,7 +76,7 @@ Comments are [read live](#issue-comments-read-live). Any other field (such as `p
 
 - `--comments` takes only `-R` beside. It prints the raw form `gh` prints without a terminal and needs no copy. For the number of a pull request `gh` runs, which prints an error in this form.
 - `--json comments` takes `--jq` (`jq` must be on `PATH`) and `-R` beside, and needs no copy. A second read, `gh api user`, tells `viewerDidAuthor`; it is cached the same way.
-- Further fields in `--json` come [from the mirror](#issue-view-from-the-mirror) under its conditions, so they need a copy.
+- Further fields in `--json` come [from the mirror](#issue-view-from-the-mirror) under its conditions, so they need a copy. For an old copy they are [confirmed by a read of the issue](#an-old-copy-one-read-of-the-issue), not by a refresh.
 - A hidden comment, a comment with a reaction, an author that is neither a user nor a bot named `<name>[bot]`, and an issue with 100 comments or more run `gh`. So do any other field or flag, a terminal, `GITHUB_QUOTA_CACHE=off` and a failed read.
 
 The log line of an answered call has the cache result `hit` (every read a `304`) or `miss`.
@@ -144,6 +157,8 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `missing` | the issue or pull request is not in the copy |
 | `detail` | the copy lacks a detail `gh` prints |
 | `refresh` | the refresh of the copy failed |
+| `changed` | GitHub has other values of the issue than the copy ([old copy](#an-old-copy-one-read-of-the-issue)) |
+| `read` | the read of the issue failed |
 | `other` | anything else |
 
 A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. No value of a flag is logged. Every other call has 10 columns.

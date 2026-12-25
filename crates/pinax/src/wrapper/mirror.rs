@@ -2,12 +2,14 @@
 //! <fields>`, `gh pr view [<n>|<branch>] --json <fields>`, `gh pr list --json
 //! <fields>` and `gh repo view [<owner/repo>] --json <fields>` from the mirror, so
 //! the most frequent reads cost no quota. The store is refreshed by `max-age`
-//! first, as the queries of the CLI do.
+//! first, as the queries of the CLI do; for a view of one issue of an old store
+//! the issue alone is confirmed instead (see [`super::issue`]).
 //!
 //! Only output that is exactly that of `gh` is printed: the fields of
 //! [`FIELDS`], [`PULL_FIELDS`] and [`REPOSITORY_FIELDS`], with the keys and
 //! values as `gh` prints them. Any other field or flag, an issue or pull
-//! request missing from the store, a detail the store lacks or a failed refresh
+//! request missing from the store, a detail the store lacks, a failed refresh or
+//! an issue that is not confirmed
 //! gives no answer here, and the caller runs the real `gh`.
 
 use std::collections::BTreeMap;
@@ -17,7 +19,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use super::{Gh, cache, comments, pull, stale};
+use super::{Gh, cache, comments, issue, pull, stale};
 use crate::store::{self, Actor, Issue, Label, Mirror, PullRequest, PullRequestState, State};
 use crate::store::{MilestoneInfo, RepositoryInfo, Snapshot};
 use crate::sync::{Api, Environment, Token, gh_token_of};
@@ -163,6 +165,10 @@ pub(super) enum Reason {
     /// The copy lacks a detail `gh` prints.
     Detail,
     Refresh,
+    /// GitHub has other values of the issue than the copy.
+    Changed,
+    /// The read of the issue failed.
+    Read,
     Other,
 }
 
@@ -202,6 +208,8 @@ impl fmt::Display for Reason {
             Self::Missing => ("missing", None),
             Self::Detail => ("detail", None),
             Self::Refresh => ("refresh", None),
+            Self::Changed => ("changed", None),
+            Self::Read => ("read", None),
             Self::Other => ("other", None),
         };
         match name {
@@ -597,12 +605,13 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
 }
 
 /// What the call prints, from the store of its repository refreshed by
-/// `max-age`; the reason when the mirror cannot answer it exactly.
+/// `max-age` or, for one issue, confirmed by a read; the reason when the mirror
+/// cannot answer it exactly. Beside it the read, when one was made.
 pub(super) fn answer(
     gh: &Gh,
     args: &[OsString],
     environment: &dyn Environment,
-) -> Result<Vec<u8>, Reason> {
+) -> Result<(Vec<u8>, Option<cache::Answer>), Reason> {
     cache::may_answer()?;
     let args: Vec<&str> = args
         .iter()
@@ -625,14 +634,23 @@ pub(super) fn answer(
         _ => stale::repository(call.repo),
     }
     .ok_or(Reason::Other)?;
-    let mirror = refreshed(gh, environment, (&host, &owner, &repo))?;
+    let repository = (host.as_str(), owner.as_str(), repo.as_str());
     let wants_url = call.fields.contains(&"url");
+    let mut read = None;
     let json = match call.target {
+        Target::View(number) => {
+            let (members, confirmed) =
+                issue_members(gh, environment, repository, number, &call.fields)?;
+            read = confirmed;
+            join(&members) + "\n"
+        }
         Target::Repository(_) => {
+            let mirror = refreshed(gh, environment, repository)?;
             let repository = mirror.repository().ok().flatten().ok_or(Reason::Other)?;
             render_repository(&repository, &call.fields).ok_or(Reason::Other)? + "\n"
         }
         Target::PullView(selector) => {
+            let mirror = refreshed(gh, environment, repository)?;
             let pulls = stored_pull_requests(&mirror).ok_or(Reason::Other)?;
             let selector = match (&selector, &current) {
                 (Selector::Current, Some(branch)) => Selector::Branch(branch),
@@ -642,6 +660,7 @@ pub(super) fn answer(
             render_pull(pull, &call.fields).ok_or(Reason::Detail)? + "\n"
         }
         Target::PullList(list) => {
+            let mirror = refreshed(gh, environment, repository)?;
             let pulls = stored_pull_requests(&mirror).ok_or(Reason::Other)?;
             let selected = select_pulls(&pulls, &list).ok_or(Reason::Other)?;
             let mut objects = Vec::with_capacity(selected.len());
@@ -650,11 +669,8 @@ pub(super) fn answer(
             }
             format!("[{}]\n", objects.join(","))
         }
-        Target::View(number) => {
-            let repository = (host.as_str(), owner.as_str(), repo.as_str());
-            join(&members_of(&mirror, repository, number, &call.fields)?) + "\n"
-        }
         Target::List(list) => {
+            let mirror = refreshed(gh, environment, repository)?;
             let snapshot = mirror.snapshot().map_err(|_| Reason::Other)?;
             let issues = select(&snapshot, &list).ok_or(Reason::Other)?;
             let milestones = &snapshot.milestones;
@@ -672,59 +688,99 @@ pub(super) fn answer(
             format!("[{}]\n", objects.join(","))
         }
     };
-    match jq {
-        Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()).ok_or(Reason::Other),
-        None => Ok(json.into_bytes()),
+    let stdout = match jq {
+        Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()).ok_or(Reason::Other)?,
+        None => json.into_bytes(),
+    };
+    Ok((stdout, read))
+}
+
+/// The copy of a repository, as it is.
+fn opened((host, owner, repo): (&str, &str, &str)) -> Result<Mirror, Reason> {
+    let root = store::state_directory().map_err(|_| Reason::Other)?;
+    if !Mirror::exists_in(&root, host, owner, repo) {
+        return Err(Reason::no_store(owner, repo));
     }
+    Mirror::open_in(&root, host, owner, repo).map_err(|_| Reason::Other)
+}
+
+fn refresh(mirror: &mut Mirror, gh: &Gh, environment: &dyn Environment) -> Result<(), Reason> {
+    mirror
+        .refresh_by_age_in(&Through { environment, gh }, None, None)
+        .map_err(|_| Reason::Refresh)?;
+    Ok(())
 }
 
 /// The copy of a repository, refreshed by `max-age`.
 fn refreshed(
     gh: &Gh,
     environment: &dyn Environment,
-    (host, owner, repo): (&str, &str, &str),
+    repository: (&str, &str, &str),
 ) -> Result<Mirror, Reason> {
-    let root = store::state_directory().map_err(|_| Reason::Other)?;
-    if !Mirror::exists_in(&root, host, owner, repo) {
-        return Err(Reason::no_store(owner, repo));
-    }
-    let mut mirror = Mirror::open_in(&root, host, owner, repo).map_err(|_| Reason::Other)?;
-    mirror
-        .refresh_by_age_in(&Through { environment, gh }, None, None)
-        .map_err(|_| Reason::Refresh)?;
+    let mut mirror = opened(repository)?;
+    refresh(&mut mirror, gh, environment)?;
     Ok(mirror)
 }
 
-/// The fields of an issue as JSON values, from the refreshed copy.
+/// The issue of an old copy that is confirmed by a read of its own: the copy
+/// holds it and no stale mark is for it.
+fn to_confirm(
+    mirror: &Mirror,
+    environment: &dyn Environment,
+    number: u64,
+) -> Result<Option<Issue>, Reason> {
+    let marks = mirror.stale().map_err(|_| Reason::Other)?;
+    if marks.all || marks.numbers.contains(&number) {
+        return Ok(None);
+    }
+    if mirror
+        .is_young_in(environment)
+        .map_err(|_| Reason::Refresh)?
+    {
+        return Ok(None);
+    }
+    mirror.issue(number).map_err(|_| Reason::Other)
+}
+
+/// The fields of an issue as JSON values, from the copy: refreshed by
+/// `max-age`, or for an old copy confirmed by a read of the issue alone, which
+/// is then returned too.
 pub(super) fn issue_members<'a>(
     gh: &Gh,
     environment: &dyn Environment,
     repository: (&str, &str, &str),
     number: u64,
     fields: &[&'a str],
-) -> Result<BTreeMap<&'a str, String>, Reason> {
-    let mirror = refreshed(gh, environment, repository)?;
-    members_of(&mirror, repository, number, fields)
+) -> Result<(BTreeMap<&'a str, String>, Option<cache::Answer>), Reason> {
+    let mut mirror = opened(repository)?;
+    if let Some(issue) = to_confirm(&mirror, environment, number)? {
+        // Before the read: without the details `gh` answers all the same.
+        let members = members_of(&mirror, repository, &issue, fields)?;
+        let read = issue::confirm(gh, &mut mirror, repository, &issue)?;
+        return Ok((members, Some(read)));
+    }
+    refresh(&mut mirror, gh, environment)?;
+    let issue = mirror
+        .issue(number)
+        .map_err(|_| Reason::Other)?
+        .ok_or(Reason::Missing)?;
+    Ok((members_of(&mirror, repository, &issue, fields)?, None))
 }
 
 fn members_of<'a>(
     mirror: &Mirror,
     (host, owner, repo): (&str, &str, &str),
-    number: u64,
+    issue: &Issue,
     fields: &[&'a str],
 ) -> Result<BTreeMap<&'a str, String>, Reason> {
-    let issue = mirror
-        .issue(number)
-        .map_err(|_| Reason::Other)?
-        .ok_or(Reason::Missing)?;
     let url = if fields.contains(&"url") {
         let milestones = mirror.milestones().map_err(|_| Reason::Other)?.result;
-        let url = issue_url(&milestones, host, owner, repo, number);
+        let url = issue_url(&milestones, host, owner, repo, issue.number);
         Some(url.ok_or(Reason::Detail)?)
     } else {
         None
     };
-    render_members(&issue, fields, url.as_deref()).ok_or(Reason::Detail)
+    render_members(issue, fields, url.as_deref()).ok_or(Reason::Detail)
 }
 
 /// Why [`find_pull`] found none: there is none, or `gh` has to choose.
