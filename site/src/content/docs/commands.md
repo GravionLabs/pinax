@@ -18,7 +18,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
 | [`pinax refresh`](#refresh-and-status) | Bring the copy up to date now |
 | [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
-| [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost, rate-limit wait, last failed refresh |
+| [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost and what was left, rate-limit wait, last failed refresh |
 | [`pinax init`](#init) | First sync, then gh wrapper and MCP server |
 | [`pinax mcp`](/mcp) | Serve the queries over MCP on stdio |
 | [`pinax config list`](/configuration#configuration-file) | The settings of the configuration file |
@@ -233,7 +233,7 @@ A repository has a copy once a refresh of it succeeded. A query, an MCP tool, `r
 pinax refresh --full
 ```
 
-`status` asks nothing and creates nothing: without a copy it says `age: never` (`last_refresh: null`) and exits 0. It prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. When the last refresh is more than 24 hours after the last full resync, the text also says that [a full resync is deferred](/refresh#the-quota-reserve). In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
+`status` asks nothing and creates nothing: without a copy it says `age: never` (`last_refresh: null`) and exits 0. It prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. When that refresh saw [what GitHub counted](/refresh#what-github-counted), a line `quota left: core <remaining> of <limit>, graphql <remaining> of <limit> at <time>` follows, with the time of the refresh; in JSON they are `last_cost.core` and `last_cost.graphql` (`limit`, `used`, `remaining`, `reset`), `null` without one. When the last refresh is more than 24 hours after the last full resync, the text also says that [a full resync is deferred](/refresh#the-quota-reserve). In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
 
 After a rate-limit answer `status` also shows the time before which [no refresh asks GitHub](/refresh#after-a-rate-limit-answer), as the line `rate limit: no refresh before <time>` and in JSON as `rate_limited_until`, `null` when there is none. It is the time of the token a refresh of the repository would use (the MCP tool `status` takes the `--account` of its server). To find the token it may run `gh auth token`; it still sends no request.
 

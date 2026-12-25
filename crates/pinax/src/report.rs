@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 
+use crate::status::LoggedCount;
 use crate::store::{Mirror, state_directory, store_names};
 use crate::sync::rfc3339;
 use crate::wrapper;
@@ -68,6 +69,9 @@ pub struct Report {
     pub day: String,
     pub calls: Calls,
     pub mirror: Refreshes,
+    /// The windows the refreshes of the day saw, by the kind of the token, the
+    /// resource and the reset time.
+    pub windows: Vec<Window>,
     pub answers: Answers,
     pub not_mirrored: NotMirrored,
     pub not_cached: NotCached,
@@ -134,6 +138,22 @@ pub struct Refreshes {
     /// The refreshes of an older pinax, which did not log the routes: their
     /// requests are not in `charged`.
     pub charged_unknown: u64,
+}
+
+/// One window of one quota of a kind of token, as GitHub counted it for the
+/// refreshes of the day: every user of the token is in it, not the calls of the
+/// call log only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Window {
+    /// `login`, `login-env` or `app`, as in the call log.
+    pub token: String,
+    /// `core` or `graphql`.
+    pub resource: String,
+    /// As RFC 3339: when the window ends.
+    pub reset: String,
+    /// The highest count a refresh of the day saw.
+    pub used: u64,
+    pub limit: u64,
 }
 
 /// The route of a REST request of a refresh.
@@ -441,7 +461,7 @@ impl<'a> Entry<'a> {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`.
-fn is_time(time: &str) -> bool {
+pub(crate) fn is_time(time: &str) -> bool {
     has_shape(time, "0000-00-00T00:00:00Z")
 }
 
@@ -612,34 +632,11 @@ impl Report {
                 .or_default()
                 .push(entry);
         }
-        let mut mirror = Refreshes::default();
-        let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
-        for line in refresh_log.lines() {
-            let values: Vec<&str> = line.split('\t').collect();
-            // A line of an older pinax lacks the free requests or the routes.
-            let (time, rest, points, free, charged) = match *values.as_slice() {
-                [time, _repository, rest, points] => (time, rest, points, "0", None),
-                [time, _repository, rest, points, free] => (time, rest, points, free, None),
-                [time, _repository, rest, points, free, charged] => {
-                    let Some(charged) = Charged::parse(charged) else {
-                        continue;
-                    };
-                    (time, rest, points, free, Some(charged))
-                }
-                _ => continue,
-            };
-            let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
-            else {
-                continue;
-            };
-            if is_time(time) && time.starts_with(&day) {
-                mirror.add(rest, free, points, charged);
-                mirror_hours
-                    .entry(two_digits(time, 11))
-                    .or_default()
-                    .add(rest, free, points, charged);
-            }
-        }
+        let Mirrored {
+            day: mirror,
+            hours: mirror_hours,
+            windows,
+        } = Mirrored::of(refresh_log, &day);
         let mut answers = Answers::default();
         let mut answer_hours: BTreeMap<u8, Answers> = BTreeMap::new();
         for line in query_log.lines() {
@@ -691,6 +688,7 @@ impl Report {
         Self {
             calls: Calls::of(&entries.iter().collect::<Vec<_>>()),
             mirror,
+            windows,
             answers,
             not_mirrored: NotMirrored::of(&entries),
             not_cached: NotCached::of(&entries),
@@ -707,6 +705,92 @@ impl Report {
     pub fn to_json(&self) -> serde_json::Result<String> {
         serde_json::to_string(self)
     }
+}
+
+/// What the refresh log says of one day.
+struct Mirrored {
+    day: Refreshes,
+    hours: BTreeMap<u8, Refreshes>,
+    windows: Vec<Window>,
+}
+
+impl Mirrored {
+    fn of(refresh_log: &str, day: &str) -> Self {
+        let mut mirror = Refreshes::default();
+        let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
+        // By kind of token, resource and reset time: the used count and limit.
+        let mut windows: BTreeMap<(&str, &str, String), (u64, u64)> = BTreeMap::new();
+        for line in refresh_log.lines() {
+            let values: Vec<&str> = line.split('\t').collect();
+            // A line of an older pinax lacks the counts of GitHub, the free
+            // requests or the routes.
+            let (values, counted) =
+                values.split_at(if values.len() == 15 { 6 } else { values.len() });
+            let Some(counted) = counts(counted) else {
+                continue;
+            };
+            let (time, rest, points, free, charged) = match *values {
+                [time, _repository, rest, points] => (time, rest, points, "0", None),
+                [time, _repository, rest, points, free] => (time, rest, points, free, None),
+                [time, _repository, rest, points, free, charged] => {
+                    let Some(charged) = Charged::parse(charged) else {
+                        continue;
+                    };
+                    (time, rest, points, free, Some(charged))
+                }
+                _ => continue,
+            };
+            let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
+            else {
+                continue;
+            };
+            if is_time(time) && time.starts_with(day) {
+                mirror.add(rest, free, points, charged);
+                mirror_hours
+                    .entry(two_digits(time, 11))
+                    .or_default()
+                    .add(rest, free, points, charged);
+                for (token, resource, count) in counted {
+                    let seen = (count.used, count.limit);
+                    let window = windows
+                        .entry((token, resource, count.reset))
+                        .or_insert(seen);
+                    *window = seen.max(*window);
+                }
+            }
+        }
+        let windows = windows
+            .into_iter()
+            .map(|((token, resource, reset), (used, limit))| Window {
+                token: token.to_owned(),
+                resource: resource.to_owned(),
+                reset,
+                used,
+                limit,
+            })
+            .collect();
+        Self {
+            day: mirror,
+            hours: mirror_hours,
+            windows,
+        }
+    }
+}
+
+/// The counts of GitHub behind the routes of a line of the refresh log: the kind
+/// of the token, then four columns each of `core` and `graphql`. Empty for a
+/// line without them, `None` when they cannot be read.
+fn counts<'a>(columns: &[&'a str]) -> Option<Vec<(&'a str, &'static str, LoggedCount)>> {
+    let [token, ref values @ ..] = *columns else {
+        return Some(Vec::new());
+    };
+    let mut counts = Vec::new();
+    for (resource, values) in ["core", "graphql"].into_iter().zip(values.chunks(4)) {
+        if let Some(count) = LoggedCount::parse(values).ok()? {
+            counts.push((token, resource, count));
+        }
+    }
+    Some(counts)
 }
 
 impl Calls {
@@ -890,8 +974,14 @@ fn is_search(call: &str) -> bool {
 }
 
 impl Calls {
-    /// The two lines under the calls: the estimated quota and what was saved.
-    fn write_quota(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+    /// The lines under the calls: the estimated quota, what GitHub counted in
+    /// the fullest of the `windows` and what was saved.
+    fn write_quota(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        indent: &str,
+        windows: &[Window],
+    ) -> fmt::Result {
         let Quota {
             rest_requests,
             graphql_points,
@@ -907,6 +997,7 @@ impl Calls {
             f,
             "{indent}estimated quota: REST core {rest_requests}, GraphQL points {graphql_points} (at least), search {search_requests}"
         )?;
+        write_fullest(f, windows)?;
         writeln!(
             f,
             "{indent}saved: {calls} calls (cache hit {cache_hit}, mirror {mirror}, revalidated {revalidated})"
@@ -945,6 +1036,34 @@ impl Refreshes {
             unknown => writeln!(f, "; unknown for {unknown} refreshes"),
         }
     }
+}
+
+/// One line per kind of token and resource: its window with the highest used
+/// count, the later one of two with the same.
+fn write_fullest(f: &mut fmt::Formatter<'_>, windows: &[Window]) -> fmt::Result {
+    let mut fullest: BTreeMap<(&str, &str), &Window> = BTreeMap::new();
+    for window in windows {
+        let kept = fullest
+            .entry((&window.token, &window.resource))
+            .or_insert(window);
+        if (window.used, &window.reset) > (kept.used, &kept.reset) {
+            *kept = window;
+        }
+    }
+    for Window {
+        token,
+        resource,
+        reset,
+        used,
+        limit,
+    } in fullest.values()
+    {
+        writeln!(
+            f,
+            "counted by GitHub: {resource} {used} of {limit} used (token {token}, reset {reset})"
+        )?;
+    }
+    Ok(())
 }
 
 /// The answers of the mirror against the cost of its refreshes; nothing when
@@ -1105,9 +1224,10 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.calls.total == 0 {
             writeln!(f, "{} (UTC): no calls logged", self.day)?;
+            write_fullest(f, &self.windows)?;
         } else {
             writeln!(f, "{} (UTC): {}", self.day, self.calls)?;
-            self.calls.write_quota(f, "")?;
+            self.calls.write_quota(f, "", &self.windows)?;
         }
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
@@ -1118,7 +1238,7 @@ impl fmt::Display for Report {
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
             if hour.calls.total > 0 {
-                hour.calls.write_quota(f, "  ")?;
+                hour.calls.write_quota(f, "  ", &[])?;
             }
             if hour.mirror.refreshes > 0 {
                 writeln!(f, "  {}", hour.mirror)?;

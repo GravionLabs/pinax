@@ -16,9 +16,9 @@ pub use query::{
     PullRequestsFilter, ReadyFilter, ReadyOrder, SearchFilter, SearchHit, StateFilter, TreeNode,
     query_of_words,
 };
-pub use status::{LoggedCost, Status};
+pub use status::{LoggedCost, LoggedCount, Status};
 pub use store::{
     Actor, Comment, Error, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror,
     ProjectItem, PullRequest, PullRequestState, RepositoryInfo, Result, Stale, State, SyncState,
 };
-pub use sync::{Cost, Interface, Outcome, Refresh, RefreshOptions};
+pub use sync::{Cost, Count, Interface, Outcome, Refresh, RefreshOptions};

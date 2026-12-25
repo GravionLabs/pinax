@@ -614,6 +614,9 @@ pub(crate) struct Update {
     /// `issues`, `comments` and `pull_requests` are all there are: every other
     /// copy is removed.
     pub(crate) replace_all: bool,
+    /// The lists were asked for: only then are `state` and the time, the pause
+    /// and the event of `refresh` written.
+    pub(crate) lists: bool,
     pub(crate) state: SyncState,
     pub(crate) refresh: RefreshState,
     /// The marks read before the requests, which this update answers.
@@ -1302,21 +1305,28 @@ impl Mirror {
             }
         }
         replace_blocker_states(&transaction, &update.blockers)?;
-        replace_sync_state(&transaction, &update.state)?;
-        let number = |value: Option<u64>| value.map(sql_number).transpose();
-        transaction.execute(
-            "INSERT OR REPLACE INTO refresh_state
-                 (id, last_refresh, poll_interval, last_event_id, comments_since,
-                  project_scope)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-            params![
-                number(update.refresh.last_refresh)?,
-                number(update.refresh.poll_interval)?,
-                number(update.refresh.last_event_id)?,
-                update.refresh.comments_since,
-                update.refresh.project_scope.to_sql(),
-            ],
-        )?;
+        if update.lists {
+            replace_sync_state(&transaction, &update.state)?;
+            let number = |value: Option<u64>| value.map(sql_number).transpose();
+            transaction.execute(
+                "INSERT OR REPLACE INTO refresh_state
+                     (id, last_refresh, poll_interval, last_event_id, comments_since,
+                      project_scope)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                params![
+                    number(update.refresh.last_refresh)?,
+                    number(update.refresh.poll_interval)?,
+                    number(update.refresh.last_event_id)?,
+                    update.refresh.comments_since,
+                    update.refresh.project_scope.to_sql(),
+                ],
+            )?;
+        } else {
+            transaction.execute(
+                "UPDATE refresh_state SET project_scope = ?1",
+                [update.refresh.project_scope.to_sql()],
+            )?;
+        }
         transaction.execute("DELETE FROM stale WHERE id <= ?1", [update.stale.up_to])?;
         Ok(transaction.commit()?)
     }
@@ -2261,6 +2271,7 @@ mod tests {
             repository: None,
             blockers: BTreeMap::new(),
             replace_all,
+            lists: true,
             state: SyncState::default(),
             refresh: RefreshState::default(),
             stale: Stale::default(),

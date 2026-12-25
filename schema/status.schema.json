@@ -52,7 +52,9 @@
       "required": [
         "time",
         "rest_calls",
-        "graphql_points"
+        "graphql_points",
+        "core",
+        "graphql"
       ],
       "additionalProperties": false,
       "properties": {
@@ -66,6 +68,20 @@
         "graphql_points": {
           "type": "integer",
           "minimum": 0
+        },
+        "core": {
+          "description": "The REST resource core as GitHub counted it. null without an answer that stated it, and for a refresh of an older pinax.",
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/quota" }
+          ]
+        },
+        "graphql": {
+          "description": "The GraphQL resource, likewise.",
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/quota" }
+          ]
         }
       }
     },
@@ -93,6 +109,20 @@
         "null"
       ],
       "description": "Why the last refresh failed, without the token and without URL parameters. null without a record."
+    }
+  },
+  "$defs": {
+    "quota": {
+      "type": "object",
+      "description": "One quota of the token: it holds for one window and counts every user of the token.",
+      "required": ["limit", "used", "remaining", "reset"],
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 0 },
+        "used": { "type": "integer", "minimum": 0 },
+        "remaining": { "type": "integer", "minimum": 0 },
+        "reset": { "type": "string", "description": "RFC 3339: when the window ends." }
+      }
     }
   }
 }

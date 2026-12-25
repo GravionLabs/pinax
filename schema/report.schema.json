@@ -4,12 +4,26 @@
   "title": "pinax report --json",
   "description": "Who uses the GitHub quota on one UTC day.",
   "type": "object",
-  "required": ["day", "calls", "mirror", "answers", "not_mirrored", "not_cached", "hours"],
+  "required": [
+    "day",
+    "calls",
+    "mirror",
+    "windows",
+    "answers",
+    "not_mirrored",
+    "not_cached",
+    "hours"
+  ],
   "additionalProperties": false,
   "properties": {
     "day": { "type": "string", "description": "UTC day, YYYY-MM-DD." },
     "calls": { "$ref": "#/$defs/calls" },
     "mirror": { "$ref": "#/$defs/refreshes" },
+    "windows": {
+      "type": "array",
+      "description": "The windows of the quotas that the refreshes of the day saw, as GitHub counted them, by token, resource and reset time.",
+      "items": { "$ref": "#/$defs/window" }
+    },
     "answers": { "$ref": "#/$defs/answers" },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "not_cached": { "$ref": "#/$defs/not_cached" },
@@ -21,6 +35,19 @@
   },
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },
+    "window": {
+      "type": "object",
+      "description": "One window of one quota of a kind of token: every user of the token is in its count.",
+      "required": ["token", "resource", "reset", "used", "limit"],
+      "additionalProperties": false,
+      "properties": {
+        "token": { "type": "string", "description": "login, login-env or app, as in the call log." },
+        "resource": { "enum": ["core", "graphql"] },
+        "reset": { "type": "string", "description": "RFC 3339: when the window ends." },
+        "used": { "$ref": "#/$defs/count", "description": "The highest count a refresh of the day saw." },
+        "limit": { "$ref": "#/$defs/count" }
+      }
+    },
     "calls": {
       "type": "object",
       "description": "The gh calls by the quota they draw on, without the mirror's refreshes.",
