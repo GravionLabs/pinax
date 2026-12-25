@@ -97,6 +97,7 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     let gh = Gh {
         path: real,
         skip: env::join_paths(&skip).unwrap_or_default(),
+        environment,
     };
     let reason = match mirror::answer(&gh, args, environment) {
         Ok((stdout, None)) => {
@@ -249,12 +250,14 @@ fn reentered() -> bool {
 }
 
 /// The real `gh` and what its children have to know.
-struct Gh {
+struct Gh<'a> {
     path: PathBuf,
     skip: OsString,
+    /// Where the settings of the wrapper come from.
+    environment: &'a dyn Environment,
 }
 
-impl Gh {
+impl Gh<'_> {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
         command
