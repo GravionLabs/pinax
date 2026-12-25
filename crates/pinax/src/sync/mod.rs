@@ -47,9 +47,12 @@ use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
 use crate::store::{
     self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
-    RefreshState, Stale, State, SyncState, Update,
+    RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
+/// How long a refresh that ran without the lock waits for another process to
+/// finish removing an unfilled store.
+const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
 /// More new events than this many pages of 100 are caught up by a full resync.
@@ -330,7 +333,8 @@ impl Mirror {
     ///
     /// One refresh of a store asks GitHub at a time. Another one waits for it,
     /// up to [`Environment::refresh_wait`], and is [`Outcome::Skipped`] when the
-    /// store is then recent enough.
+    /// store is then recent enough. A first refresh that did not get its turn in
+    /// that time may wait half a second more before it returns.
     ///
     /// # Errors
     ///
@@ -360,13 +364,16 @@ impl Mirror {
         }
         // Held until this function returns. Without it the refresh runs all the
         // same: it may then repeat the requests of another one.
-        let _lock = self.lock_refresh(environment.refresh_wait());
+        let lock = self.lock_on_disk(environment.refresh_wait())?;
         // Another refresh may have done the work meanwhile. The time is read
         // again too, else a refresh that began during the wait is in the future.
         let now = environment.now();
         let Some(stale) = self.due(options, now)? else {
             return Ok(skipped);
         };
+
+        // Only a store that was never filled can be removed as unfilled.
+        let first = !self.is_refreshed()?;
 
         let (host, owner, repo) = self.names();
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
@@ -397,10 +404,36 @@ impl Mirror {
             update.refresh.project_scope = update.refresh.project_scope.after(missing);
         }
         self.apply(&update)?;
+        // Without the lock, a first refresh that failed may be removing this
+        // store just now: that takes a moment, and the lock is free when it is
+        // done. The limit was waited for already, so no second full wait.
+        let _late = match lock {
+            None if first => self.lock_refresh(environment.refresh_wait().min(REMOVAL_WAIT)),
+            _ => None,
+        };
+        if !self.is_on_disk() {
+            return Err(removed().into());
+        }
         Ok(Refresh {
             outcome,
             cost: client.cost,
         })
+    }
+
+    /// The refresh lock, waited for up to `wait`, of the store that is on disk:
+    /// a first refresh that failed removes it, and it is then created again.
+    fn lock_on_disk(&mut self, wait: Duration) -> Result<Option<RefreshLock>> {
+        // Each further turn needs another removal in between.
+        for _ in 0..3 {
+            let lock = self.lock_refresh(wait);
+            if self.is_on_disk() {
+                return Ok(lock);
+            }
+            drop(lock);
+            let (host, owner, repo) = self.names();
+            *self = Self::open_in(self.root(), host, owner, repo)?;
+        }
+        Err(removed().into())
     }
 
     /// The marks a refresh at `now` has to answer, maybe none; `None` when the
@@ -603,6 +636,15 @@ impl Mirror {
             .open(directory.join(format!("{}.tsv", &time[..10])))?
             .write_all(line.as_bytes())
     }
+}
+
+/// The store was removed while it was refreshed.
+fn removed() -> crate::store::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the store was removed during the refresh",
+    )
+    .into()
 }
 
 /// The numbers to read again.

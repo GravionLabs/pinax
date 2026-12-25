@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row, Transaction,
+    TransactionBehavior, params,
 };
 use serde::Serialize;
 
@@ -639,6 +640,39 @@ pub struct Mirror {
     owner: String,
     repo: String,
     path: PathBuf,
+    /// Of the database file that was opened, see [`Mirror::is_on_disk`].
+    identity: Identity,
+}
+
+/// Tells a file from another one at the same path. SQLite holds the database
+/// open, so its number is not given to a new file meanwhile.
+#[cfg(unix)]
+type Identity = (u64, u64);
+/// Windows does not remove a file SQLite holds open: it is the same one.
+#[cfg(not(unix))]
+#[derive(Debug, PartialEq, Eq)]
+struct Identity;
+
+#[cfg(unix)]
+fn identity(metadata: &fs::Metadata) -> Identity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn identity(_: &fs::Metadata) -> Identity {
+    Identity
+}
+
+/// The `refresh.lock` of a store, held until this is dropped.
+pub(crate) struct RefreshLock(File);
+
+impl Drop for RefreshLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a process that is being spawned has the file
+        // too, for a moment, also one that fails to start.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Mirror {
@@ -680,9 +714,55 @@ impl Mirror {
         let directory = root.join(&host).join(&owner).join(&repo);
         fs::create_dir_all(&directory)?;
         let path = directory.join(DATABASE_FILE);
-        drop(create_private(&path)?);
+        let identity = identity(&create_private(&path)?.metadata()?);
+        Self::connect(root, (host, owner, repo), path, identity)
+    }
 
-        let mut connection = Connection::open(&path)?;
+    /// Opens the store of the repository when it has one, and creates nothing.
+    ///
+    /// # Errors
+    ///
+    /// See [`Mirror::open`].
+    pub fn existing(host: &str, owner: &str, repo: &str) -> Result<Option<Self>> {
+        Self::existing_in(&state_directory()?, host, owner, repo)
+    }
+
+    /// Like [`Mirror::existing`], with `root` instead of the `pinax` state
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// See [`Mirror::open`].
+    pub fn existing_in(root: &Path, host: &str, owner: &str, repo: &str) -> Result<Option<Self>> {
+        let (_, path) = store_path(root, host, owner, repo)?;
+        let names = (
+            path_segment(host)?,
+            path_segment(owner)?,
+            path_segment(repo)?,
+        );
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        match Self::connect(root, names, path.clone(), identity(&metadata)) {
+            // Removed meanwhile.
+            Err(_) if !path.is_file() => Ok(None),
+            opened => opened.map(Some),
+        }
+    }
+
+    /// Opens the database file `path`, which exists.
+    fn connect(
+        root: &Path,
+        (host, owner, repo): (String, String, String),
+        path: PathBuf,
+        identity: Identity,
+    ) -> Result<Self> {
+        // Never created here: it would not be private.
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        let mut connection = Connection::open_with_flags(&path, flags)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         // Before anything is changed: a newer store is left as it is.
         supported_version(&connection)?;
@@ -696,6 +776,7 @@ impl Mirror {
             owner,
             repo,
             path,
+            identity,
         })
     }
 
@@ -719,18 +800,56 @@ impl Mirror {
     pub fn all_of_in(root: &Path, host: &str, owner: &str) -> Result<Vec<Self>> {
         store_names(root, host, owner)?
             .iter()
-            .map(|name| Self::open_in(root, host, owner, name))
+            .filter_map(|name| Self::existing_in(root, host, owner, name).transpose())
             .collect()
     }
 
+    /// Whether a refresh ever filled the store. One that was never refreshed
+    /// is no copy of its repository.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn is_refreshed(&self) -> Result<bool> {
+        Ok(self.refresh_state()?.last_refresh.is_some())
+    }
+
+    /// Whether the repository has a copy below `root`: a store that was
+    /// refreshed, or one that cannot be read and so must not count as empty.
+    pub(crate) fn has_copy_in(root: &Path, host: &str, owner: &str, repo: &str) -> bool {
+        if !Self::exists_in(root, host, owner, repo) {
+            return false;
+        }
+        let refreshed = Self::existing_in(root, host, owner, repo)
+            .and_then(|mirror| mirror.map(|mirror| mirror.is_refreshed()).transpose());
+        !matches!(refreshed, Ok(None | Some(false)))
+    }
+
+    /// Whether the database file at [`Mirror::path`] is still the one that is
+    /// open, and not removed or replaced.
+    pub(crate) fn is_on_disk(&self) -> bool {
+        fs::metadata(&self.path)
+            .is_ok_and(|metadata| metadata.is_file() && identity(&metadata) == self.identity)
+    }
+
     /// Removes the store when no refresh ever filled it, so that a first
-    /// refresh that failed leaves no copy behind.
+    /// refresh that failed leaves no copy behind. It is left as it is while
+    /// another refresh holds its `refresh.lock`.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read or removed.
     pub fn discard_unfilled(self) -> Result<()> {
-        if self.refresh_state()?.last_refresh.is_some() {
+        // Asked first without the lock: a filled store is not locked at all.
+        if self.is_refreshed()? {
+            return Ok(());
+        }
+        // Held until the store is gone.
+        let Some(_lock) = self.lock_refresh(Duration::ZERO) else {
+            return Ok(());
+        };
+        // Another process may have filled or removed it meanwhile.
+        if !self.is_on_disk() || self.is_refreshed()? {
             return Ok(());
         }
         let Self {
@@ -738,6 +857,9 @@ impl Mirror {
         } = self;
         // Windows cannot remove an open file.
         drop(connection);
+        // The database first: when another process has it open on Windows,
+        // nothing else is removed.
+        fs::remove_file(&path)?;
         if let Some(directory) = path.parent() {
             fs::remove_dir_all(directory)?;
         }
@@ -985,14 +1107,14 @@ impl Mirror {
     }
 
     /// Waits up to `limit` for the lock that one refresh of this store holds at
-    /// a time, until the file is dropped or its process dies. `None` when
+    /// a time, until the result is dropped or its process dies. `None` when
     /// another one still holds it then, or when the file cannot be used.
-    pub(crate) fn lock_refresh(&self, limit: Duration) -> Option<File> {
+    pub(crate) fn lock_refresh(&self, limit: Duration) -> Option<RefreshLock> {
         let file = create_private(&self.path.with_file_name(REFRESH_LOCK_FILE)).ok()?;
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Some(file),
+                Ok(()) => return Some(RefreshLock(file)),
                 Err(TryLockError::WouldBlock) => {
                     let left = limit.saturating_sub(started.elapsed());
                     if left.is_zero() {
@@ -1971,6 +2093,27 @@ pub(crate) fn store_names(root: &Path, host: &str, owner: &str) -> Result<Vec<St
     }
     names.sort();
     Ok(names)
+}
+
+/// `host/owner/repo` in lower case, and the database file of its store below
+/// `root`.
+pub(crate) fn store_path(
+    root: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<(String, PathBuf)> {
+    let (host, owner, repo) = (
+        path_segment(host)?,
+        path_segment(owner)?,
+        path_segment(repo)?,
+    );
+    let path = root
+        .join(&host)
+        .join(&owner)
+        .join(&repo)
+        .join(DATABASE_FILE);
+    Ok((format!("{host}/{owner}/{repo}"), path))
 }
 
 /// A name as one directory of the store path, in lower case.

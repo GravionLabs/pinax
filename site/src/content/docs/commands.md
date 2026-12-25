@@ -209,7 +209,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 
 `ready`, `blocked` and `milestone` take `--owner <[host/]owner>` instead of `--repo` (together they exit 2) and answer over every mirrored repository of the owner, found by its `store.db` below the state directory.
 
-- A repository never initialized is not part of it, and none at all exits 1.
+- A repository without a [copy](#copies) is not part of it, also not in `failed`, and none at all exits 1.
 - Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
@@ -221,6 +221,10 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 
 A sub-issue in another repository of the same owner is looked up in the local copy of that repository; without one it is unknown. A [blocker in another repository](/refresh#blockers-in-other-repositories) has the state a refresh read from GitHub, or the newer one of the local copy of that repository. Without either it is unknown, and an unknown blocker counts as open.
 
+## Copies
+
+A repository has a copy once a refresh of it succeeded. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
+
 ## Refresh and status
 
 `refresh` always asks GitHub and prints what it did (`full` or `incremental`) with the REST calls and GraphQL points it cost. With `--full` it reads all issues and comments again.
@@ -229,7 +233,7 @@ A sub-issue in another repository of the same owner is looked up in the local co
 pinax refresh --full
 ```
 
-`status` asks nothing; it prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
+`status` asks nothing and creates nothing: without a copy it says `age: never` (`last_refresh: null`) and exits 0. It prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
 
 ### Create the missing copies
 

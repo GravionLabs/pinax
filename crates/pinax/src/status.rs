@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::store::{Mirror, ProjectScope, Result};
+use crate::store::{Mirror, ProjectScope, Result, state_directory, store_path};
 use crate::sync::rfc3339;
 
 /// The state of one store.
@@ -34,6 +34,29 @@ pub struct LoggedCost {
     pub time: String,
     pub rest_calls: u64,
     pub graphql_points: u64,
+}
+
+impl Status {
+    /// The state of a repository without a store, as that of a new one; no file
+    /// or directory is created.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, without a state directory and when the cost
+    /// log cannot be read.
+    pub fn without_store(host: &str, owner: &str, repo: &str) -> Result<Self> {
+        let root = state_directory()?;
+        let (repository, store) = store_path(&root, host, owner, repo)?;
+        Ok(Self {
+            store,
+            last_refresh: None,
+            age_seconds: None,
+            last_full_resync: None,
+            last_cost: last_cost(&root.join("refresh"), &repository)?,
+            project_scope_missing: false,
+            repository,
+        })
+    }
 }
 
 impl Mirror {

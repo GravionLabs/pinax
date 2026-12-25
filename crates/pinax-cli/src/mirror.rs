@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -549,6 +549,18 @@ impl Environment for Process {
         }
         System.api(host)
     }
+
+    fn refresh_wait(&self) -> Duration {
+        // For tests of a lock that is held.
+        #[cfg(debug_assertions)]
+        if let Some(wait) = System
+            .var("PINAX_TEST_REFRESH_WAIT_MS")
+            .and_then(|text| text.parse().ok())
+        {
+            return Duration::from_millis(wait);
+        }
+        System.refresh_wait()
+    }
 }
 
 /// Only a port of this machine: a token must not leave it for another server.
@@ -603,11 +615,16 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// The repository of `--repo`, else of `origin`.
+fn named(repository: Option<&Repository>) -> Result<Repository, Failure> {
+    match repository {
+        Some(repository) => Ok(repository.clone()),
+        None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned())),
+    }
+}
+
 pub(crate) fn open(repository: Option<&Repository>) -> Result<Mirror, Failure> {
-    let repository = match repository {
-        Some(repository) => repository.clone(),
-        None => Repository::of_origin().map_err(|reason| Failure::Usage(reason.to_owned()))?,
-    };
+    let repository = named(repository)?;
     Ok(Mirror::open(
         &repository.host,
         &repository.owner,
@@ -615,13 +632,48 @@ pub(crate) fn open(repository: Option<&Repository>) -> Result<Mirror, Failure> {
     )?)
 }
 
+/// Refreshes the store. A first refresh that fails leaves none behind.
 pub(crate) fn refresh(
-    mirror: &mut Mirror,
+    mut mirror: Mirror,
     options: &RefreshOptions,
-) -> Result<pinax::Refresh, Failure> {
-    mirror
-        .refresh_in(&Process, options)
-        .map_err(|error| Failure::Error(error.to_string()))
+) -> Result<(Mirror, pinax::Refresh), Failure> {
+    match mirror.refresh_in(&Process, options) {
+        Ok(done) => Ok((mirror, done)),
+        Err(error) => {
+            discard_unfilled(mirror);
+            Err(Failure::Error(error.to_string()))
+        }
+    }
+}
+
+/// Removes a store no refresh ever filled. One that cannot be removed is said
+/// on standard error and changes nothing else.
+fn discard_unfilled(mirror: Mirror) {
+    let repo = mirror.full_name();
+    if let Err(error) = mirror.discard_unfilled() {
+        // The MCP server goes on when nobody reads its stderr.
+        let _ = writeln!(
+            std::io::stderr(),
+            "pinax: {repo}: cannot remove the empty store: {error}"
+        );
+    }
+}
+
+/// The state of a repository, and its store when it is a copy. No store is
+/// created, and an empty one is removed.
+pub(crate) fn status_of(
+    repository: Option<&Repository>,
+) -> Result<(Status, Option<Mirror>), Failure> {
+    let Repository { host, owner, name } = &named(repository)?;
+    let Some(mirror) = Mirror::existing(host, owner, name)? else {
+        return Ok((Status::without_store(host, owner, name)?, None));
+    };
+    let status = mirror.status()?;
+    if mirror.is_refreshed()? {
+        return Ok((status, Some(mirror)));
+    }
+    discard_unfilled(mirror);
+    Ok((status, None))
 }
 
 /// The store a query reads.
@@ -685,6 +737,7 @@ pub(crate) fn current(
             });
         }
     }
+    discard_unfilled(mirror);
     Err(Failure::Error(error.to_string()))
 }
 
@@ -1031,7 +1084,10 @@ fn gather<T>(
     (interface, name): (Interface, &str),
     ask: impl Fn(&Mirror) -> Result<Option<Answer<T>>, Failure>,
 ) -> Result<Gathered<T>, Failure> {
-    let mirrors = Mirror::all_of(&owner.host, &owner.owner)?;
+    let mut mirrors = Mirror::all_of(&owner.host, &owner.owner)?;
+    // One that was never refreshed is no copy. One that cannot be read stays,
+    // to be listed as failed.
+    mirrors.retain(|mirror| !matches!(mirror.is_refreshed(), Ok(false)));
     if mirrors.is_empty() {
         return Err(Failure::Error(format!(
             "no mirrored repository of {owner}: refresh one with --repo"
@@ -1611,7 +1667,7 @@ fn refresh_command(
         force: true,
         ..RefreshOptions::default()
     };
-    let done = refresh(&mut open(target.repo.as_ref())?, &options)?;
+    let (_, done) = refresh(open(target.repo.as_ref())?, &options)?;
     let done = Refreshed::from(done);
     render(target.json, &done, || done.summary() + "\n")
 }
@@ -1911,14 +1967,16 @@ fn detail(detail: &IssueDetail) -> String {
 }
 
 fn status_command(target: &Target) -> Result<String, Failure> {
-    let mut mirror = open(target.repo.as_ref())?;
-    let status = mirror.status()?;
+    let (status, mut mirror) = status_of(target.repo.as_ref())?;
     // Only the text says it, so only the text counts as having said it.
     let scope_notice = !target.json
         && status.project_scope_missing
         && configured_project_status(&Process)
             .map_err(|error| Failure::Error(error.to_string()))?
-        && mirror.take_project_scope_notice()?;
+        && match &mut mirror {
+            Some(mirror) => mirror.take_project_scope_notice()?,
+            None => false,
+        };
     render(target.json, &status, || {
         let mut text = status_table(&status);
         if scope_notice {

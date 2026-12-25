@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
     current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
-    ready_filter, refresh, search,
+    ready_filter, refresh, search, status_of,
 };
 use crate::since;
 
@@ -393,7 +393,7 @@ impl Server {
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(full)),
             "status" => arguments_of(arguments).and_then(|NoArguments {}| {
-                let status = self.open()?.status()?;
+                let (status, _) = status_of(Some(&self.repository))?;
                 let mut answer = value(&status)?;
                 answer["as_of"] = json!(status.last_refresh);
                 Ok(answer)
@@ -445,14 +445,14 @@ impl Server {
     }
 
     fn refresh(&self, full: bool) -> Result<Value, Failure> {
-        let mut mirror = self.open()?;
         let options = RefreshOptions {
             account: self.account.clone(),
             full,
             force: true,
             ..RefreshOptions::default()
         };
-        let done = Refreshed::from(refresh(&mut mirror, &options)?);
+        let (mirror, done) = refresh(self.open()?, &options)?;
+        let done = Refreshed::from(done);
         let mut answer = value(&done)?;
         answer["as_of"] = json!(mirror.status()?.last_refresh);
         Ok(answer)

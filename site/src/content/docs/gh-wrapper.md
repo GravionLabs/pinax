@@ -151,7 +151,7 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `off` | `GITHUB_QUOTA_CACHE=off` |
 | `tty` | the output goes to a terminal |
 | `no-json` | it has no `--json` |
-| `no-store:<owner>/<repo>` | the repository has no copy; [`pinax refresh --missing`](/commands#create-the-missing-copies) creates those asked for often |
+| `no-store:<owner>/<repo>` | the repository has no copy (a store that was never refreshed is none); [`pinax refresh --missing`](/commands#create-the-missing-copies) creates those asked for often |
 | `field:<name>` | the first field that neither the copy nor the live read of the command serves ([pull request](#pull-request-read-live), [comments](#issue-comments-read-live)); when each field is served by one of the two but no single read answers the call, the first field the copy does not hold. A `pr list`, a `pr view` of a branch or without a number is never read live, so its reason is the first field the copy does not hold |
 | `flag:<name>` | this flag, or its value, is not supported, the first such one, and the call was not read live |
 | `missing` | the issue or pull request is not in the copy |
