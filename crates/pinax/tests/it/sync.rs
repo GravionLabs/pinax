@@ -1478,7 +1478,7 @@ fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with("\tgithub.com/o/r\t4\t0\t4\n"),
+        log.ends_with("\tgithub.com/o/r\t4\t0\t4\t-\n"),
         "unexpected log: {log}"
     );
     Ok(())
@@ -1519,7 +1519,7 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with("\tgithub.com/o/r\t4\t1\t3\n"),
+        log.ends_with("\tgithub.com/o/r\t4\t1\t3\tissues:1\n"),
         "unexpected log: {log}"
     );
     let mirror = fixture.mirror()?;
@@ -1538,13 +1538,13 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
 }
 
 #[test]
-fn status_reads_the_last_cost_from_a_line_with_four_and_with_five_columns() -> TestResult {
+fn status_reads_the_last_cost_from_a_line_with_four_five_and_six_columns() -> TestResult {
     let fixture = Fixture::new()?;
     let directory = fixture.root.0.join("refresh");
     fs::create_dir_all(&directory)?;
     let mirror = fixture.mirror()?;
 
-    for (columns, rest_calls) in [("4\t1", 4), ("6\t1\t2", 6)] {
+    for (columns, rest_calls) in [("4\t1", 4), ("6\t1\t2", 6), ("8\t1\t2\tissues:6", 8)] {
         fs::write(
             directory.join("2026-12-20.tsv"),
             format!("2026-12-20T00:00:00Z\tgithub.com/o/r\t{columns}\n"),
@@ -1947,7 +1947,8 @@ fn one_list_that_fails_leaves_the_copy_and_logs_all_four_requests() -> TestResul
         assert_eq!(copy()?, before, "{broken}");
         assert_eq!(fixture.server.take_requests().len(), 4, "{broken}");
         let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-        assert!(log.ends_with("\tgithub.com/o/r\t4\t0\t0\n"), "{log}");
+        let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1\n";
+        assert!(log.ends_with(columns), "{log}");
         // The watermarks of the events and the comments did not move either.
         fixture.server.data().broken.clear();
         fixture.refresh()?;
@@ -2077,9 +2078,101 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     // three further pages of labels and one page of pull requests.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\n\
-         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\n"
+        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\tevents:1,comments:1,milestones:1\n\
+         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\tissues:1,comments:1\n"
     );
+    Ok(())
+}
+
+/// The charged requests of the last line of the refresh log, after checking
+/// that their counts add up to what `cost` says GitHub charged.
+fn charged(fixture: &Fixture, cost: Cost) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    let column = log
+        .lines()
+        .last()
+        .and_then(|line| line.split('\t').nth(5))
+        .ok_or("no sixth column")?;
+    let mut sum = 0;
+    for part in column.split(',') {
+        let (_, count) = part.split_once(':').ok_or("not a count")?;
+        sum += count.parse::<u64>()?;
+    }
+    assert_eq!(sum, cost.rest_calls - cost.rest_not_modified, "{column}");
+    Ok(column.to_owned())
+}
+
+/// Every list has more than one page, and issue 1 has a blocker elsewhere.
+fn paged_and_blocked(data: &mut Data) {
+    (
+        data.issues_per_page,
+        data.events_per_page,
+        data.comments_per_page,
+    ) = (1, 1, 1);
+    data.comments.insert(2, fake_comment(2, 5));
+    if let Some(issue) = data.issues.get_mut(&1) {
+        issue.open = true;
+        issue.blocked_by = vec![("other".to_owned(), 7)];
+    }
+    data.elsewhere
+        .insert("o/other/issues/7".to_owned(), ("open", None));
+}
+
+#[test]
+fn the_log_names_the_charged_requests_of_an_incremental_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        change_everything(&mut data);
+        paged_and_blocked(&mut data);
+        data.events.push((12, 1));
+        if let Some(issue) = data.issues.get_mut(&2) {
+            "2026-12-10T00:00:01Z".clone_into(&mut issue.updated_at);
+        }
+    }
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    // Two issues, two new events and two comments, one on each page.
+    assert_eq!(
+        charged(&fixture, refresh.cost)?,
+        "issues:3,events:3,comments:2,milestones:1,blockers:1"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_log_names_the_charged_requests_of_a_full_resync() -> TestResult {
+    let fixture = Fixture::new()?;
+    paged_and_blocked(&mut fixture.server.data());
+    fixture.server.data().comments.insert(1, fake_comment(1, 4));
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    // The events of a full resync are their first page alone; the issues come
+    // with GraphQL.
+    assert_eq!(
+        charged(&fixture, refresh.cost)?,
+        "events:1,comments:2,milestones:1,blockers:1"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_request_without_an_answer_counts_as_charged() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    fixture
+        .environment
+        .servers
+        .insert("github.com".to_owned(), "http://127.0.0.1:1".to_owned());
+
+    assert!(fixture.refresh().is_err());
+
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1\n";
+    assert!(log.ends_with(columns), "{log}");
     Ok(())
 }
 

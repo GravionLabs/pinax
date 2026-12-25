@@ -85,7 +85,14 @@
     "refreshes": {
       "type": "object",
       "description": "What the refreshes of the mirror used.",
-      "required": ["refreshes", "rest_calls", "rest_not_modified", "graphql_points"],
+      "required": [
+        "refreshes",
+        "rest_calls",
+        "rest_not_modified",
+        "graphql_points",
+        "charged",
+        "charged_unknown"
+      ],
       "additionalProperties": false,
       "properties": {
         "refreshes": { "$ref": "#/$defs/count" },
@@ -94,7 +101,27 @@
           "$ref": "#/$defs/count",
           "description": "Those of rest_calls answered with 304, which cost no quota; 0 for the refreshes of an older pinax, which did not log them."
         },
-        "graphql_points": { "$ref": "#/$defs/count" }
+        "graphql_points": { "$ref": "#/$defs/count" },
+        "charged": {
+          "type": "object",
+          "description": "The REST requests GitHub charged, those not answered with 304, by route; a further page of a list counts for its list.",
+          "required": ["issues", "events", "comments", "milestones", "blockers"],
+          "additionalProperties": false,
+          "properties": {
+            "issues": { "$ref": "#/$defs/count", "description": "The list of the issues." },
+            "events": { "$ref": "#/$defs/count", "description": "The issue events." },
+            "comments": { "$ref": "#/$defs/count", "description": "The list of the issue comments." },
+            "milestones": { "$ref": "#/$defs/count" },
+            "blockers": {
+              "$ref": "#/$defs/count",
+              "description": "Blockers in other repositories, one request each."
+            }
+          }
+        },
+        "charged_unknown": {
+          "$ref": "#/$defs/count",
+          "description": "The refreshes of an older pinax, which did not log the routes: their requests are not in charged."
+        }
       }
     },
     "answers": {

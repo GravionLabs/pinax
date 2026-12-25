@@ -128,6 +128,115 @@ pub struct Refreshes {
     /// the refreshes of an older pinax, which did not log them.
     pub rest_not_modified: u64,
     pub graphql_points: u64,
+    /// The charged REST requests by route, of the refreshes that logged them.
+    pub charged: Charged,
+    /// The refreshes of an older pinax, which did not log the routes: their
+    /// requests are not in `charged`.
+    pub charged_unknown: u64,
+}
+
+/// The route of a REST request of a refresh.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Route {
+    Issues,
+    Events,
+    Comments,
+    Milestones,
+    Blockers,
+}
+
+impl Route {
+    /// In the order of the column of the refresh log.
+    const ALL: [Self; 5] = [
+        Self::Issues,
+        Self::Events,
+        Self::Comments,
+        Self::Milestones,
+        Self::Blockers,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Issues => "issues",
+            Self::Events => "events",
+            Self::Comments => "comments",
+            Self::Milestones => "milestones",
+            Self::Blockers => "blockers",
+        }
+    }
+}
+
+/// REST requests GitHub charged, those not answered with `304`, by route. A
+/// further page of a list counts for its list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Charged {
+    /// The list of the issues.
+    pub issues: u64,
+    /// The issue events.
+    pub events: u64,
+    /// The list of the issue comments.
+    pub comments: u64,
+    pub milestones: u64,
+    /// Blockers in other repositories, one request each.
+    pub blockers: u64,
+}
+
+impl Charged {
+    fn of(self, route: Route) -> u64 {
+        match route {
+            Route::Issues => self.issues,
+            Route::Events => self.events,
+            Route::Comments => self.comments,
+            Route::Milestones => self.milestones,
+            Route::Blockers => self.blockers,
+        }
+    }
+
+    pub(crate) fn of_mut(&mut self, route: Route) -> &mut u64 {
+        match route {
+            Route::Issues => &mut self.issues,
+            Route::Events => &mut self.events,
+            Route::Comments => &mut self.comments,
+            Route::Milestones => &mut self.milestones,
+            Route::Blockers => &mut self.blockers,
+        }
+    }
+
+    pub(crate) fn join(&mut self, other: Self) {
+        for route in Route::ALL {
+            let count = self.of_mut(route);
+            *count = count.saturating_add(other.of(route));
+        }
+    }
+
+    /// The column of the refresh log: `<route>:<count>` joined by `,`, without
+    /// the routes with no request; `-` without any.
+    pub(crate) fn column(self) -> String {
+        let counts: Vec<String> = Route::ALL
+            .into_iter()
+            .filter(|&route| self.of(route) > 0)
+            .map(|route| format!("{}:{}", route.name(), self.of(route)))
+            .collect();
+        if counts.is_empty() {
+            EMPTY.to_owned()
+        } else {
+            counts.join(",")
+        }
+    }
+
+    /// [`Charged::column`] read again; `None` when it is not one.
+    fn parse(column: &str) -> Option<Self> {
+        let mut charged = Self::default();
+        if column == EMPTY {
+            return Some(charged);
+        }
+        for part in column.split(',') {
+            let (name, count) = part.split_once(':')?;
+            let route = Route::ALL.into_iter().find(|route| route.name() == name)?;
+            *charged.of_mut(route) = count.parse().ok()?;
+        }
+        Some(charged)
+    }
 }
 
 /// What the mirror answered, by who asked.
@@ -496,10 +605,16 @@ impl Report {
         let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
         for line in refresh_log.lines() {
             let values: Vec<&str> = line.split('\t').collect();
-            // A line of an older pinax lacks the free requests.
-            let (time, rest, points, free) = match *values.as_slice() {
-                [time, _repository, rest, points] => (time, rest, points, "0"),
-                [time, _repository, rest, points, free] => (time, rest, points, free),
+            // A line of an older pinax lacks the free requests or the routes.
+            let (time, rest, points, free, charged) = match *values.as_slice() {
+                [time, _repository, rest, points] => (time, rest, points, "0", None),
+                [time, _repository, rest, points, free] => (time, rest, points, free, None),
+                [time, _repository, rest, points, free, charged] => {
+                    let Some(charged) = Charged::parse(charged) else {
+                        continue;
+                    };
+                    (time, rest, points, free, Some(charged))
+                }
                 _ => continue,
             };
             let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
@@ -507,11 +622,11 @@ impl Report {
                 continue;
             };
             if is_time(time) && time.starts_with(&day) {
-                mirror.add(rest, free, points);
+                mirror.add(rest, free, points, charged);
                 mirror_hours
                     .entry(two_digits(time, 11))
                     .or_default()
-                    .add(rest, free, points);
+                    .add(rest, free, points, charged);
             }
         }
         let mut answers = Answers::default();
@@ -750,11 +865,35 @@ impl Calls {
 }
 
 impl Refreshes {
-    fn add(&mut self, rest_calls: u64, rest_not_modified: u64, graphql_points: u64) {
+    fn add(
+        &mut self,
+        rest_calls: u64,
+        rest_not_modified: u64,
+        graphql_points: u64,
+        charged: Option<Charged>,
+    ) {
         self.refreshes += 1;
         self.rest_calls = self.rest_calls.saturating_add(rest_calls);
         self.rest_not_modified = self.rest_not_modified.saturating_add(rest_not_modified);
         self.graphql_points = self.graphql_points.saturating_add(graphql_points);
+        match charged {
+            Some(charged) => self.charged.join(charged),
+            None => self.charged_unknown += 1,
+        }
+    }
+
+    /// The line of the day with the charged requests by route.
+    fn write_charged(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts: Vec<String> = Route::ALL
+            .into_iter()
+            .map(|route| format!("{} {}", route.name(), self.charged.of(route)))
+            .collect();
+        write!(f, "charged REST requests: {}", counts.join(", "))?;
+        match self.charged_unknown {
+            0 => writeln!(f),
+            1 => writeln!(f, "; unknown for 1 refresh"),
+            unknown => writeln!(f, "; unknown for {unknown} refreshes"),
+        }
     }
 }
 
@@ -922,6 +1061,7 @@ impl fmt::Display for Report {
         }
         if self.mirror.refreshes > 0 {
             writeln!(f, "{}", self.mirror)?;
+            self.mirror.write_charged(f)?;
         }
         write_balance(f, "", self.answers, self.mirror)?;
         write!(f, "{}", self.not_mirrored)?;

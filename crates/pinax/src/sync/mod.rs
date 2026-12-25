@@ -65,6 +65,7 @@ pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
+use crate::report::{Charged, Route};
 use crate::store::{
     self, BlockerState, Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequest,
     PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
@@ -480,7 +481,7 @@ impl Mirror {
             let _ = pause.failed(answered);
         }
         // A failed refresh used quota too; its own error matters more.
-        let logged = self.log_cost(client.cost, now);
+        let logged = self.log_cost(client.cost, client.charged, now);
         let applied = fetched.and_then(|(outcome, mut update)| {
             logged.map_err(Error::Log)?;
             update.refresh.last_refresh = Some(unix_seconds(now));
@@ -718,14 +719,17 @@ impl Mirror {
         let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
     }
 
-    fn log_cost(&self, cost: Cost, now: SystemTime) -> io::Result<()> {
+    fn log_cost(&self, cost: Cost, charged: Charged, now: SystemTime) -> io::Result<()> {
         if cost == Cost::default() {
             return Ok(());
         }
-        // The free requests come last: the columns before keep their meaning.
+        // New columns come last: the columns before keep their meaning.
         let columns = format!(
-            "{}\t{}\t{}",
-            cost.rest_calls, cost.graphql_points, cost.rest_not_modified
+            "{}\t{}\t{}\t{}",
+            cost.rest_calls,
+            cost.graphql_points,
+            cost.rest_not_modified,
+            charged.column()
         );
         self.append_log("refresh", now, &columns)
     }
@@ -1003,7 +1007,7 @@ fn read_events(
         last_id,
         complete: true,
     };
-    let mut page = client.get(&url, stored.map(String::as_str))?;
+    let mut page = client.get(Route::Events, &url, stored.map(String::as_str))?;
     if matches!(page, Page::NotModified) {
         etags.extend(stored.map(|etag| (url, etag.clone())));
         return Ok(events);
@@ -1035,7 +1039,7 @@ fn read_events(
         }
         match next {
             Some(next) if !reached && !full && count < EVENT_PAGES => {
-                page = client.get(&next, None)?;
+                page = client.get(Route::Events, &next, None)?;
             }
             next => {
                 events.complete = reached || next.is_none();
@@ -1065,15 +1069,16 @@ fn read_changed(
         items: Vec::new(),
         since: state.since.clone(),
     };
-    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-        Page::NotModified => {
-            etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok(changed);
-        }
-        Page::Modified { items, etag, next } => (items, etag, next),
-    };
+    let (mut items, etag, next) =
+        match client.get(Route::Issues, &url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok(changed);
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
     let paged = next.is_some();
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Issues, &mut items, next)?;
     for item in &items {
         let (Some(number), Some(updated_at)) =
             (item["number"].as_u64(), item["updated_at"].as_str())
@@ -1133,7 +1138,7 @@ fn read_milestones(
             "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
         ));
         let etag = stored.get(&url).filter(|_| conditional);
-        match client.get(&url, etag.map(String::as_str))? {
+        match client.get(Route::Milestones, &url, etag.map(String::as_str))? {
             Page::NotModified => {
                 let Some(etag) = etag else {
                     return Err(Error::Response(format!("{url} answered 304 unasked")));
@@ -1172,14 +1177,14 @@ fn all_comments(client: &mut Client<'_>) -> Result<(Vec<Comment>, Option<String>
     let url = client.repository_url("issues/comments?sort=created&direction=desc&per_page=100");
     let Page::Modified {
         mut items, next, ..
-    } = client.get(&url, None)?
+    } = client.get(Route::Comments, &url, None)?
     else {
         return Err(Error::Response(format!("{url} answered 304 unasked")));
     };
     // Of the first page only: a later page may hold an edit made during the
     // listing, and a newer watermark would skip other edits made until then.
     let since = newest_update(&items).map(str::to_owned);
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Comments, &mut items, next)?;
     Ok((issue_comments(&items)?, since))
 }
 
@@ -1198,15 +1203,16 @@ fn read_changed_comments(
     }
     let url = client.repository_url(&path);
     let stored = state.etags.get(&url);
-    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-        Page::NotModified => {
-            etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok((Vec::new(), since.map(str::to_owned)));
-        }
-        Page::Modified { items, etag, next } => (items, etag, next),
-    };
+    let (mut items, etag, next) =
+        match client.get(Route::Comments, &url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok((Vec::new(), since.map(str::to_owned)));
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
     let paged = next.is_some();
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Comments, &mut items, next)?;
     let newest = watermark(since, &items, paged);
     if newest == since {
         // An ETag belongs to one URL: a moved watermark asks another one.

@@ -60,9 +60,12 @@ The refreshes of the mirror are the exception: their numbers are those the refre
 
 ```text
 mirror refreshes: 3, REST calls 15 (12 free), GraphQL points 9
+charged REST requests: issues 1, events 1, comments 0, milestones 0, blockers 1; unknown for 1 refresh
 ```
 
 A refresh logged by an older pinax has no count of free requests, so they count as 0. `--json` has the free requests as `mirror.rest_not_modified`.
+
+The second line sums the [charged requests by kind](/refresh#cost) of the day; the text has it for the day only. A refresh logged by an older pinax does not say them: the line names how many such refreshes there were (`unknown for <n> refreshes`), and their requests are in no kind. `--json` has the sums as `mirror.charged` (`issues`, `events`, `comments`, `milestones`, `blockers`) and that number as `mirror.charged_unknown`, both also for each hour. A line of the refresh log whose last column cannot be read is left out like any other broken line.
 
 The refreshes of the mirror, with their REST calls and GraphQL points, are a row of their own and not part of the calls.
 
