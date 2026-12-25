@@ -270,6 +270,35 @@ impl<'a> Client<'a> {
         Ok(response)
     }
 
+    /// Whether less than a fifth of the limit of `core` or of `graphql` is
+    /// left. False for an answer without these values, as the `404` of a host
+    /// without rate limits. GitHub does not count the request, nor does
+    /// [`Client::cost`].
+    pub(super) fn is_quota_low(&mut self) -> Result<bool> {
+        let url = format!("{}/rate_limit", self.api.rest);
+        self.may_ask()?;
+        let response = self
+            .agent
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", self.token.secret()))
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|error| transport(&url, &error))?;
+        let status = response.status().as_u16();
+        // A rate-limit answer is kept: the refresh then sends nothing more.
+        let Ok(answer) = self.read(&url, status, response) else {
+            return Ok(false);
+        };
+        Ok(["core", "graphql"].into_iter().any(|name| {
+            let resource = &answer["resources"][name];
+            let (limit, remaining) = (&resource["limit"], &resource["remaining"]);
+            limit
+                .as_u64()
+                .zip(remaining.as_u64())
+                .is_some_and(|(limit, remaining)| remaining.saturating_mul(5) < limit)
+        }))
+    }
+
     /// A conditional read of a list.
     pub(super) fn get(&mut self, url: &str, etag: Option<&str>) -> Result<Page> {
         let response = self.request(url, etag)?;

@@ -10,6 +10,8 @@
 //! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
+//! While less than a fifth of the quota is left, that daily read waits, for
+//! 72 hours after the last one at most, and the refresh is incremental.
 //!
 //! The four lists of an incremental refresh are asked at the same time, in
 //! threads that end before the refresh does. The GraphQL queries follow them.
@@ -64,6 +66,8 @@ use crate::store::{
 const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
+/// A due full resync waits for quota no longer than this after the last one.
+const FULL_RESYNC_LATEST: Duration = Duration::from_hours(72);
 /// More new events than this many pages of 100 are caught up by a full resync.
 const EVENT_PAGES: usize = 10;
 const MILESTONE_PAGE: usize = 100;
@@ -518,7 +522,12 @@ impl Mirror {
     ) -> Result<(Outcome, Update)> {
         let state = self.sync_state()?;
         let refresh = self.refresh_state()?;
-        if full || marks.all || is_full_resync_due(state.last_full_resync.as_deref(), now) {
+        let last = state.last_full_resync.as_deref();
+        // The quota is asked for only when the age alone calls for a full resync.
+        if full
+            || marks.all
+            || is_full_resync_due(last, now) && !(may_wait(last, now) && client.is_quota_low()?)
+        {
             let events = ask(client, |client, etags| {
                 read_events(client, &state, refresh.last_event_id, true, etags)
             });
@@ -1141,9 +1150,22 @@ fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
     let Some(last) = last else {
         return true;
     };
-    let oldest = rfc3339(now.checked_sub(FULL_RESYNC_AFTER).unwrap_or(UNIX_EPOCH));
     // Timestamps of one format sort as text.
-    last <= oldest.as_str() || last > rfc3339(now).as_str()
+    last <= before(now, FULL_RESYNC_AFTER).as_str() || last > rfc3339(now).as_str()
+}
+
+/// Whether a due full resync may wait for quota. Not the first one, not the one
+/// a migration forces (both have no `last`), not after the clock was set back,
+/// and not when the last one is more than [`FULL_RESYNC_LATEST`] old.
+fn may_wait(last: Option<&str>, now: SystemTime) -> bool {
+    last.is_some_and(|last| {
+        last >= before(now, FULL_RESYNC_LATEST).as_str() && last <= rfc3339(now).as_str()
+    })
+}
+
+/// The time `age` before `now`, as pinax prints it.
+fn before(now: SystemTime, age: Duration) -> String {
+    rfc3339(now.checked_sub(age).unwrap_or(UNIX_EPOCH))
 }
 
 fn unix_seconds(time: SystemTime) -> u64 {

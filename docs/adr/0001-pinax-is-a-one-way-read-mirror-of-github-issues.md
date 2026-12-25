@@ -24,7 +24,7 @@ A refresh does this:
 2. Read all changed issues (those listed and those named by new events) with one GraphQL query.
 3. Ask `GET /repos/{owner}/{repo}/issues/comments?since=<comment watermark>` with its stored ETag and store what it lists. Comments of pull requests are left out.
 
-A full resync runs once a day, or on `--full`, reads all issues and all comments, and so catches deletions, transfers and every change that these requests do not report.
+A full resync runs once a day, or on `--full`, reads all issues and all comments, and so catches deletions, transfers and every change that these requests do not report. When only its age makes it due, it waits while less than 20 % of the quota is left, for 72 hours after the last one at most (#180).
 
 pinax uses no webhooks: they need a reachable endpoint or a running process.
 
