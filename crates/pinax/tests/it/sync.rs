@@ -378,13 +378,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     } else if list.is_some_and(|list| data.broken.contains(&list)) {
         (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
-        let (items, next) = events(&data, &path);
-        if let Some(page) = next {
-            extra = format!(
-                "Link: <{base}/repos/o/r/issues/events?per_page=100&page={page}>; rel=\"next\"\r\n"
-            );
-        }
-        (200, items.to_string())
+        let (body, header) = paged(base, &path, events(&data, &path));
+        extra = header;
+        (200, body)
     } else if path.contains("/issues/comments") {
         let (body, header) = paged(base, &path, comments(&data, &path));
         extra = header;
@@ -499,12 +495,13 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
         .split_once("&page=")
         .and_then(|(_, page)| page.parse().ok())
         .unwrap_or(1);
+    let per_page = page_size(path, data.events_per_page);
     let items: Vec<_> = data
         .events
         .iter()
         .rev()
-        .skip((page - 1) * data.events_per_page)
-        .take(data.events_per_page)
+        .skip((page - 1) * per_page)
+        .take(per_page)
         .map(|(id, number)| {
             let mut issue = json!({ "number": number });
             if data.pull_requests.contains_key(number) {
@@ -513,13 +510,21 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
             json!({ "id": id, "issue": issue })
         })
         .collect();
-    let next = (page * data.events_per_page < data.events.len()).then_some(page + 1);
+    let next = (page * per_page < data.events.len()).then_some(page + 1);
     (Value::Array(items), next)
 }
 
 fn parameter<'a>(path: &'a str, name: &str) -> Option<&'a str> {
     path.split(['?', '&'])
         .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The size of a page of `path`: what it asks for, or the smaller `limit` of a
+/// test.
+fn page_size(path: &str, limit: usize) -> usize {
+    parameter(path, "per_page")
+        .and_then(|size| size.parse().ok())
+        .map_or(limit, |size: usize| size.min(limit))
 }
 
 fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
@@ -597,7 +602,7 @@ fn listed(data: &Data, path: &str) -> (Value, Option<usize>) {
             }),
     );
     items.sort_by(|a, b| b.0.cmp(&a.0));
-    let per_page = data.issues_per_page;
+    let per_page = page_size(path, data.issues_per_page);
     let next = (page * per_page < items.len()).then_some(page + 1);
     let items = items
         .into_iter()
@@ -1585,6 +1590,133 @@ fn new_events_are_read_over_pages_down_to_the_last_one_seen() -> TestResult {
 }
 
 #[test]
+fn new_events_beyond_one_page_of_30_are_all_read() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        if let Some(issue) = data.issues.get_mut(&2) {
+            issue.body = "by event".to_owned();
+        }
+        // The oldest new event, which alone names issue 2, is the 31st.
+        data.events.push((11, 2));
+        data.events.extend((12..=41).map(|id| (id, 1)));
+    }
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    let pages: Vec<_> = fixture
+        .server
+        .take_requests()
+        .into_iter()
+        .filter(|request| list(&request.path) == Some("events"))
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            "/repos/o/r/issues/events?per_page=30",
+            "/repos/o/r/issues/events?per_page=30&page=2"
+        ]
+    );
+    let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+    assert_eq!(issue.body, "by event");
+    Ok(())
+}
+
+#[test]
+fn about_1000_new_events_are_read_and_more_than_34_pages_are_not() -> TestResult {
+    for (new, outcome) in [(1000, Outcome::Incremental), (1021, Outcome::Full)] {
+        let fixture = Fixture::synced()?;
+        let events = (11..11 + new).map(|id| (id, 1));
+        fixture.server.data().events.extend(events);
+
+        assert_eq!(fixture.refresh()?.outcome, outcome, "{new}");
+
+        let pages = fixture
+            .server
+            .take_requests()
+            .iter()
+            .filter(|request| list(&request.path) == Some("events"))
+            .count();
+        assert_eq!(pages, 34, "{new}");
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_issues_beyond_one_page_of_30_are_all_read() -> TestResult {
+    // The list also names the issue of the watermark: 30 and 31 entries.
+    for (new, second_page, since) in [
+        (29, false, "2026-12-01T00:00:03Z"),
+        (30, true, "2026-12-10T00:00:33Z"),
+    ] {
+        let fixture = Fixture::synced()?;
+        let numbers = 4..4 + new;
+        {
+            let mut data = fixture.server.data();
+            for number in numbers.clone() {
+                data.issues.insert(number, fake_issue(number));
+                update_issue(&mut data, number, &format!("2026-12-10T00:00:{number:02}Z"));
+            }
+        }
+
+        fixture.refresh()?;
+
+        let pages: Vec<_> = fixture
+            .server
+            .take_requests()
+            .into_iter()
+            .filter(|request| list(&request.path) == Some("issues"))
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(pages.len(), 1 + usize::from(second_page), "{pages:?}");
+        assert!(pages[0].contains("&per_page=30&"), "{pages:?}");
+        let mirror = fixture.mirror()?;
+        for number in numbers {
+            assert!(mirror.issue(number)?.is_some(), "{new}: {number}");
+        }
+        assert_eq!(mirror.sync_state()?.since.as_deref(), Some(since), "{new}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_store_with_the_etags_of_pages_of_100_refreshes_incrementally() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut mirror = fixture.mirror()?;
+        let mut state = mirror.sync_state()?;
+        state.etags = state
+            .etags
+            .into_iter()
+            .map(|(url, etag)| {
+                let old = if url.contains("/milestones?") {
+                    url
+                } else {
+                    url.replace("per_page=30", "per_page=100")
+                };
+                (old, etag)
+            })
+            .collect();
+        mirror.write_sync_state(&state)?;
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    let first = fixture.server.take_requests();
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    let second = fixture.server.take_requests();
+
+    for name in ["events", "issues"] {
+        let request = asked_list(&first, name)?;
+        assert!(request.path.contains("per_page=30"), "{}", request.path);
+        assert_eq!(request.if_none_match, None, "{name}");
+        assert_eq!(asked_list(&second, name)?.status, 304, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn too_many_new_events_cause_a_full_resync() -> TestResult {
     let fixture = Fixture::synced()?;
     {
@@ -1592,15 +1724,15 @@ fn too_many_new_events_cause_a_full_resync() -> TestResult {
         change_everything(&mut data);
         data.issues.remove(&3);
         data.events_per_page = 1;
-        data.events.extend((12..=30).map(|id| (id, 1)));
+        data.events.extend((12..=50).map(|id| (id, 1)));
     }
 
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Full);
-    // Ten pages of events and the three lists that are dropped, then the
+    // 34 pages of events and the three lists that are dropped, then the
     // comments and the milestones in full.
-    assert_eq!(refresh.cost.rest_calls, 15);
+    assert_eq!(refresh.cost.rest_calls, 39);
     assert_changed(&fixture)?;
     let mirror = fixture.mirror()?;
     assert_eq!(mirror.issue(3)?, None);
@@ -4414,7 +4546,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
     {
         let mut data = fixture.server.data();
         data.events_per_page = 1;
-        data.events.extend((12..=30).map(|id| (id, 1)));
+        data.events.extend((12..=50).map(|id| (id, 1)));
     }
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
     assert_eq!(fixture.mirror()?.issue(2)?, None);
