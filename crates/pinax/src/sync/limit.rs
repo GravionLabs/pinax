@@ -1,10 +1,16 @@
-//! The wait GitHub asked for after a rate-limit answer, per host and token.
+//! When a refresh may not ask GitHub: the wait it asked for after a rate-limit
+//! answer, per host and token, and the pause after an outage, per host.
 //!
-//! The record is the directory `rate-limit/<host>/<SHA-256 of the token>` below
+//! The record of a wait is the directory `rate-limit/<host>/<SHA-256 of the token>` below
 //! the state directory, with one empty file per refused refresh, named after the
 //! Unix time the wait ends. Creating a file is atomic, the latest time of all
 //! files counts, and removing the passed ones cannot take away a later one that
 //! another process just recorded.
+//!
+//! The record of a pause is the directory `outage/<host>` below the state
+//! directory, with one empty file per failed refresh, named
+//! `<Unix time the pause ends>-<its length in seconds>`. It stays after that
+//! time, for the next failure to double the length, until a refresh succeeds.
 
 use std::fs;
 use std::io;
@@ -20,6 +26,10 @@ use crate::wrapper::sha256;
 const LONGEST: u64 = 3600;
 /// The wait after a rate-limit answer that names no time, in seconds.
 const UNNAMED: u64 = 60;
+/// The pause after the first refresh that failed by an outage, in seconds.
+const FIRST_PAUSE: u64 = 30;
+/// The longest pause, in seconds. A record further ahead counts as none.
+const LONGEST_PAUSE: u64 = 900;
 
 /// The time a rate-limit answer names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +80,88 @@ fn host_directory(root: &Path, host: &str) -> PathBuf {
     root.join("rate-limit").join(host)
 }
 
+/// Creates the empty file `name` in `directory`, both for the user alone.
+fn record(directory: &Path, name: &str) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    create_private(&directory.join(name)).map(drop)
+}
+
+/// The pause of one host after outages, as recorded when it was read.
+#[derive(Debug)]
+pub(super) struct Pause {
+    directory: PathBuf,
+    /// The Unix time it ends and its length; `None` without a record.
+    last: Option<(u64, u64)>,
+}
+
+impl Pause {
+    /// A record that cannot be read, or is further ahead of `now` than a
+    /// pause can be, counts as none.
+    pub(super) fn read(root: &Path, host: &str, now: SystemTime) -> Self {
+        let directory = root.join("outage").join(host);
+        let latest = seconds_up(now).saturating_add(LONGEST_PAUSE);
+        let last = pauses(&directory)
+            .map(|(pause, _)| pause)
+            .filter(|&(until, _)| until <= latest)
+            .max();
+        Self { directory, last }
+    }
+
+    /// The time before which only a forced refresh may ask; `None` without a
+    /// pause.
+    pub(super) fn until(&self, now: SystemTime) -> Option<u64> {
+        let since = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.last
+            .map(|(until, _)| until)
+            .filter(|&until| until > since)
+    }
+
+    /// Records the failure at `now` of a refresh that began with this record:
+    /// the pause is twice as long as the one before. Refreshes that fail at
+    /// the same time began with the same record and so count as one.
+    pub(super) fn failed(&self, now: SystemTime) -> io::Result<()> {
+        let length = self.last.map_or(FIRST_PAUSE, |(_, length)| {
+            length.saturating_mul(2).clamp(FIRST_PAUSE, LONGEST_PAUSE)
+        });
+        let next = (seconds_up(now).saturating_add(length), length);
+        record(&self.directory, &format!("{}-{}", next.0, next.1))?;
+        // The earlier ones; one another process just recorded is not earlier.
+        for (_, path) in pauses(&self.directory).filter(|&(pause, _)| pause < next) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// Ends the pause and the count of failures: GitHub answered. A record
+    /// that cannot be removed stays.
+    pub(super) fn end(&self) {
+        for (_, path) in pauses(&self.directory) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// The recorded pauses as (end, length); none for a record that cannot be read.
+fn pauses(directory: &Path) -> impl Iterator<Item = ((u64, u64), PathBuf)> {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let (until, length) = name.to_str()?.split_once('-')?;
+            let pause = (until.parse().ok()?, length.parse().ok()?);
+            Some((pause, entry.path()))
+        })
+}
+
 /// Where the waits of one token on one host are.
 #[derive(Debug)]
 pub(super) struct Record(PathBuf);
@@ -104,15 +196,7 @@ impl Record {
 
     /// Records a wait that ends at the Unix time `until`, for the user alone.
     pub(super) fn add(&self, until: u64) -> io::Result<()> {
-        let mut directory = fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            directory.mode(0o700);
-        }
-        directory.create(&self.0)?;
-        create_private(&self.0.join(until.to_string())).map(drop)
+        record(&self.0, &until.to_string())
     }
 
     /// Removes the waits that have passed at `now`. One that cannot be removed
