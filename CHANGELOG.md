@@ -5,7 +5,27 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.22.0] — 2026-12-25
+
+### Bug Fixes
+- **store**: Leave no empty copy behind pinax status or a failed first refresh (#200)
+
+
+### Documentation
+- **site**: How pinax relates to poimen and partition, and the settled open points of ADR 0001 (#196)
+
+
+### Features
+- **sync**: A moved watermark keeps the free check of the issue and comment lists (#197)
+- **wrapper**: Gh issue view of an unchanged issue is a free conditional read on an old copy (#199)
+- **sync**: After a rate-limit answer no refresh of the host asks before the reset time (#202)
+
+
 ## [0.21.1] — 2026-12-24
+
+### Documentation
+- Update CHANGELOG.md for v0.21.1 [skip ci]
+
 
 ### Refactoring
 - **test**: One integration test binary per crate (#173)
