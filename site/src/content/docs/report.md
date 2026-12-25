@@ -24,7 +24,7 @@ Under the calls of the day and of each hour, one line sets all answers of the mi
 mirror: 212 answers (gh 69, cli 120, mcp 23) for REST calls 576 (502 free), GraphQL points 1163
 ```
 
-`gh` are the calls the wrapper answered from the mirror, `cli` the queries of the command line and `mcp` the tool calls of the MCP server. An hour or day with neither an answer nor a refresh has no such line. `--json` has the counts as `answers` (`gh`, `cli`, `mcp`, `total`).
+`gh` are the calls the wrapper answered from the mirror (cache result `mirror`; a view [confirmed by a read of its issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) is a `hit` or `miss` and not among them), `cli` the queries of the command line and `mcp` the tool calls of the MCP server. An hour or day with neither an answer nor a refresh has no such line. `--json` has the counts as `answers` (`gh`, `cli`, `mcp`, `total`).
 
 The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is). Each `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs` of the command line, and each call of the MCP tool of the same name, that gets an answer appends one line: time, `host/owner/repo`, `cli` or `mcp`, name of the query. With `--owner`, each repository that answered has its line. No argument, title or search text is logged, and a log that cannot be written never fails a query. Programs that embed the library are not counted.
 
@@ -50,7 +50,7 @@ saved: 3 calls (cache hit 2, mirror 1, revalidated 0)
 
 The numbers come from the call log, not from GitHub, so they are estimates:
 
-- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. A `pr view` or `issue view` with `miss` was read live ([pull request](/gh-wrapper#pull-request-read-live), [comments](/gh-wrapper#issue-comments-read-live)) and costs 1 here. Search calls are not in it, and neither is `api rate_limit`, which GitHub does not charge.
+- **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. A `pr view` or `issue view` with `miss` was read live ([pull request](/gh-wrapper#pull-request-read-live), [comments](/gh-wrapper#issue-comments-read-live), [one issue of an old copy](/gh-wrapper#an-old-copy-one-read-of-the-issue)) and costs 1 here. Search calls are not in it, and neither is `api rate_limit`, which GitHub does not charge.
 - **GraphQL points**: 1 per GraphQL call that is not a `miss`, a floor. GitHub charges by the size of the query, and the log does not know it, so the real cost is higher or equal. A call served from the cache (`hit`) or the mirror costs 0.
 - **search**: calls of `api search/…` and `gh search`, which GitHub counts against a separate limit; a `hit` or `revalidated` costs 0.
 - **saved**: the calls that cost no quota thanks to the cache or the mirror (`api rate_limit` is never in it): the cache `hit`s, the calls answered from the `mirror` and the `revalidated` ones, which [asked GitHub and got a `304`](/gh-wrapper#conditional-reads-of-the-caller).

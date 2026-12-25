@@ -310,6 +310,18 @@ impl Mirror {
         };
         self.refresh_in(environment, &options)
     }
+
+    /// Whether the last refresh is younger than the age
+    /// [`Mirror::refresh_by_age_in`] accepts, whatever is marked stale.
+    pub(crate) fn is_young_in(&self, environment: &dyn Environment) -> Result<bool> {
+        let max_age = configured_max_age(environment)?.unwrap_or(DEFAULT_MAX_AGE);
+        let min_age = Duration::from_secs(max_age);
+        Ok(is_recent(
+            &self.refresh_state()?,
+            environment.now(),
+            min_age,
+        ))
+    }
 }
 
 impl Mirror {

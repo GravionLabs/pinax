@@ -7,10 +7,13 @@
 //!
 //! It never chooses an account and never sends a token itself: `gh` does both,
 //! and the refresh of the mirror takes its token from `gh`. Every cached read
-//! asks GitHub, so the cache never answers on its own.
+//! asks GitHub, so the cache never answers on its own. The mirror answers a
+//! view of one issue of an old copy only after a read of the issue through the
+//! same cache.
 
 mod cache;
 mod comments;
+mod issue;
 mod log;
 mod mirror;
 mod pull;
@@ -96,31 +99,33 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         skip: env::join_paths(&skip).unwrap_or_default(),
     };
     let reason = match mirror::answer(&gh, args, environment) {
-        Ok(stdout) => {
+        Ok((stdout, None)) => {
             if let Some(line) = &line {
                 log::append(line, "mirror", None);
             }
-            let mut out = std::io::stdout();
-            let _ = out.write_all(&stdout);
-            let _ = out.flush();
+            print(&stdout);
             return 0;
         }
-        Err(reason) => mirror::is_read(args).then(|| reason.to_string()),
+        // From the copy, but confirmed: logged as the read.
+        Ok((stdout, Some(confirmed))) => {
+            return answered(
+                line.as_deref(),
+                &cache::Answer {
+                    stdout,
+                    ..confirmed
+                },
+            );
+        }
+        Err(reason) => reason,
     };
+    let mut unconfirmed = None;
     let answer = pull::answer(&gh, args)
-        .or_else(|| comments::answer(&gh, args, environment))
+        .or_else(|| comments::answer(&gh, args, environment, &mut unconfirmed))
         .or_else(|| cache::answer(&gh, args));
     if let Some(answer) = answer {
-        if let Some(line) = &line {
-            log::append(line, if answer.hit { "hit" } else { "miss" }, None);
-        }
-        // Like `gh`, a closed pipe is not worth a message.
-        let _ = std::io::stderr().write_all(&answer.stderr);
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(&answer.stdout);
-        let _ = stdout.flush();
-        return 0;
+        return answered(line.as_deref(), &answer);
     }
+    let reason = mirror::is_read(args).then(|| unconfirmed.unwrap_or(reason).to_string());
     let route = route(args, logged, std::io::stdout().is_terminal());
     if route == Route::Conditional {
         // Logged after the call, which tells the outcome.
@@ -142,6 +147,23 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         Route::Write(write) => write.run(&gh, args),
         Route::Conditional | Route::Exec => gh.pass(args),
     }
+}
+
+/// Logs and prints an answer of the cache.
+fn answered(line: Option<&str>, answer: &cache::Answer) -> i32 {
+    if let Some(line) = line {
+        log::append(line, if answer.hit { "hit" } else { "miss" }, None);
+    }
+    // Like `gh`, a closed pipe is not worth a message.
+    let _ = std::io::stderr().write_all(&answer.stderr);
+    print(&answer.stdout);
+    0
+}
+
+fn print(bytes: &[u8]) {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.flush();
 }
 
 /// How a call the wrapper does not answer itself reaches the real `gh`.
