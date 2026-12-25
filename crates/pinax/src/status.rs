@@ -1,4 +1,5 @@
-//! How old the copy of a repository is and what its last refresh cost.
+//! How old the copy of a repository is, what its last refresh cost and why the
+//! last one failed.
 
 use std::fs;
 use std::io;
@@ -8,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::store::{Mirror, ProjectScope, Result, state_directory, store_path};
-use crate::sync::{Environment, rfc3339, rfc3339_of, waiting};
+use crate::sync::{Environment, last_failure, rfc3339, rfc3339_of, waiting};
 
 /// The state of one store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,6 +31,13 @@ pub struct Status {
     /// GitHub, after a rate-limit answer. `None` without a wait, and until
     /// [`Status::read_rate_limit_in`] looked for one.
     pub rate_limited_until: Option<String>,
+    /// As RFC 3339: when the last refresh failed. `None` without a record: no
+    /// refresh that sent a request failed since the last successful one, or the
+    /// store was never filled.
+    pub last_failure_at: Option<String>,
+    /// Why it failed, without the token and without URL parameters; `None`
+    /// exactly when [`Status::last_failure_at`] is.
+    pub last_failure_reason: Option<String>,
 }
 
 /// A line of the cost log: the quota of one refresh.
@@ -59,6 +67,8 @@ impl Status {
             last_cost: last_cost(&root.join("refresh"), &repository)?,
             project_scope_missing: false,
             rate_limited_until: None,
+            last_failure_at: None,
+            last_failure_reason: None,
             repository,
         })
     }
@@ -94,6 +104,9 @@ impl Mirror {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
+        let (last_failure_at, last_failure_reason) = last_failure(self.path())
+            .map(|failure| (failure.time, failure.reason))
+            .unzip();
         Ok(Status {
             store: self.path().to_owned(),
             last_refresh: last_refresh
@@ -103,6 +116,8 @@ impl Mirror {
             last_cost: last_cost(&self.root().join("refresh"), &repository)?,
             project_scope_missing: refresh.project_scope != ProjectScope::Present,
             rate_limited_until: None,
+            last_failure_at,
+            last_failure_reason,
             repository,
         })
     }

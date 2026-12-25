@@ -12,7 +12,9 @@
     "last_full_resync",
     "last_cost",
     "project_scope_missing",
-    "rate_limited_until"
+    "rate_limited_until",
+    "last_failure_at",
+    "last_failure_reason"
   ],
   "additionalProperties": false,
   "properties": {
@@ -77,6 +79,20 @@
         "null"
       ],
       "description": "RFC 3339: the time before which no refresh with the token it would use asks GitHub, after a rate-limit answer. null without a wait."
+    },
+    "last_failure_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "RFC 3339: when the last refresh failed. null without a record."
+    },
+    "last_failure_reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why the last refresh failed, without the token and without URL parameters. null without a record."
     }
   }
 }
