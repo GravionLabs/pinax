@@ -351,12 +351,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         }
         (200, items.to_string())
     } else if path.contains("/issues/comments") {
-        let (items, next) = comments(&data, &path);
-        if let Some(page) = next {
-            let first = path.split("&page=").next().unwrap_or_default();
-            extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
-        }
-        (200, items.to_string())
+        let (body, header) = paged(base, &path, comments(&data, &path));
+        extra = header;
+        (200, body)
     } else if path.contains("/milestones?") {
         let page: usize = path
             .split_once("&page=")
@@ -367,12 +364,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     } else if !path.contains('?') {
         single(&data, &path)
     } else {
-        let (items, next) = listed(&data, &path);
-        if let Some(page) = next {
-            let first = path.split("&page=").next().unwrap_or_default();
-            extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
-        }
-        (200, items.to_string())
+        let (body, header) = paged(base, &path, listed(&data, &path));
+        extra = header;
+        (200, body)
     };
     if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
         extra = format!("Link: {link}\r\n");
@@ -407,6 +401,13 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
+}
+
+/// The body of one page of a list, and its `Link` header when `next` names one.
+fn paged(base: &str, path: &str, (items, next): (Value, Option<usize>)) -> (String, String) {
+    let first = path.split("&page=").next().unwrap_or_default();
+    let link = next.map(|page| format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n"));
+    (items.to_string(), link.unwrap_or_default())
 }
 
 fn checksum(text: &str) -> u64 {
@@ -3496,10 +3497,10 @@ fn after_a_change_the_next_refresh_asks_the_same_lists_for_free() -> TestResult 
 
     assert_eq!(bodies(&fixture, 1)?, ["comment 4", "comment 5"]);
     for name in ["issues", "comments"] {
-        let (changed, unchanged) = (asked_list(&first, name)?, asked_list(&second, name)?);
-        assert_eq!(changed.path, unchanged.path);
-        assert!(unchanged.if_none_match.is_some(), "{name}");
-        assert_eq!(unchanged.status, 304, "{name}");
+        let (before, after) = (asked_list(&first, name)?, asked_list(&second, name)?);
+        assert_eq!(before.path, after.path);
+        assert!(after.if_none_match.is_some(), "{name}");
+        assert_eq!(after.status, 304, "{name}");
         let charged = first
             .iter()
             .chain(&second)
