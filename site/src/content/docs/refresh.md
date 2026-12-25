@@ -69,7 +69,7 @@ The first query after that time refreshes again, and a successful refresh remove
 
 The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments and the milestones in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
 
-The four lists are asked for at the same time; the further pages of one list follow each other, and the GraphQL queries come after the lists. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others, and its cost has all of them.
+The four lists are asked for at the same time; the further pages of one list follow each other. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
 
 ### When the watermark moves
 
@@ -120,9 +120,9 @@ A file that cannot be written changes neither the error nor the exit code of the
 
 ## Blockers in other repositories
 
-A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
+A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), up to 4 at the same time, and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
 
-`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh.
+`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh. After a failed request no further blocker is asked for.
 
 ## How fresh an answer is
 
