@@ -112,7 +112,7 @@
     "not_mirrored": {
       "type": "object",
       "description": "The reads of the day that the call log gives a reason for: why the mirror did not answer them.",
-      "required": ["calls", "reasons", "without_mirror"],
+      "required": ["calls", "reasons", "without_mirror", "failed_refresh"],
       "additionalProperties": false,
       "properties": {
         "calls": { "$ref": "#/$defs/count" },
@@ -126,7 +126,7 @@
             "properties": {
               "reason": {
                 "type": "string",
-                "description": "As in the call log, no-store without its repository."
+                "description": "As in the call log, no-store and refresh without their repository."
               },
               "calls": { "$ref": "#/$defs/count" }
             }
@@ -135,6 +135,19 @@
         "without_mirror": {
           "type": "array",
           "description": "The repositories without a copy, the most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "calls"],
+            "additionalProperties": false,
+            "properties": {
+              "repo": { "type": "string", "description": "<owner>/<repo>." },
+              "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        },
+        "failed_refresh": {
+          "type": "array",
+          "description": "The repositories whose refresh failed, the most frequent first, then by name. A call a log of an older pinax gives the plain reason refresh is in none.",
           "items": {
             "type": "object",
             "required": ["repo", "calls"],
