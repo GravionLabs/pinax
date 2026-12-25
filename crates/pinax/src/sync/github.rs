@@ -9,12 +9,13 @@
 //! a page of the full sync and a batch of changed ones about 2 points each.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::account::{Api, Token};
+use super::limit::Wait;
 use super::{Cost, Error, Result, names_rate_limit};
 use crate::store::{
     Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
@@ -88,6 +89,14 @@ pub(super) struct AllIssues {
     pub(super) repository: Option<RepositoryInfo>,
 }
 
+/// The first rate-limit answer of a refresh, and the time each one named.
+struct Refused {
+    status: u16,
+    url: String,
+    message: String,
+    waits: Vec<Wait>,
+}
+
 pub(super) struct Client<'a> {
     agent: ureq::Agent,
     api: Api,
@@ -102,6 +111,9 @@ pub(super) struct Client<'a> {
     /// Whether the token lacks the scope for the Projects; `None` until a query
     /// asked for them.
     pub(super) project_scope_missing: Option<bool>,
+    /// Shared with the siblings: after a rate-limit answer none of them sends
+    /// another request.
+    refused: Arc<Mutex<Option<Refused>>>,
 }
 
 impl<'a> Client<'a> {
@@ -137,6 +149,7 @@ impl<'a> Client<'a> {
             poll_interval: None,
             projects,
             project_scope_missing: None,
+            refused: Arc::default(),
         }
     }
 
@@ -149,6 +162,7 @@ impl<'a> Client<'a> {
             token: self.token.clone(),
             cost: Cost::default(),
             poll_interval: None,
+            refused: Arc::clone(&self.refused),
             ..*self
         }
     }
@@ -159,6 +173,69 @@ impl<'a> Client<'a> {
         self.cost.rest_not_modified += sibling.cost.rest_not_modified;
         self.cost.graphql_points += sibling.cost.graphql_points;
         self.poll_interval = self.poll_interval.max(sibling.poll_interval);
+    }
+
+    /// The times the rate-limit answers of this client and its siblings named.
+    pub(super) fn waits(&self) -> Vec<Wait> {
+        let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        refused
+            .as_ref()
+            .map(|refused| refused.waits.clone())
+            .unwrap_or_default()
+    }
+
+    /// The first rate-limit answer again, instead of a further request.
+    fn may_ask(&self) -> Result<()> {
+        let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*refused {
+            None => Ok(()),
+            Some(refused) => Err(Error::Http {
+                status: refused.status,
+                url: refused.url.clone(),
+                message: refused.message.clone(),
+            }),
+        }
+    }
+
+    fn refuse(&self, status: u16, url: &str, message: &str, wait: Wait) {
+        let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        refused
+            .get_or_insert_with(|| Refused {
+                status,
+                url: url.to_owned(),
+                message: message.to_owned(),
+                waits: Vec::new(),
+            })
+            .waits
+            .push(wait);
+    }
+
+    /// [`read_json`], which also keeps the wait of a rate-limit answer.
+    fn read(
+        &self,
+        url: &str,
+        status: u16,
+        response: ureq::http::Response<ureq::Body>,
+    ) -> Result<Value> {
+        let wait = wait_of(&response);
+        let answer = read_json(url, status, response);
+        match &answer {
+            Err(Error::Http {
+                status, message, ..
+            }) if *status == 429 || *status == 403 && names_rate_limit(message) => {
+                self.refuse(*status, url, message, wait);
+            }
+            // A spent GraphQL quota has the status `200`.
+            Ok(json) => {
+                let errors = json["errors"].as_array();
+                if let Some(error) = errors.into_iter().flatten().find(|e| is_rate_limit(e)) {
+                    let message = error["message"].as_str().unwrap_or_default();
+                    self.refuse(429, url, message, wait);
+                }
+            }
+            Err(_) => {}
+        }
+        answer
     }
 
     /// The URL of `path` below the repository.
@@ -183,6 +260,7 @@ impl<'a> Client<'a> {
         if let Some(etag) = etag {
             request = request.header("If-None-Match", etag);
         }
+        self.may_ask()?;
         self.cost.rest_calls += 1;
         let response = request.call().map_err(|error| transport(url, &error))?;
         let interval = header(&response, "x-poll-interval").and_then(|value| value.parse().ok());
@@ -210,7 +288,7 @@ impl<'a> Client<'a> {
                 "the next page of {url} is on another server"
             )));
         }
-        match read_json(url, status, response)? {
+        match self.read(url, status, response)? {
             Value::Array(items) => Ok(Page::Modified { items, etag, next }),
             _ => Err(Error::Response(format!("{url} did not return a list"))),
         }
@@ -243,7 +321,7 @@ impl<'a> Client<'a> {
             _ => {}
         }
         let etag = header(&response, "etag");
-        let issue = match read_json(&url, status, response) {
+        let issue = match self.read(&url, status, response) {
             // A spent quota is a failure of the refresh, not a missing permission.
             Err(error @ Error::Http { status: 403, .. }) if !error.is_outage() => {
                 return Ok(None);
@@ -327,6 +405,7 @@ impl<'a> Client<'a> {
     fn graphql_answer(&mut self, query: &str, variables: &Value) -> Result<(Value, Vec<Value>)> {
         let url = self.api.graphql.clone();
         let request = json!({ "query": query, "variables": variables }).to_string();
+        self.may_ask()?;
         let response = self
             .agent
             .post(&url)
@@ -335,7 +414,7 @@ impl<'a> Client<'a> {
             .send(request)
             .map_err(|error| transport(&url, &error))?;
         let status = response.status().as_u16();
-        let mut answer = read_json(&url, status, response)?;
+        let mut answer = self.read(&url, status, response)?;
         let data = answer["data"].take();
         let errors = match answer["errors"].take() {
             Value::Array(errors) => errors,
@@ -352,10 +431,7 @@ impl<'a> Client<'a> {
             .filter_map(|error| error["message"].as_str())
             .collect();
         let message = messages.join("; ");
-        if errors
-            .iter()
-            .any(|error| error["type"] == "RATE_LIMITED" || error["type"] == "RATE_LIMIT")
-        {
+        if errors.iter().any(is_rate_limit) {
             return Error::Http {
                 status: 429,
                 url: self.api.graphql.clone(),
@@ -841,6 +917,19 @@ fn project_item(node: &Value) -> Option<ProjectItem> {
         number: project["number"].as_u64()?,
         status: text(&node["fieldValueByName"], "name"),
     })
+}
+
+fn is_rate_limit(error: &Value) -> bool {
+    error["type"] == "RATE_LIMITED" || error["type"] == "RATE_LIMIT"
+}
+
+/// The time the headers of an answer name, when it is a rate-limit answer.
+fn wait_of(response: &ureq::http::Response<ureq::Body>) -> Wait {
+    Wait::named(
+        header(response, "retry-after").as_deref(),
+        header(response, "x-ratelimit-remaining").as_deref(),
+        header(response, "x-ratelimit-reset").as_deref(),
+    )
 }
 
 /// Whether a GraphQL error refuses `projectItems` as a whole, not one item: a

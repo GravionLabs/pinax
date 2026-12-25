@@ -369,6 +369,25 @@ fn missing_names_a_failed_repository_leaves_no_store_and_goes_on() -> TestResult
 }
 
 #[test]
+fn missing_during_the_wait_of_a_rate_limit_fails_without_a_request() -> TestResult {
+    let fixture = with_a_copy()?;
+    log_calls(&fixture, DAY, &[("o/a", 5)])?;
+    fs::write(fixture.root.join("broken"), "r 429\n")?;
+    let refused = run(&fixture, &["refresh", "--repo", "o/r"])?;
+    assert_eq!(refused.status.code(), Some(1));
+    let requests = fixture.requests();
+
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("rate limit: no request before "), "{error}");
+    assert_eq!(fixture.requests(), requests);
+    assert!(!has_store(&fixture, "o/a"));
+    Ok(())
+}
+
+#[test]
 fn missing_without_a_repository_over_the_limit_says_so_and_asks_nothing() -> TestResult {
     let fixture = Fixture::new()?;
     for calls in [0, 4] {

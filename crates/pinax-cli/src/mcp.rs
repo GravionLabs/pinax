@@ -95,7 +95,7 @@ const TOOLS: [Tool; 10] = [
     },
     Tool {
         name: "status",
-        description: "Store path, age, last full resync and last quota cost",
+        description: "Store path, age, last full resync, last quota cost and rate-limit wait",
         arguments: &[],
         schema: include_str!("../../../schema/status.schema.json"),
         other: None,
@@ -393,7 +393,7 @@ impl Server {
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(full)),
             "status" => arguments_of(arguments).and_then(|NoArguments {}| {
-                let (status, _) = status_of(Some(&self.repository))?;
+                let (status, _) = status_of(Some(&self.repository), self.account.as_deref())?;
                 let mut answer = value(&status)?;
                 answer["as_of"] = json!(status.last_refresh);
                 Ok(answer)

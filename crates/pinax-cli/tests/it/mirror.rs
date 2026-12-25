@@ -1897,6 +1897,7 @@ fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
             "last_full_resync": null,
             "last_cost": null,
             "project_scope_missing": false,
+            "rate_limited_until": null,
         })
     );
     assert!(text.contains("never"), "{text}");
@@ -2044,5 +2045,51 @@ fn a_store_that_cannot_be_removed_is_one_line_and_the_same_exit_code() -> TestRe
         "{error}"
     );
     assert_eq!(error.lines().count(), 1, "{error}");
+    Ok(())
+}
+
+#[test]
+fn during_the_wait_of_a_rate_limit_nothing_asks_github() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let status = fixture.json("status", &["status"])?;
+    assert_eq!(status["rate_limited_until"], Value::Null);
+    fs::write(fixture.root.join("broken"), "r 429 retry-after: 120\n")?;
+    stale_json(
+        &aged(&fixture, &["ready", "--json"])?,
+        "ready",
+        "answered 429",
+    )?;
+    // GitHub would answer again.
+    fs::remove_file(fixture.root.join("broken"))?;
+    let requests = fixture.requests();
+
+    let status = fixture.json("status", &["status"])?;
+    let until = status["rate_limited_until"].as_str().ok_or("no time")?;
+    let text = fixture.text(&["status", "--repo", "o/r"])?;
+    assert!(
+        text.contains(&format!("rate limit: no refresh before {until}\n")),
+        "{text}"
+    );
+    // Also of a repository without a copy.
+    let other = fixture.text(&["status", "--repo", "o/other"])?;
+    assert!(other.contains(until), "{other}");
+
+    let reason = format!("rate limit: no request before {until}");
+    stale_json(&aged(&fixture, &["ready", "--json"])?, "ready", &reason)?;
+    for args in [
+        &["refresh", "--repo", "o/r"][..],
+        &["refresh", "--full", "--repo", "o/r"],
+        &["list", "--repo", "o/other"],
+        &["refresh", "--repo", "o/other"],
+    ] {
+        let out = fixture.pinax(args)?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+        assert!(said.contains(&reason), "{args:?}: {said}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert!(!fixture.root.join("pinax/github.com/o/other").exists());
+    assert_eq!(fixture.requests(), requests);
     Ok(())
 }

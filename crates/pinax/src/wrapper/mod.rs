@@ -372,7 +372,7 @@ fn kind(file: &Path) -> Kind {
     }
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
