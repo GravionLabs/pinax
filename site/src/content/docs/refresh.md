@@ -121,6 +121,17 @@ Until it runs, deleted and transferred issues, deleted comments and renamed labe
 
 The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
 
+## What a failed refresh leaves
+
+The issues, comments, watermarks and stale marks stay as they are. Beside `store.db`, the file `last-failure.json` gets the time and the reason, readable by its owner only; [`pinax status`](/commands#refresh-and-status) shows both. The reason is one line of at most 500 characters, without the token and without the parameters of a URL. A successful refresh removes the file.
+
+Nothing is recorded:
+
+- when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer) or [the pause after an outage](#after-a-failed-connection), without a token or with a configuration that cannot be read,
+- when the first refresh of a repository fails, which leaves no file and no directory.
+
+A file that cannot be written changes neither the error nor the exit code of the refresh. A program that embeds an older pinax refreshes without removing the file, so a failure older than the last refresh can still show.
+
 ## Blockers in other repositories
 
 A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.

@@ -154,6 +154,7 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `no-store:<owner>/<repo>` | the repository has no copy (a store that was never refreshed is none); [`pinax refresh --missing`](/commands#create-the-missing-copies) creates those asked for often |
 | `field:<name>` | the first field that neither the copy nor the live read of the command serves ([pull request](#pull-request-read-live), [comments](#issue-comments-read-live)); when each field is served by one of the two but no single read answers the call, the first field the copy does not hold. A `pr list`, a `pr view` of a branch or without a number is never read live, so its reason is the first field the copy does not hold |
 | `flag:<name>` | this flag, or its value, is not supported, the first such one, and the call was not read live |
+| `search:<names>` | that first flag is `--search` or `-S` of an `issue list` or `pr list`; the names say what was [searched by](#searches) |
 | `missing` | the issue or pull request is not in the copy |
 | `detail` | the copy lacks a detail `gh` prints |
 | `refresh:<owner>/<repo>` | the refresh of the copy failed; [`pinax report`](/report#reads-not-answered-from-the-mirror) names these repositories |
@@ -161,7 +162,16 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `read` | the read of the issue failed |
 | `other` | anything else |
 
-A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged. Every other call has 10 columns.
+A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged, of a search only the names of its qualifiers (see [Searches](#searches)). Every other call has 10 columns.
+
+### Searches
+
+The names of a `search:<names>` reason are those of the qualifiers of the search, in the order of their first use, each once, joined by `+`: `gh issue list --search 'label:bug -label:wontfix crash'` is `search:label+-label+text`.
+
+- A word without a qualifier, a quoted phrase too, counts as `text`; a qualifier with `-` before it keeps the `-`.
+- Only these names are logged: `is`, `state`, `label`, `milestone`, `assignee`, `author`, `no`, `sort`, `in`, `type`, `linked`, `created`, `updated`, `closed`, `involves`, `mentions`, `repo`, `org`, `user`, `project`, `reason`, `draft`, `review`, `head` and `base`. Any other qualifier counts as `other`. No value is logged.
+- A quoted value with spaces, such as `label:"good first issue"`, belongs to its qualifier. An empty search is `search:`.
+- Of a repeated `--search` the last counts, as for `gh`.
 
 A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns.
 
