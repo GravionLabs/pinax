@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::report::is_time;
 use crate::store::{Mirror, ProjectScope, Result, state_directory, store_path};
 use crate::sync::{Environment, last_failure, rfc3339, rfc3339_of, waiting};
 
@@ -46,6 +47,40 @@ pub struct LoggedCost {
     pub time: String,
     pub rest_calls: u64,
     pub graphql_points: u64,
+    /// The REST resource `core` as GitHub counted it; `None` without an answer
+    /// that stated it, and for a line of an older pinax.
+    pub core: Option<LoggedCount>,
+    /// The GraphQL resource, likewise.
+    pub graphql: Option<LoggedCount>,
+}
+
+/// One quota of a token in the cost log, as GitHub stated it: see
+/// [`Count`](crate::sync::Count).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoggedCount {
+    pub limit: u64,
+    pub used: u64,
+    pub remaining: u64,
+    /// As RFC 3339: when the window ends.
+    pub reset: String,
+}
+
+impl LoggedCount {
+    /// The four columns of one count, `None` when all are empty, and an error
+    /// when they are not a count.
+    pub(crate) fn parse(columns: &[&str]) -> std::result::Result<Option<Self>, ()> {
+        let number = |column: &str| column.parse().map_err(|_| ());
+        match *columns {
+            ["", "", "", ""] => Ok(None),
+            [limit, used, remaining, reset] if is_time(reset) => Ok(Some(Self {
+                limit: number(limit)?,
+                used: number(used)?,
+                remaining: number(remaining)?,
+                reset: reset.to_owned(),
+            })),
+            _ => Err(()),
+        }
+    }
 }
 
 impl Status {
@@ -147,14 +182,20 @@ fn last_cost(directory: &Path, repository: &str) -> io::Result<Option<LoggedCost
 }
 
 fn parse(line: &str, repository: &str) -> Option<LoggedCost> {
-    let mut values = line.split('\t');
-    let time = values.next()?;
-    if values.next()? != repository {
+    let values: Vec<&str> = line.split('\t').collect();
+    let [time, of, rest_calls, graphql_points, ref more @ ..] = *values.as_slice() else {
+        return None;
+    };
+    if of != repository {
         return None;
     }
+    // After the free requests, the routes and the kind of the token.
+    let count = |columns| LoggedCount::parse(more.get(columns)?).ok()?;
     Some(LoggedCost {
         time: time.to_owned(),
-        rest_calls: values.next()?.parse().ok()?,
-        graphql_points: values.next()?.parse().ok()?,
+        rest_calls: rest_calls.parse().ok()?,
+        graphql_points: graphql_points.parse().ok()?,
+        core: count(3..7),
+        graphql: count(7..11),
     })
 }

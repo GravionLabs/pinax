@@ -314,6 +314,39 @@ fn refresh_and_status_report_the_store_and_the_cost() -> TestResult {
 }
 
 #[test]
+fn status_shows_what_github_left_of_each_quota_at_the_last_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let status = || fixture.text(&["status", "--repo", "o/r"]);
+    assert!(!status()?.contains("quota left"), "no count stated");
+    // Newer than every line of this run.
+    let log = fixture.root.join("pinax/refresh/2999-01-01.tsv");
+    let line = "2999-01-01T00:00:00Z\tgithub.com/o/r\t4\t1\t4\t-\tlogin\t5000\t345\t4655\t\
+                2999-01-01T01:00:00Z\t5000\t64\t4936\t2999-01-01T01:00:00Z\n";
+    fs::write(&log, line)?;
+
+    let text = status()?;
+    let left = "quota left: core 4655 of 5000, graphql 4936 of 5000 at 2999-01-01T00:00:00Z";
+    assert!(text.contains(left), "{text}");
+
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(
+        json["last_cost"]["core"],
+        serde_json::json!({"limit": 5000, "used": 345, "remaining": 4655,
+                           "reset": "2999-01-01T01:00:00Z"})
+    );
+
+    // A refresh without a GraphQL answer states `core` alone.
+    let line = "2999-01-01T00:00:00Z\tgithub.com/o/r\t4\t0\t4\t-\tlogin\t5000\t346\t4654\t\
+                2999-01-01T01:00:00Z\t\t\t\t\n";
+    fs::write(&log, line)?;
+    let text = status()?;
+    let left = "quota left: core 4654 of 5000 at 2999-01-01T00:00:00Z";
+    assert!(text.contains(left), "{text}");
+    Ok(())
+}
+
+#[test]
 fn status_says_that_a_full_resync_is_deferred_a_day_after_the_last_one() -> TestResult {
     let fixture = Fixture::new()?;
     let status = || fixture.text(&["status", "--repo", "o/r"]);

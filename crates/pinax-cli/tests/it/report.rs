@@ -560,6 +560,60 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     Ok(())
 }
 
+/// Refreshes of two kinds of token in two windows of `core`, one of an older
+/// pinax and one whose counts cannot be read.
+const COUNTED: &str = "\
+2026-12-19T07:00:00Z\tgithub.com/o/r\t4\t0\t4\t-\tlogin-env\t5000\t100\t4900\t2026-12-19T07:50:00Z\t5000\t10\t4990\t2026-12-19T07:55:00Z
+2026-12-19T07:01:00Z\tgithub.com/o/r\t4\t1\t0\tissues:4\tlogin-env\t5000\t140\t4860\t2026-12-19T07:50:00Z\t\t\t\t
+2026-12-19T08:00:00Z\tgithub.com/o/r\t4\t0\t4\t-\tlogin-env\t5000\t30\t4970\t2026-12-19T08:50:00Z\t\t\t\t
+2026-12-19T08:01:00Z\tgithub.com/o/s\t4\t0\t4\t-\tapp\t15000\t7\t14993\t2026-12-19T08:10:00Z\t\t\t\t
+2026-12-19T08:02:00Z\tgithub.com/o/r\t3\t0\t3\t-
+2026-12-19T08:03:00Z\tgithub.com/o/r\t9\t9\t0\t-\tlogin\t5000\tmany\t1\t2026-12-19T09:00:00Z\t\t\t\t
+";
+
+#[test]
+fn shows_the_fullest_window_of_github_per_token_and_resource() -> TestResult {
+    let state = State::new("counted")?;
+    fs::write(state.refreshes(DAY), COUNTED)?;
+
+    let text = state.text(DAY)?;
+    let fullest = "counted by GitHub: core 7 of 15000 used (token app, reset 2026-12-19T08:10:00Z)
+counted by GitHub: core 140 of 5000 used (token login-env, reset 2026-12-19T07:50:00Z)
+counted by GitHub: graphql 10 of 5000 used (token login-env, reset 2026-12-19T07:55:00Z)
+";
+    assert!(
+        text.starts_with(&format!("{DAY} (UTC): no calls logged\n{fullest}")),
+        "{text}"
+    );
+    assert_eq!(text.matches("counted by GitHub").count(), 3, "{text}");
+    assert!(text.contains("\nmirror refreshes: 5, "), "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    let window = |token: &str, resource: &str, reset: &str, used: u64, limit: u64| {
+        json!({"token": token, "resource": resource, "reset": format!("2026-12-19T{reset}Z"),
+               "used": used, "limit": limit})
+    };
+    assert_eq!(
+        report["windows"],
+        json!([
+            window("app", "core", "08:10:00", 7, 15000),
+            window("login-env", "core", "07:50:00", 140, 5000),
+            window("login-env", "core", "08:50:00", 30, 5000),
+            window("login-env", "graphql", "07:55:00", 10, 5000),
+        ])
+    );
+
+    // With calls the lines stand under the estimate.
+    fs::write(state.calls(DAY), call_log())?;
+    let text = state.text(DAY)?;
+    let under = format!("search 0\n{fullest}saved: 1 calls");
+    assert!(text.contains(&under), "{text}");
+    assert_eq!(text.matches("counted by GitHub").count(), 3, "{text}");
+    Ok(())
+}
+
 #[test]
 fn says_so_for_a_day_without_a_log() -> TestResult {
     let state = State::new("empty")?;

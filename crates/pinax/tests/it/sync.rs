@@ -13,8 +13,8 @@ use std::{env, fs, process, thread};
 
 use pinax::sync::{Api, Environment, Token};
 use pinax::{
-    Actor, Comment, Cost, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo, Mirror,
-    Outcome, ProjectItem, PullRequest, PullRequestState, PullRequestStateFilter,
+    Actor, Comment, Cost, Count, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo,
+    Mirror, Outcome, ProjectItem, PullRequest, PullRequestState, PullRequestStateFilter,
     PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
 };
 use serde_json::{Value, json};
@@ -192,6 +192,11 @@ struct Data {
     slow: Option<(&'static str, Duration)>,
     /// The answer to `GET /rate_limit`; `404` without one.
     rate_limit: Option<Value>,
+    /// Every answer states its quota: used counts the requests of its method
+    /// so far, those of GraphQL from 100 on.
+    counted: bool,
+    /// Further header lines of every answer.
+    headers: String,
 }
 
 /// A refusal: of the requests with `path` in their path or body, with this status, these
@@ -440,6 +445,17 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let Some(interval) = list.and_then(|list| data.poll_intervals.get(list)) {
         extra = format!("{extra}X-Poll-Interval: {interval}\r\n");
     }
+    if data.counted {
+        let (resource, before) = if method == "POST" {
+            ("graphql", 100)
+        } else {
+            ("core", 0)
+        };
+        let same = data.requests.iter().filter(|past| past.method == method);
+        let used = before + 1 + same.count() as u64;
+        extra = format!("{extra}{}", quota_headers(resource, used));
+    }
+    extra.push_str(&data.headers);
     let slow_request = data
         .slow_request
         .filter(|slow| path.contains(slow.0) || body.contains(slow.0));
@@ -468,6 +484,20 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
 }
+
+/// The window ends 2026-12-23T04:26:40Z.
+fn quota_headers(resource: &str, used: u64) -> String {
+    format!(
+        "x-ratelimit-resource: {resource}\r\nx-ratelimit-limit: 5000\r\n\
+         x-ratelimit-used: {used}\r\nx-ratelimit-remaining: {}\r\n\
+         x-ratelimit-reset: 1798000000\r\n",
+        5000 - used
+    )
+}
+
+/// The last columns of a line of the refresh log whose answers stated no quota,
+/// with the token of `GH_TOKEN`.
+const UNCOUNTED: &str = "\tlogin-env\t\t\t\t\t\t\t\t";
 
 /// The status, body and further header lines of the answer to a request.
 fn route(
@@ -1473,12 +1503,13 @@ fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
         Cost {
             rest_calls: 4,
             rest_not_modified: 4,
-            graphql_points: 0
+            graphql_points: 0,
+            ..Cost::default()
         }
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with("\tgithub.com/o/r\t4\t0\t4\t-\n"),
+        log.ends_with(&format!("\tgithub.com/o/r\t4\t0\t4\t-{UNCOUNTED}\n")),
         "unexpected log: {log}"
     );
     Ok(())
@@ -1514,12 +1545,13 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         Cost {
             rest_calls: 4,
             rest_not_modified: 3,
-            graphql_points: 1
+            graphql_points: 1,
+            ..Cost::default()
         }
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with("\tgithub.com/o/r\t4\t1\t3\tissues:1\n"),
+        log.ends_with(&format!("\tgithub.com/o/r\t4\t1\t3\tissues:1{UNCOUNTED}\n")),
         "unexpected log: {log}"
     );
     let mirror = fixture.mirror()?;
@@ -1534,6 +1566,110 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         mirror.sync_state()?.since.as_deref(),
         Some("2026-12-01T00:00:03Z")
     );
+    Ok(())
+}
+
+#[test]
+fn the_counts_of_the_last_answers_follow_the_other_columns_of_the_log() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.counted = true;
+        if let Some(issue) = data.issues.get_mut(&1) {
+            issue.body = "new".to_owned();
+            issue.updated_at = "2026-12-10T00:00:01Z".to_owned();
+        }
+    }
+
+    let refresh = fixture.refresh()?;
+
+    // Four lists, whichever is answered last, then the query of the issue and
+    // that of its further labels.
+    let count = |used, remaining| {
+        Some(Count {
+            limit: 5000,
+            used,
+            remaining,
+            reset: 1_798_000_000,
+        })
+    };
+    assert_eq!(refresh.cost.core, count(4, 4996));
+    assert_eq!(refresh.cost.graphql, count(102, 4898));
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    let columns = "\tissues:1\tlogin-env\t5000\t4\t4996\t2026-12-23T04:26:40Z\
+                   \t5000\t102\t4898\t2026-12-23T04:26:40Z\n";
+    assert!(log.ends_with(columns), "{log}");
+    let cost = fixture.mirror()?.status()?.last_cost.ok_or("no cost")?;
+    assert_eq!(cost.core.map(|core| core.remaining), Some(4996));
+    assert_eq!(cost.graphql.map(|graphql| graphql.remaining), Some(4898));
+    Ok(())
+}
+
+#[test]
+fn a_refused_refresh_logs_the_count_of_the_refusal() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/issues/events",
+        403,
+        &quota_headers("core", 5000),
+        "API rate limit exceeded for user ID 1",
+    )];
+
+    assert!(fixture.refresh().is_err());
+
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    let columns = "\tlogin-env\t5000\t5000\t0\t2026-12-23T04:26:40Z\t\t\t\t\n";
+    assert!(log.ends_with(columns), "{log}");
+    Ok(())
+}
+
+#[test]
+fn headers_that_state_no_whole_count_leave_the_columns_empty() -> TestResult {
+    let without_used = "x-ratelimit-resource: core\r\nx-ratelimit-limit: 5000\r\n\
+                        x-ratelimit-remaining: 4999\r\nx-ratelimit-reset: 1798000000\r\n";
+    // After the year 9999, no time of a log.
+    let far = quota_headers("core", 1).replace("1798000000", "300000000000");
+    for headers in [
+        without_used.to_owned(),
+        far,
+        quota_headers("search", 1),
+        quota_headers("core", 1).replace("limit: 5000", "limit: many"),
+    ] {
+        let fixture = Fixture::synced()?;
+        fixture.server.data().headers.clone_from(&headers);
+
+        let refresh = fixture.refresh()?;
+
+        assert_eq!((refresh.cost.core, refresh.cost.graphql), (None, None));
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        assert!(log.ends_with(&format!("{UNCOUNTED}\n")), "{headers}: {log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_log_names_the_kind_of_the_token_and_never_the_token() -> TestResult {
+    for (variable, token, kind) in [
+        (Some("GH_TOKEN"), "ghs_installation", "app"),
+        (Some("GITHUB_TOKEN"), "ghp_personal", "login-env"),
+        (None, "gho_of_gh", "login"),
+    ] {
+        let root = TempDir::new()?;
+        let server = FakeGitHub::start(token)?;
+        server.data().issues.insert(1, fake_issue(1));
+        let environment = FakeEnvironment::new(&root.0, &[("github.com", &server)]);
+        let environment = match variable {
+            Some(variable) => environment.set(variable, token),
+            None => environment.account("github.com", None, token),
+        };
+        let mut mirror = Mirror::open_in(&root.0, "github.com", "o", "r")?;
+
+        mirror.refresh_in(&environment, &RefreshOptions::default())?;
+
+        let log = fs::read_to_string(root.0.join("refresh/2026-12-20.tsv"))?;
+        assert_eq!(log.split('\t').nth(6), Some(kind), "{log}");
+        assert!(!log.contains(token), "{log}");
+    }
     Ok(())
 }
 
@@ -1553,6 +1689,8 @@ fn status_reads_the_last_cost_from_a_line_with_four_five_and_six_columns() -> Te
         let cost = mirror.status()?.last_cost.ok_or("no cost")?;
 
         assert_eq!((cost.rest_calls, cost.graphql_points), (rest_calls, 1));
+        // A line of an older pinax has no counts of GitHub.
+        assert_eq!((cost.core, cost.graphql), (None, None));
     }
     Ok(())
 }
@@ -1947,8 +2085,8 @@ fn one_list_that_fails_leaves_the_copy_and_logs_all_four_requests() -> TestResul
         assert_eq!(copy()?, before, "{broken}");
         assert_eq!(fixture.server.take_requests().len(), 4, "{broken}");
         let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-        let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1\n";
-        assert!(log.ends_with(columns), "{log}");
+        let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1";
+        assert!(log.ends_with(&format!("{columns}{UNCOUNTED}\n")), "{log}");
         // The watermarks of the events and the comments did not move either.
         fixture.server.data().broken.clear();
         fixture.refresh()?;
@@ -2078,8 +2216,10 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     // three further pages of labels and one page of pull requests.
     assert_eq!(
         log,
-        "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\tevents:1,comments:1,milestones:1\n\
-         2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\tissues:1,comments:1\n"
+        format!(
+            "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\tevents:1,comments:1,milestones:1{UNCOUNTED}\n\
+             2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\tissues:1,comments:1{UNCOUNTED}\n"
+        )
     );
     Ok(())
 }
@@ -2171,8 +2311,8 @@ fn a_request_without_an_answer_counts_as_charged() -> TestResult {
     assert!(fixture.refresh().is_err());
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1\n";
-    assert!(log.ends_with(columns), "{log}");
+    let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1";
+    assert!(log.ends_with(&format!("{columns}{UNCOUNTED}\n")), "{log}");
     Ok(())
 }
 
@@ -2719,7 +2859,7 @@ fn a_young_copy_with_marked_numbers_reads_those_alone() -> TestResult {
     );
     assert_eq!(refresh.cost.rest_calls, 0);
     let line = format!(
-        "\tgithub.com/o/r\t0\t{}\t0\t-\n",
+        "\tgithub.com/o/r\t0\t{}\t0\t-{UNCOUNTED}\n",
         refresh.cost.graphql_points
     );
     let log = refresh_log(&fixture)?;
@@ -2871,7 +3011,8 @@ fn a_refused_marked_read_keeps_the_mark_starts_the_wait_and_is_logged() -> TestR
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
     let log = refresh_log(&fixture)?;
     assert_eq!(log.lines().count(), lines + 1, "{log}");
-    assert!(log.ends_with("\tgithub.com/o/r\t0\t0\t0\t-\n"), "{log}");
+    let line = format!("\tgithub.com/o/r\t0\t0\t0\t-{UNCOUNTED}\n");
+    assert!(log.ends_with(&line), "{log}");
     fixture.server.take_requests();
     assert!(young_refresh(&fixture).is_err());
     assert!(fixture.server.take_requests().is_empty());
@@ -3888,7 +4029,9 @@ fn after_a_failed_blocker_read_no_further_one_starts_and_the_first_is_reported()
     // Four lists and four blockers, and the two queries of the issue.
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with("\tgithub.com/o/r\t8\t2\t2\tissues:1,events:1,blockers:4\n"),
+        log.ends_with(&format!(
+            "\tgithub.com/o/r\t8\t2\t2\tissues:1,events:1,blockers:4{UNCOUNTED}\n"
+        )),
         "{log}"
     );
     Ok(())

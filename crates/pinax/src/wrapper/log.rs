@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::state_home;
-use crate::sync::rfc3339;
+use crate::sync::{LOGIN, rfc3339, variable_kind};
 
 const RETENTION: Duration = Duration::from_hours(14 * 24);
 /// The most bytes of a query file that are read for its name.
@@ -33,9 +33,8 @@ pub(super) fn line(args: &[OsString]) -> String {
     let (method, call) = method_and_call(&args);
     let variable = |name: &str| env::var_os(name).filter(|value| !value.is_empty());
     let token = match variable("GH_TOKEN").or_else(|| variable("GITHUB_TOKEN")) {
-        None => "login",
-        Some(token) if token.to_string_lossy().starts_with("ghs_") => "app",
-        Some(_) => "login-env",
+        None => LOGIN,
+        Some(token) => variable_kind(&token.to_string_lossy()),
     };
     let agent = if variable("CLAUDECODE").is_some() {
         "claude"
