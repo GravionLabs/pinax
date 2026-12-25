@@ -458,18 +458,21 @@ impl Mirror {
                 reason: format!("outage: no attempt before {}", rfc3339_of(until)),
             });
         }
+        let alone = self.reads_marked_alone(options, &stale, now)?;
         let mut client = Client::new(api, token.clone(), &owner, &repo, project_status);
-        let fetched =
+        let fetched = if alone {
+            self.fetch_marked(&mut client, stale)
+        } else {
             self.fetch(&mut client, options.full, stale, now)
-                .and_then(|(outcome, mut update)| {
-                    update.blockers = self.read_blockers(&mut client, &update)?;
-                    if update.replace_all {
-                        let etags = &mut update.state.etags;
-                        update.milestones =
-                            read_milestones(&mut client, &BTreeMap::new(), 0, etags)?;
-                    }
-                    Ok((outcome, update))
-                });
+        };
+        let fetched = fetched.and_then(|(outcome, mut update)| {
+            update.blockers = self.read_blockers(&mut client, &update)?;
+            if update.replace_all {
+                let etags = &mut update.state.etags;
+                update.milestones = read_milestones(&mut client, &BTreeMap::new(), 0, etags)?;
+            }
+            Ok((outcome, update))
+        });
         // A record that cannot be written changes nothing else.
         let waits = client.waits();
         let answered = environment.now();
@@ -481,11 +484,19 @@ impl Mirror {
             let _ = pause.failed(answered);
         }
         // A failed refresh used quota too; its own error matters more.
-        let logged = self.log_cost(client.cost, client.charged, now);
+        // A refused query costs no points, and the lists that would have were
+        // not asked.
+        let logged = if client.cost == Cost::default() && !(alone && client.sent) {
+            Ok(())
+        } else {
+            self.log_cost(client.cost, client.charged, now)
+        };
         let applied = fetched.and_then(|(outcome, mut update)| {
             logged.map_err(Error::Log)?;
-            update.refresh.last_refresh = Some(unix_seconds(now));
-            update.refresh.poll_interval = client.poll_interval;
+            if update.lists {
+                update.refresh.last_refresh = Some(unix_seconds(now));
+                update.refresh.poll_interval = client.poll_interval;
+            }
             if !project_status {
                 update.refresh.project_scope = ProjectScope::Present;
             } else if let Some(missing) = client.project_scope_missing {
@@ -554,6 +565,88 @@ impl Mirror {
         Ok(due.then_some(stale))
     }
 
+    /// Whether a refresh at `now` reads the marked numbers alone: the marks
+    /// are all that makes it due, and they name numbers. A copy that is young
+    /// got its lists short enough ago.
+    fn reads_marked_alone(
+        &self,
+        options: &RefreshOptions,
+        marks: &Stale,
+        now: SystemTime,
+    ) -> Result<bool> {
+        if options.force || options.full || marks.all {
+            return Ok(false);
+        }
+        let last = self.sync_state()?.last_full_resync;
+        Ok(is_recent(&self.refresh_state()?, now, options.min_age)
+            && !is_full_resync_due(last.as_deref(), now))
+    }
+
+    /// Reads the marked issues and pull requests without the lists, so that the
+    /// next refresh of those asks for every change since the last one that did;
+    /// writes nothing.
+    fn fetch_marked(&self, client: &mut Client<'_>, marks: Stale) -> Result<(Outcome, Update)> {
+        let mut changed = Changed::default();
+        self.add_marked(&marks, &mut changed)?;
+        let (issues, pull_requests) = self.read_with_closed(client, &changed, &marks)?;
+        let update = Update {
+            issues,
+            comments: Vec::new(),
+            pull_requests,
+            milestones: None,
+            repository: None,
+            blockers: BTreeMap::new(),
+            replace_all: false,
+            lists: false,
+            state: self.sync_state()?,
+            refresh: self.refresh_state()?,
+            stale: marks,
+        };
+        Ok((Outcome::Incremental, update))
+    }
+
+    /// Adds the marked numbers as what the store knows them to be; one it does
+    /// not know may be a new issue or a new pull request.
+    fn add_marked(&self, marks: &Stale, changed: &mut Changed) -> Result<()> {
+        for &number in &marks.numbers {
+            let pull_request = self.pull_request_updated_at(number)?.is_some();
+            if !pull_request {
+                changed.issues.insert(number);
+            }
+            if pull_request || self.updated_at(number)?.is_none() {
+                changed.pull_requests.insert(number);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the `changed` issues and pull requests, and the issues that a
+    /// marked pull request that is merged closes: the merge of one the store
+    /// did not have marks its number alone, the issues it closed are known just
+    /// now, and an event may not name them yet.
+    fn read_with_closed(
+        &self,
+        client: &mut Client<'_>,
+        changed: &Changed,
+        marks: &Stale,
+    ) -> Result<(Vec<Issue>, Vec<PullRequest>)> {
+        let (mut issues, pull_requests) = read_listed(client, changed)?;
+        let (_, _, repo) = self.names();
+        let closed: BTreeSet<u64> = pull_requests
+            .iter()
+            .filter(|pull| {
+                pull.state == PullRequestState::Merged && marks.numbers.contains(&pull.number)
+            })
+            .flat_map(|pull| &pull.closes)
+            .filter(|issue| {
+                issue.repo.eq_ignore_ascii_case(repo) && !changed.issues.contains(&issue.number)
+            })
+            .map(|issue| issue.number)
+            .collect();
+        issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
+        Ok((issues, pull_requests))
+    }
+
     /// Reads what changed; writes nothing.
     fn fetch(
         &self,
@@ -592,34 +685,9 @@ impl Mirror {
 
         let mut changed = lists.events.changed;
         self.add_differing(&lists.issues.items, &mut changed)?;
-        // A marked number is read even when neither request names it. One the
-        // store does not know may be a new issue or a new pull request.
-        for &number in &marks.numbers {
-            let pull_request = self.pull_request_updated_at(number)?.is_some();
-            if !pull_request {
-                changed.issues.insert(number);
-            }
-            if pull_request || self.updated_at(number)?.is_none() {
-                changed.pull_requests.insert(number);
-            }
-        }
-        let (mut issues, pull_requests) = read_listed(client, &changed)?;
-        // The merge of a pull request the store did not have marks its number
-        // alone: the issues it closed are known just now, and an event may not
-        // name them yet.
-        let (_, _, repo) = self.names();
-        let closed: BTreeSet<u64> = pull_requests
-            .iter()
-            .filter(|pull| {
-                pull.state == PullRequestState::Merged && marks.numbers.contains(&pull.number)
-            })
-            .flat_map(|pull| &pull.closes)
-            .filter(|issue| {
-                issue.repo.eq_ignore_ascii_case(repo) && !changed.issues.contains(&issue.number)
-            })
-            .map(|issue| issue.number)
-            .collect();
-        issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
+        // A marked number is read even when neither request names it.
+        self.add_marked(&marks, &mut changed)?;
+        let (issues, pull_requests) = self.read_with_closed(client, &changed, &marks)?;
         let mut etags = lists.event_etags;
         etags.extend(lists.other_etags);
         // GraphQL may answer with an older state than the list had, or not
@@ -644,6 +712,7 @@ impl Mirror {
             repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
+            lists: true,
             state: SyncState {
                 since: lists.issues.since,
                 etags,
@@ -682,14 +751,29 @@ impl Mirror {
         let repo = self.names().2;
         wanted.retain(|blocker| blocker.repo != repo);
         let mut stored = self.blocker_states()?;
+        // A read of marked numbers asks for the blockers of the issues it read;
+        // the others keep their state until the next refresh of the lists.
+        let of_read: BTreeSet<&IssueRef> = update
+            .issues
+            .iter()
+            .filter(|issue| issue.state == State::Open)
+            .flat_map(|issue| &issue.blocked_by)
+            .collect();
+        let mut kept = BTreeMap::new();
         let wanted = wanted
             .into_iter()
-            .map(|blocker| {
+            .filter_map(|blocker| {
                 let previous = stored.remove(&blocker);
-                (blocker, previous)
+                if update.lists || of_read.contains(&blocker) {
+                    return Some((blocker, previous));
+                }
+                kept.extend(previous.map(|state| (blocker, state)));
+                None
             })
             .collect();
-        read_blocker_states(client, wanted)
+        let mut states = read_blocker_states(client, wanted)?;
+        states.extend(kept);
+        Ok(states)
     }
 
     /// Adds the listed issues and pull requests that differ from their copy.
@@ -720,9 +804,6 @@ impl Mirror {
     }
 
     fn log_cost(&self, cost: Cost, charged: Charged, now: SystemTime) -> io::Result<()> {
-        if cost == Cost::default() {
-            return Ok(());
-        }
         // New columns come last: the columns before keep their meaning.
         let columns = format!(
             "{}\t{}\t{}\t{}",
@@ -976,6 +1057,7 @@ fn fetch_all(
         repository: all.repository,
         blockers: BTreeMap::new(),
         replace_all: true,
+        lists: true,
         state: SyncState {
             since: all.newest,
             etags,

@@ -198,7 +198,7 @@ The names of a `search:<names>` reason are those of the qualifiers of the search
 
 ## Writes mark the mirror stale
 
-When a call that writes issues or pull requests succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young:
+When a call that writes issues or pull requests succeeds, the wrapper marks them in the local copy, so that the next refresh reads them again although the copy is young (a young copy [reads the marked numbers alone](/refresh#a-young-copy-with-marked-numbers), without comments):
 
 - the writing `gh issue` subcommands: `create`, `edit`, `close`, `reopen`, `comment`, `delete`, `lock`, `unlock`, `pin`, `unpin`, `transfer` (also the destination repository), `develop` (not with `--list`) and `artifact create`, `edit` and `delete`
 - `gh pr merge`: the pull request and the issues it closes, also those of another repository with a copy

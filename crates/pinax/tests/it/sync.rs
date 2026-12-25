@@ -2683,6 +2683,220 @@ fn a_marked_repository_is_read_in_full() -> TestResult {
     Ok(())
 }
 
+/// A refresh at the age of the last one: the copy is young.
+fn young_refresh(fixture: &Fixture) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+    let mut mirror = fixture.mirror()?;
+    Ok(mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?)
+}
+
+fn refresh_log(fixture: &Fixture) -> std::io::Result<String> {
+    fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))
+}
+
+#[test]
+fn a_young_copy_with_marked_numbers_reads_those_alone() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let state = fixture.mirror()?.sync_state()?;
+    let as_of = fixture.mirror()?.status()?.last_refresh;
+    {
+        let mut data = fixture.server.data();
+        data.issues.get_mut(&2).ok_or("no 2")?.title = "[PBI] written".to_owned();
+        let other = data.issues.get_mut(&3).ok_or("no 3")?;
+        other.title = "[PBI] by somebody else".to_owned();
+        other.updated_at = "2026-12-10T00:00:00Z".to_owned();
+        data.events.push((11, 3));
+        data.comments.insert(7, fake_comment(2, 5));
+    }
+    fixture.mirror()?.mark_stale(&[2])?;
+
+    let refresh = young_refresh(&fixture)?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    let requests = fixture.server.take_requests();
+    assert!(
+        requests.iter().all(|request| request.method == "POST"),
+        "{requests:?}"
+    );
+    assert_eq!(refresh.cost.rest_calls, 0);
+    let line = format!(
+        "\tgithub.com/o/r\t0\t{}\t0\t-\n",
+        refresh.cost.graphql_points
+    );
+    let log = refresh_log(&fixture)?;
+    assert!(log.ends_with(&line), "{log}");
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(2)?.ok_or("no 2")?.title, "[PBI] written");
+    assert_eq!(mirror.issue(3)?.ok_or("no 3")?.title, "[PBI] issue 3");
+    assert!(mirror.stale()?.is_empty());
+    assert_eq!(mirror.sync_state()?, state);
+    assert_eq!(mirror.status()?.last_refresh, as_of);
+    // A comment comes with the list of the comments alone.
+    assert_eq!(mirror.comments(2)?, []);
+
+    // The next refresh of the lists sees every change since the last one.
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    let other = mirror.issue(3)?.ok_or("no 3")?;
+    assert_eq!(other.title, "[PBI] by somebody else");
+    assert_eq!(mirror.comments(2)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_young_copy_reads_a_marked_merge_with_the_issues_it_closes() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        let mut pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+        pull_request.state = "MERGED";
+        pull_request.closes = vec![("r".to_owned(), 2)];
+        data.pull_requests.insert(4, pull_request);
+        data.issues.get_mut(&2).ok_or("no 2")?.title = "[PBI] closed by 4".to_owned();
+    }
+    fixture.mirror()?.mark_stale(&[4])?;
+
+    young_refresh(&fixture)?;
+
+    let requests = fixture.server.take_requests();
+    assert!(
+        requests.iter().all(|request| request.method == "POST"),
+        "{requests:?}"
+    );
+    // A number the store does not know is asked for as both.
+    assert_eq!(asked(&requests, 4), (true, true));
+    assert_eq!(asked(&requests, 2), (true, false));
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Merged)]);
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(2)?.ok_or("no 2")?.title, "[PBI] closed by 4");
+    assert!(mirror.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_marked_read_asks_the_blockers_of_what_it_read_and_keeps_the_others() -> TestResult {
+    let fixture = blocked_elsewhere()?;
+    fixture.refresh()?;
+    let before = blockers(&fixture)?;
+    fixture.server.take_requests();
+    if let Some(blocker) = fixture
+        .server
+        .data()
+        .elsewhere
+        .get_mut("stranger/x/issues/8")
+    {
+        *blocker = ("closed", Some("completed"));
+    }
+    let asked_elsewhere = |fixture: &Fixture| -> Vec<String> {
+        let requests = fixture.server.take_requests().into_iter();
+        requests
+            .filter(|request| request.method == "GET" && !request.path.starts_with("/repos/o/r/"))
+            .map(|request| request.path)
+            .collect()
+    };
+
+    // Issue 1 has a blocker of its own: that of issue 2 is not asked for.
+    fixture.mirror()?.mark_stale(&[1])?;
+    young_refresh(&fixture)?;
+
+    assert_eq!(asked_elsewhere(&fixture), ["/repos/o/other/issues/7"]);
+    assert_eq!(blockers(&fixture)?, before);
+
+    fixture.mirror()?.mark_stale(&[2])?;
+    young_refresh(&fixture)?;
+
+    assert_eq!(asked_elsewhere(&fixture), ["/repos/stranger/x/issues/8"]);
+    // The completed blocker of issue 1 kept its state: 1 is not blocked.
+    assert_eq!(blockers(&fixture)?, [(3, "o/other#9".to_owned(), None)]);
+    Ok(())
+}
+
+#[test]
+fn whatever_asks_for_more_than_marked_numbers_reads_the_lists() -> TestResult {
+    let forced = RefreshOptions {
+        force: true,
+        ..RefreshOptions::default()
+    };
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    // The options, a mark of the repository, a full resync that is due.
+    for (options, all, due, outcome) in [
+        (forced, false, false, Outcome::Incremental),
+        (full, false, false, Outcome::Full),
+        (RefreshOptions::default(), true, false, Outcome::Full),
+        (RefreshOptions::default(), false, true, Outcome::Full),
+    ] {
+        let fixture = Fixture::synced()?;
+        let mut mirror = fixture.mirror()?;
+        mirror.mark_stale(&[2])?;
+        if all {
+            mirror.mark_all_stale()?;
+        }
+        if due {
+            let mut state = mirror.sync_state()?;
+            state.last_full_resync = Some("2026-12-01T00:00:00Z".to_owned());
+            mirror.write_sync_state(&state)?;
+        }
+
+        let refresh = mirror.refresh_in(&fixture.environment, &options)?;
+
+        assert_eq!(refresh.outcome, outcome, "{options:?} {all} {due}");
+        let requests = fixture.server.take_requests();
+        assert!(
+            requests.iter().any(|request| list(&request.path).is_some()),
+            "{options:?} {all} {due}: {requests:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_marked_read_keeps_the_mark_starts_the_wait_and_is_logged() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let lines = refresh_log(&fixture)?.lines().count();
+    fixture.server.data().refusals = vec![Refused::new(
+        ISSUE_QUERY,
+        429,
+        "retry-after: 600\r\n",
+        "slow down",
+    )];
+    fixture.mirror()?.mark_stale(&[2])?;
+
+    assert!(young_refresh(&fixture).is_err());
+
+    let marked = fixture.mirror()?.stale()?.numbers;
+    assert_eq!(marked.into_iter().collect::<Vec<_>>(), [2]);
+    assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    let log = refresh_log(&fixture)?;
+    assert_eq!(log.lines().count(), lines + 1, "{log}");
+    assert!(log.ends_with("\tgithub.com/o/r\t0\t0\t0\t-\n"), "{log}");
+    fixture.server.take_requests();
+    assert!(young_refresh(&fixture).is_err());
+    assert!(fixture.server.take_requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_mark_set_during_a_marked_read_stays() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let mut mirror = fixture.mirror()?;
+    mirror.mark_stale(&[2])?;
+
+    mirror.refresh_in(&WriteMeanwhile(&fixture), &RefreshOptions::default())?;
+
+    assert!(
+        fixture
+            .server
+            .take_requests()
+            .iter()
+            .all(|request| request.method == "POST")
+    );
+    assert_eq!(mirror.stale()?.numbers.into_iter().collect::<Vec<_>>(), [1]);
+    Ok(())
+}
+
 /// Marks an issue while the refresh talks to GitHub.
 struct WriteMeanwhile<'a>(&'a Fixture);
 
