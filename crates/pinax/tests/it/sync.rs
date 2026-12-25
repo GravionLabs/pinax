@@ -164,6 +164,10 @@ struct Data {
     broken: Vec<&'static str>,
     /// Holds back some of the answers.
     pace: Option<Arc<Pace>>,
+    /// Holds back requests until enough of them are there at once.
+    meeting: Option<Arc<Meeting>>,
+    /// A request with this text in its path or body is answered this much later.
+    slow_request: Option<(&'static str, Duration)>,
     requests: Vec<Request>,
     /// Issues of other repositories by their route, `owner/repo/issues/n`, with
     /// the state and its reason; any other one answers 404.
@@ -190,7 +194,7 @@ struct Data {
     rate_limit: Option<Value>,
 }
 
-/// A refusal: of the requests with `path` in their path, with this status, these
+/// A refusal: of the requests with `path` in their path or body, with this status, these
 /// header lines and `message`. With the status `200` it is a GraphQL answer
 /// whose error has the type `message`.
 #[derive(Clone)]
@@ -288,6 +292,59 @@ impl Pace {
     }
 }
 
+/// Holds the requests `holds` picks, by method and path, until `of` of them are
+/// there at once, and counts how many there were at most.
+struct Meeting {
+    holds: fn(&str, &str) -> bool,
+    of: usize,
+    /// How many arrived, are there now and were there at most.
+    counts: Mutex<(usize, usize, usize)>,
+    more: Condvar,
+}
+
+impl Meeting {
+    fn new(of: usize, holds: fn(&str, &str) -> bool) -> Arc<Self> {
+        Arc::new(Self {
+            holds,
+            of,
+            counts: Mutex::default(),
+            more: Condvar::new(),
+        })
+    }
+
+    fn counts(&self) -> MutexGuard<'_, (usize, usize, usize)> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An error when the others do not come, which breaks the connection.
+    fn arrive(&self) -> std::io::Result<()> {
+        let mut counts = self.counts();
+        counts.0 += 1;
+        counts.1 += 1;
+        counts.2 = counts.2.max(counts.1);
+        self.more.notify_all();
+        let (counts, waited) = self
+            .more
+            .wait_timeout_while(counts, Duration::from_secs(5), |counts| counts.0 < self.of)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(counts);
+        if waited.timed_out() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        // Long enough for one too many to be counted.
+        thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
+    fn leave(&self) {
+        self.counts().1 -= 1;
+    }
+
+    fn most(&self) -> usize {
+        self.counts().2
+    }
+}
+
 struct FakeGitHub {
     url: String,
     data: Arc<Mutex<Data>>,
@@ -358,51 +415,17 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let (Some(pace), Some(list)) = (&pacing, list) {
         pace.wait(list)?;
     }
+    let meeting = locked().meeting.clone();
+    let meeting = meeting.filter(|meeting| (meeting.holds)(&method, &path));
+    if let Some(meeting) = &meeting {
+        meeting.arrive()?;
+    }
+    let body = String::from_utf8_lossy(&body).into_owned();
     let mut data = locked();
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     let if_none_match = headers.get("if-none-match").cloned();
     let access = authorization == format!("Bearer {}", data.token);
-    let mut extra = String::new();
-    let (mut status, mut answer) = if let Some(refused) = refusal(&data, &path) {
-        extra = refused.0;
-        (refused.1, refused.2)
-    } else if method == "POST" {
-        (200, graphql(&data, access, &body).to_string())
-    } else if !access {
-        (404, json!({ "message": "Not Found" }).to_string())
-    } else if path == "/rate_limit" {
-        match &data.rate_limit {
-            Some(answer) => (200, answer.to_string()),
-            None => (404, json!({ "message": "Not Found" }).to_string()),
-        }
-    } else if list.is_some_and(|list| data.broken.contains(&list)) {
-        (500, json!({ "message": "broken" }).to_string())
-    } else if path.contains("/issues/events") {
-        let (items, next) = events(&data, &path);
-        if let Some(page) = next {
-            extra = format!(
-                "Link: <{base}/repos/o/r/issues/events?per_page=100&page={page}>; rel=\"next\"\r\n"
-            );
-        }
-        (200, items.to_string())
-    } else if path.contains("/issues/comments") {
-        let (body, header) = paged(base, &path, comments(&data, &path));
-        extra = header;
-        (200, body)
-    } else if path.contains("/milestones?") {
-        let page: usize = path
-            .split_once("&page=")
-            .and_then(|(_, page)| page.parse().ok())
-            .unwrap_or(1);
-        let items = data.milestones.iter().skip((page - 1) * 100).take(100);
-        (200, Value::Array(items.cloned().collect()).to_string())
-    } else if !path.contains('?') {
-        single(&data, &path)
-    } else {
-        let (body, header) = paged(base, &path, listed(&data, &path));
-        extra = header;
-        (200, body)
-    };
+    let (mut status, mut answer, mut extra) = route(&data, base, (&method, &path, &body), access);
     if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
         extra = format!("Link: {link}\r\n");
     }
@@ -417,13 +440,16 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let Some(interval) = list.and_then(|list| data.poll_intervals.get(list)) {
         extra = format!("{extra}X-Poll-Interval: {interval}\r\n");
     }
+    let slow_request = data
+        .slow_request
+        .filter(|slow| path.contains(slow.0) || body.contains(slow.0));
     data.requests.push(Request {
         method,
         path,
         authorization,
         if_none_match,
         status,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body,
     });
     if let (Some(pace), Some(list)) = (&pacing, list) {
         pace.answered(list, &mut data);
@@ -431,12 +457,68 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     let slow = data.slow.filter(|slow| Some(slow.0) == list);
     let delay = data.delay + slow.map_or(Duration::ZERO, |slow| slow.1);
     drop(data);
-    thread::sleep(delay);
+    thread::sleep(delay + slow_request.map_or(Duration::ZERO, |slow| slow.1));
+    // Before the answer: the client may send its next request right after it.
+    if let Some(meeting) = &meeting {
+        meeting.leave();
+    }
     let length = answer.len();
     write!(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
+}
+
+/// The status, body and further header lines of the answer to a request.
+fn route(
+    data: &Data,
+    base: &str,
+    (method, path, body): (&str, &str, &str),
+    access: bool,
+) -> (u16, String, String) {
+    let list = list(path);
+    let mut extra = String::new();
+    let (status, answer) = if let Some(refused) = refusal(data, path, body) {
+        extra = refused.0;
+        (refused.1, refused.2)
+    } else if method == "POST" {
+        (200, graphql(data, access, body.as_bytes()).to_string())
+    } else if !access {
+        (404, json!({ "message": "Not Found" }).to_string())
+    } else if path == "/rate_limit" {
+        match &data.rate_limit {
+            Some(answer) => (200, answer.to_string()),
+            None => (404, json!({ "message": "Not Found" }).to_string()),
+        }
+    } else if list.is_some_and(|list| data.broken.contains(&list)) {
+        (500, json!({ "message": "broken" }).to_string())
+    } else if path.contains("/issues/events") {
+        let (items, next) = events(data, path);
+        if let Some(page) = next {
+            extra = format!(
+                "Link: <{base}/repos/o/r/issues/events?per_page=100&page={page}>; rel=\"next\"\r\n"
+            );
+        }
+        (200, items.to_string())
+    } else if path.contains("/issues/comments") {
+        let (body, header) = paged(base, path, comments(data, path));
+        extra = header;
+        (200, body)
+    } else if path.contains("/milestones?") {
+        let page: usize = path
+            .split_once("&page=")
+            .and_then(|(_, page)| page.parse().ok())
+            .unwrap_or(1);
+        let items = data.milestones.iter().skip((page - 1) * 100).take(100);
+        (200, Value::Array(items.cloned().collect()).to_string())
+    } else if !path.contains('?') {
+        single(data, path)
+    } else {
+        let (body, header) = paged(base, path, listed(data, path));
+        extra = header;
+        (200, body)
+    };
+    (status, answer, extra)
 }
 
 /// The headers of a request, by their name in lower case.
@@ -454,11 +536,11 @@ fn read_headers(reader: &mut impl BufRead) -> std::io::Result<BTreeMap<String, S
 
 /// The header lines, status and body of the refusal of `path`, when
 /// [`Data::refusals`] has one.
-fn refusal(data: &Data, path: &str) -> Option<(String, u16, String)> {
+fn refusal(data: &Data, path: &str, body: &str) -> Option<(String, u16, String)> {
     let refused = data
         .refusals
         .iter()
-        .find(|refused| path.contains(refused.path))?;
+        .find(|refused| path.contains(refused.path) || body.contains(refused.path))?;
     let answer = if refused.status == 200 {
         json!({ "errors": [{ "type": refused.message, "message": "the quota is spent" }] })
     } else {
@@ -3175,6 +3257,217 @@ fn a_blocker_that_is_forbidden_is_unknown_but_a_spent_quota_fails_the_refresh() 
     fixture.environment.wait(60);
     fixture.refresh()?;
     assert_eq!(ready(&fixture)?, [0_u64; 0]);
+    Ok(())
+}
+
+const ISSUE_QUERY: &str = "issue(number: ";
+const PULL_REQUEST_QUERY: &str = "pullRequest(number: ";
+
+fn is_query(method: &str, _: &str) -> bool {
+    method == "POST"
+}
+
+fn is_blocker(_: &str, path: &str) -> bool {
+    path.starts_with("/repos/o/other/")
+}
+
+/// A synced repository in which issue 1 changed and pull request 4 is new, with
+/// the two queries for them held until both have arrived.
+fn one_issue_and_one_pull_request_changed() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        let issue = data.issues.get_mut(&1).ok_or("no issue 1")?;
+        "[PBI] changed".clone_into(&mut issue.title);
+        "2026-12-02T00:00:00Z".clone_into(&mut issue.updated_at);
+        data.pull_requests
+            .insert(4, fake_pull_request("2026-12-02T00:00:00Z"));
+        data.events.extend([(11, 1), (12, 4)]);
+        data.meeting = Some(Meeting::new(2, is_query));
+    }
+    Ok(fixture)
+}
+
+fn queries(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .count()
+}
+
+#[test]
+fn the_changed_issues_and_pull_requests_are_read_at_the_same_time() -> TestResult {
+    let fixture = one_issue_and_one_pull_request_changed()?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(refresh.cost.rest_calls, 4);
+    // Each of the two has a further page of labels.
+    assert_eq!(refresh.cost.graphql_points, 4);
+    assert_eq!(queries(&fixture.server.take_requests()), 4);
+    let issue = fixture.mirror()?.issue(1)?.ok_or("no issue 1")?;
+    assert_eq!(issue.title, "[PBI] changed");
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_query_of_the_two_is_waited_for_and_the_one_of_the_issues_comes_first() -> TestResult {
+    let issues = Refused::new(ISSUE_QUERY, 500, "", "no issues");
+    let pulls = Refused::new(PULL_REQUEST_QUERY, 500, "", "no pull requests");
+    // The refused queries, the error that is returned, and the queries sent and
+    // points spent: the other one reads its further page too.
+    for (refused, message, sent, points) in [
+        (vec![pulls.clone(), issues.clone()], "no issues", 2, "0"),
+        (vec![issues], "no issues", 3, "2"),
+        (vec![pulls], "no pull requests", 3, "2"),
+    ] {
+        let fixture = one_issue_and_one_pull_request_changed()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refused;
+            // The error of the issues comes last.
+            data.slow_request = Some((ISSUE_QUERY, Duration::from_millis(200)));
+        }
+        let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let mirror = fixture.mirror()?;
+            let state = mirror.sync_state()?;
+            Ok((state, mirror.issue(1)?, pull_requests(&fixture)?))
+        };
+        let before = copy()?;
+
+        let Err(error) = fixture.refresh() else {
+            return Err("the refresh did not fail".into());
+        };
+
+        assert!(error.to_string().ends_with(message), "{error}");
+        assert_eq!(copy()?, before, "{message}");
+        assert_eq!(queries(&fixture.server.take_requests()), sent, "{message}");
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        let last = log.lines().last().ok_or("an empty log")?;
+        assert_eq!(last.split('\t').nth(3), Some(points), "{log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_of_the_two_queries_starts_the_wait() -> TestResult {
+    for query in [ISSUE_QUERY, PULL_REQUEST_QUERY] {
+        let fixture = one_issue_and_one_pull_request_changed()?;
+        fixture.server.data().refusals = vec![Refused::new(
+            query,
+            429,
+            "retry-after: 600\r\n",
+            "slow down",
+        )];
+
+        assert!(fixture.refresh().is_err(), "{query}");
+        fixture.server.take_requests();
+        assert!(fixture.refresh().is_err(), "{query}");
+
+        assert_eq!(fixture.server.take_requests().len(), 0, "{query}");
+    }
+    Ok(())
+}
+
+/// Issue 1 is open and blocked by the issues 10 to 19 of `o/other`, all open;
+/// their reads are held until four have arrived.
+fn block_by_ten(fixture: &Fixture) -> Result<Arc<Meeting>, Box<dyn Error + Send + Sync>> {
+    let meeting = Meeting::new(4, is_blocker);
+    let mut data = fixture.server.data();
+    let issue = data.issues.get_mut(&1).ok_or("no issue 1")?;
+    issue.open = true;
+    issue.blocked_by = (10..20)
+        .map(|number| ("other".to_owned(), number))
+        .collect();
+    "2026-12-02T00:00:00Z".clone_into(&mut issue.updated_at);
+    data.elsewhere = (10..20)
+        .map(|number| (format!("o/other/issues/{number}"), ("open", None)))
+        .collect();
+    data.events.push((11, 1));
+    data.meeting = Some(Arc::clone(&meeting));
+    Ok(meeting)
+}
+
+fn blocker_requests(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| is_blocker(&request.method, &request.path))
+        .count()
+}
+
+#[test]
+fn the_blockers_in_other_repositories_are_read_four_at_once() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let meeting = block_by_ten(&fixture)?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(meeting.most(), 4);
+    // The four lists and each blocker once.
+    assert_eq!(refresh.cost.rest_calls, 14);
+    assert_eq!(blocker_requests(&fixture.server.take_requests()), 10);
+    let answer = fixture.mirror()?.blocked()?;
+    let blocked = answer.result.first().ok_or("nothing is blocked")?;
+    assert_eq!(blocked.blockers.len(), 10);
+    assert!(
+        blocked
+            .blockers
+            .iter()
+            .all(|blocker| blocker.state == Some(State::Open))
+    );
+    Ok(())
+}
+
+#[test]
+fn after_a_failed_blocker_read_no_further_one_starts_and_the_first_is_reported() -> TestResult {
+    let fixture = Fixture::synced()?;
+    block_by_ten(&fixture)?;
+    {
+        let mut data = fixture.server.data();
+        data.refusals = vec![
+            Refused::new("/o/other/issues/10", 500, "", "the first is broken"),
+            Refused::new("/o/other/issues/", 500, "", "broken"),
+        ];
+        // The first one is answered last.
+        data.slow_request = Some(("/o/other/issues/10", Duration::from_millis(200)));
+    }
+    let before = fixture.mirror()?.issue(1)?;
+
+    let Err(error) = fixture.refresh() else {
+        return Err("the refresh did not fail".into());
+    };
+
+    assert!(
+        error.to_string().ends_with("the first is broken"),
+        "{error}"
+    );
+    assert_eq!(fixture.mirror()?.issue(1)?, before);
+    let requests = fixture.server.take_requests();
+    assert_eq!(blocker_requests(&requests), 4);
+    // Four lists and four blockers, and the two queries of the issue.
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    assert!(log.ends_with("\tgithub.com/o/r\t8\t2\t2\n"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_of_the_parallel_blockers_starts_the_wait() -> TestResult {
+    let fixture = Fixture::synced()?;
+    block_by_ten(&fixture)?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/o/other/issues/12",
+        429,
+        "retry-after: 600\r\n",
+        "slow down",
+    )];
+
+    assert!(fixture.refresh().is_err());
+    fixture.server.take_requests();
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(fixture.server.take_requests().len(), 0);
     Ok(())
 }
 

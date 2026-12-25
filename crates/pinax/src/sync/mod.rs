@@ -13,8 +13,10 @@
 //! While less than a fifth of the quota is left, that daily read waits, for
 //! 72 hours after the last one at most, and the refresh is incremental.
 //!
-//! The four lists of an incremental refresh are asked at the same time, in
-//! threads that end before the refresh does. The GraphQL queries follow them.
+//! The four lists of an incremental refresh are asked at the same time, then
+//! the changed issues and the changed pull requests, and the blockers in other
+//! repositories up to [`BLOCKER_READS`] at once, all in threads that end before
+//! the refresh does.
 //!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
@@ -44,6 +46,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, io, panic, thread};
 
@@ -57,8 +61,8 @@ pub(crate) use limit::waiting;
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
-    RefreshLock, RefreshState, Stale, State, SyncState, Update,
+    self, BlockerState, Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequest,
+    PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
 /// How long a refresh that ran without the lock waits for another process to
@@ -71,6 +75,8 @@ const FULL_RESYNC_LATEST: Duration = Duration::from_hours(72);
 /// More new events than this many pages of 100 are caught up by a full resync.
 const EVENT_PAGES: usize = 10;
 const MILESTONE_PAGE: usize = 100;
+/// The most blockers in other repositories asked for at once.
+const BLOCKER_READS: usize = 4;
 
 /// How [`Mirror::refresh`] behaves.
 #[derive(Debug, Clone)]
@@ -561,10 +567,7 @@ impl Mirror {
                 changed.pull_requests.insert(number);
             }
         }
-        let numbers: Vec<u64> = changed.issues.iter().copied().collect();
-        let mut issues = client.issues(&numbers)?;
-        let numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
-        let pull_requests = client.pull_requests(&numbers)?;
+        let (mut issues, pull_requests) = read_listed(client, &changed)?;
         // The merge of a pull request the store did not have marks its number
         // alone: the issues it closed are known just now, and an event may not
         // name them yet.
@@ -643,12 +646,14 @@ impl Mirror {
         let repo = self.names().2;
         wanted.retain(|blocker| blocker.repo != repo);
         let mut stored = self.blocker_states()?;
-        let mut states = BTreeMap::new();
-        for blocker in wanted {
-            let state = client.blocker_state(&blocker, stored.remove(&blocker))?;
-            states.extend(state.map(|state| (blocker, state)));
-        }
-        Ok(states)
+        let wanted = wanted
+            .into_iter()
+            .map(|blocker| {
+                let previous = stored.remove(&blocker);
+                (blocker, previous)
+            })
+            .collect();
+        read_blocker_states(client, wanted)
     }
 
     /// Adds the listed issues and pull requests that differ from their copy.
@@ -812,6 +817,74 @@ fn read_lists(
         milestones: milestone_answer,
         other_etags,
     })
+}
+
+/// Reads the `changed` issues and pull requests at the same time. When one
+/// fails, the other one is waited for, and the error of the issues comes first;
+/// `client` has the cost of both.
+fn read_listed(
+    client: &mut Client<'_>,
+    changed: &Changed,
+) -> Result<(Vec<Issue>, Vec<PullRequest>)> {
+    let issue_numbers: Vec<u64> = changed.issues.iter().copied().collect();
+    let pull_numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
+    let mut other = client.sibling();
+    // The issues are read with `client` itself: it keeps what their queries
+    // learn about the scope for the Projects.
+    let (issues, pull_requests) = thread::scope(|scope| {
+        let pull_requests = scope.spawn(|| other.pull_requests(&pull_numbers));
+        (client.issues(&issue_numbers), joined(pull_requests))
+    });
+    client.join(&other);
+    Ok((issues?, pull_requests?))
+}
+
+/// Asks for the state of each of the `wanted` blockers, given with the stored
+/// one, up to [`BLOCKER_READS`] at once; one the token cannot read is left out.
+/// After a failure no further one is asked for, those asked already are waited
+/// for, and the error of the first one in the order of `wanted` is returned;
+/// `client` has the cost of all.
+fn read_blocker_states<'a>(
+    client: &mut Client<'a>,
+    wanted: Vec<(IssueRef, Option<BlockerState>)>,
+) -> Result<BTreeMap<IssueRef, BlockerState>> {
+    let threads = wanted.len().min(BLOCKER_READS);
+    let queue = Mutex::new(wanted.into_iter().enumerate());
+    let failed = AtomicBool::new(false);
+    let work = |mut client: Client<'a>| {
+        let mut answers = Vec::new();
+        while !failed.load(Ordering::SeqCst) {
+            // A statement of its own: the queue is free during the request.
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((index, (blocker, previous))) = next else {
+                break;
+            };
+            let answer = client.blocker_state(&blocker, previous);
+            failed.fetch_or(answer.is_err(), Ordering::SeqCst);
+            answers.push((index, blocker, answer));
+        }
+        (client, answers)
+    };
+    let done: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                let sibling = client.sibling();
+                scope.spawn(|| work(sibling))
+            })
+            .collect();
+        threads.into_iter().map(joined).collect()
+    });
+    let mut answers = Vec::new();
+    for (sibling, more) in done {
+        client.join(&sibling);
+        answers.extend(more);
+    }
+    answers.sort_by_key(|(index, ..)| *index);
+    let mut states = BTreeMap::new();
+    for (_, blocker, answer) in answers {
+        states.extend(answer?.map(|state| (blocker, state)));
+    }
+    Ok(states)
 }
 
 /// The answer to one read, with its `ETag`s and the client that has its cost.
