@@ -4509,6 +4509,31 @@ fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> Tes
 
     assert_eq!(fixture.server.take_requests().len(), 1);
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    let (at, reason) = last_failure(&fixture)?;
+    // 24 hours and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-21T00:00:31Z"));
+    let reason = reason.ok_or("no reason")?;
+    assert!(reason.contains("429 too many"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn a_due_full_resync_that_cannot_ask_for_the_quota_is_recorded() -> TestResult {
+    let mut fixture = aged_resync(25)?;
+    // Nothing listens there once the listener is dropped.
+    let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    fixture
+        .environment
+        .servers
+        .insert("github.com".to_owned(), format!("http://{closed}"));
+
+    assert!(fixture.refresh().is_err());
+
+    let (at, reason) = last_failure(&fixture)?;
+    // 25 hours and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-21T01:00:31Z"));
+    let reason = reason.ok_or("no reason")?;
+    assert!(reason.contains("/rate_limit"), "{reason}");
     Ok(())
 }
 

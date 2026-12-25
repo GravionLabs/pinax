@@ -480,7 +480,7 @@ impl Mirror {
                 // A first refresh that fails leaves nothing behind, and one that
                 // sent no request is not recorded. A record that cannot be
                 // written changes nothing else.
-                if !first && client.cost != Cost::default() {
+                if !first && client.sent {
                     let _ = failure::write(self.path(), environment.now(), &error, &token);
                 }
                 return Err(error);
