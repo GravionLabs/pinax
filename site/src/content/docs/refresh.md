@@ -77,6 +77,20 @@ The changed issues and the changed comments are asked for with `since=<watermark
 
 The watermark moves to the newest `updated_at` of the list when the answer has a second page, and every [full resync](#full-resync) sets it anew.
 
+### The token and the `ETag`s
+
+The free check holds for the token that stored the `ETag`s. The copy keeps them by URL, whichever token got them, and GitHub does not confirm an `ETag` for another token. A refresh with another token than the one before therefore pays for every list once, and for the read of each [blocker in another repository](#blockers-in-other-repositories), although nothing changed. It stores its own `ETag`s, so the next refresh with the first token pays all of that once more.
+
+The token of a refresh comes from the first of these, the order of [Accounts](/configuration#accounts): the account the caller names (`--account`), the token variable of the host (such as `GH_TOKEN`), the account of the configuration file, the active `gh` account. A refresh of the [`gh` wrapper](/gh-wrapper) has no named account and takes the rest of that order. So two tokens meet on one copy when, for example, one shell sets `GH_TOKEN` and another does not, or one caller names an account.
+
+Measured on 2026-12-25 with gh 2.108.0 and two tokens of one machine for the same host, the one of `GH_TOKEN` and the one `gh` keeps, on `GET repos/cli/cli/labels?per_page=1`:
+
+- the two bodies were identical and the two `ETag`s differed,
+- the second token with the `ETag` of the first got `200`, and each token with its own `ETag` got `304`,
+- the `Vary` header of the answer names `Authorization`.
+
+Both were tokens of a user. A GitHub App installation token was not measured.
+
 ## Pull requests
 
 GitHub lists pull requests among the changed issues and names them in the issue events. A refresh reads those with a GraphQL query of their own, one per 50 pull requests, whose points count in the cost like those of the issues: number, title, state (open, closed or merged), draft flag, head and base branch, author, review decision, URL, node id, the times of creation, update, close and merge, labels, and the issues it closes. A full resync reads all of them with one more query per 100.

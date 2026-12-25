@@ -174,6 +174,8 @@ After a refresh that could not reach the host or got a server error, a refresh o
 
 `refresh` chooses the token by the [account rules](/configuration#accounts). `Mirror::refresh_in` takes an implementation of `pinax::sync::Environment` instead of the process environment: variables, `gh` tokens, the configuration file, the API endpoints and the clock.
 
+The free check of a refresh holds only for [the token that stored the `ETag`s](/refresh#the-token-and-the-etags), so a program that refreshes a shared copy with another token than the refresh before pays for every list once, and the token after it pays again.
+
 ## Other modules
 
 - `pinax::report::report`: the [report](/report) of one day.

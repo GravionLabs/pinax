@@ -14,7 +14,7 @@ The token of a refresh comes from the first of these:
 
 The token of a named account is read with `gh auth token` on each run and never stored. An unknown account is an error; pinax does not fall back to another one. A token of one host is never sent to another.
 
-The [gh wrapper](/gh-wrapper) does not use these rules: there `gh` chooses the account.
+For the calls of the [gh wrapper](/gh-wrapper) these rules do not apply: there `gh` chooses the account. A refresh the wrapper makes follows them, without a named account.
 
 ## Configuration file
 
