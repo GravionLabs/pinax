@@ -20,6 +20,13 @@ Two projects use it:
 
 A second state directory on a machine means a second copy of a repository, with its own refreshes.
 
+## A shared store
+
+Every pinax on a machine uses the same store of a repository: the CLI, the `gh` wrapper and the programs that embed the library, each at its own version. Only a different [state directory](/configuration#where-the-data-is) keeps them apart. For a program that embeds pinax this means:
+
+- A release with a new migration of the store makes every older pinax on the machine refuse the store: as soon as a newer one has opened it, the older one cannot open it and fails with `Error::NewerSchema` ("the store has schema version N, this pinax supports up to version M; update pinax"). A program that embeds the library therefore has to update with such a release. The [changelog](https://github.com/GravionLabs/pinax/blob/main/CHANGELOG.md) marks a change with a new migration as **Breaking**.
+- The same schema does not mean the same behavior. An older library on a shared store refreshes it by its older rules, and no error shows it. For example, a library older than v0.22.0 moves the [watermark](/refresh#when-the-watermark-moves) and asks GitHub after [a rate-limit answer](/refresh#after-a-rate-limit-answer) by its old rules, which can undo part of what a newer pinax saves.
+
 ## Example
 
 ```rust

@@ -27,3 +27,4 @@ cargo test --workspace --locked
 
 - Hierarchy: Epic → Feature → PBI, linked as native sub-issues; dependencies as "blocked by". Titles carry the level prefix (`[PBI] feat(scope): …`).
 - One branch and one PR per PBI; the PR body says `Closes #<PBI>`. Conventional commit messages.
+- A change with a new migration of the store (`MIGRATIONS` in `crates/pinax/src/store.rs`) is a breaking change: every older pinax on the machine refuses a migrated store. Mark it with `!` in the commit and the pull request title (`feat(store)!: …`), so that the changelog of the release names it; `cliff.toml` leaves out `chore`, `ci`, `style`, `test` and `build`, so use another type.
