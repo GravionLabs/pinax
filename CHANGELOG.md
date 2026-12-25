@@ -5,6 +5,32 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.23.0] — 2026-12-25
+
+### Documentation
+- **site**: Say what a schema change means for programs that embed pinax (#224)
+- **adr**: Accept ADR 0002 on the Project Status (#225)
+- **site**: The refresh page says that an ETag holds for one token (#234)
+
+
+### Features
+- **sync**: After a failed connection the next refresh attempt comes after a growing pause (#221)
+- **report**: The report names the repositories whose refresh failed (#222)
+- **sync**: A due full resync waits while the remaining quota is below a reserve (#219)
+- **mcp**: Every tool takes a repository, so one server answers for all copies (#223)
+- **sync**: A failed refresh is recorded and pinax status shows it (#220)
+- **wrapper**: The call log names the qualifiers of a --search that reached gh (#230)
+- **wrapper**: Gh pr view with headRefOid or body is answered for a branch (#232)
+- **sync**: The refresh log names the lists GitHub charged (#233)
+- **wrapper**: The call log says why a gh api read was not answered from the cache (#228)
+
+
+### Performance
+- **sync**: The events and the changed issues are asked in pages of 30 (#227)
+- **wrapper**: The ETag cache keeps its entries for the 7 days it promises (#231)
+- **sync**: Changed issues, pull requests and blockers are read at the same time (#229)
+
+
 ## [0.22.0] — 2026-12-25
 
 ### Bug Fixes
@@ -13,6 +39,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Documentation
 - **site**: How pinax relates to poimen and partition, and the settled open points of ADR 0001 (#196)
+- Update CHANGELOG.md for v0.22.0 [skip ci]
 
 
 ### Features
