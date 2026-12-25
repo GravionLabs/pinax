@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::account::{Api, Token};
 use super::limit::Wait;
 use super::{Cost, Error, Result, names_rate_limit};
+use crate::report::{Charged, Route};
 use crate::store::{
     Actor, BlockerState, Comment, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo,
     ProjectItem, PullRequest, PullRequestState, RepositoryInfo, State,
@@ -104,6 +105,9 @@ pub(super) struct Client<'a> {
     owner: &'a str,
     repo: &'a str,
     pub(super) cost: Cost,
+    /// The REST requests of [`Client::cost`] that were not answered with `304`,
+    /// by route.
+    pub(super) charged: Charged,
     /// The longest `X-Poll-Interval` GitHub sent, in seconds.
     pub(super) poll_interval: Option<u64>,
     /// Whether the queries for issues ask for their Projects.
@@ -146,6 +150,7 @@ impl<'a> Client<'a> {
             owner,
             repo,
             cost: Cost::default(),
+            charged: Charged::default(),
             poll_interval: None,
             projects,
             project_scope_missing: None,
@@ -161,6 +166,7 @@ impl<'a> Client<'a> {
             api: self.api.clone(),
             token: self.token.clone(),
             cost: Cost::default(),
+            charged: Charged::default(),
             poll_interval: None,
             refused: Arc::clone(&self.refused),
             ..*self
@@ -172,6 +178,7 @@ impl<'a> Client<'a> {
         self.cost.rest_calls += sibling.cost.rest_calls;
         self.cost.rest_not_modified += sibling.cost.rest_not_modified;
         self.cost.graphql_points += sibling.cost.graphql_points;
+        self.charged.join(sibling.charged);
         self.poll_interval = self.poll_interval.max(sibling.poll_interval);
     }
 
@@ -245,9 +252,10 @@ impl<'a> Client<'a> {
         )
     }
 
-    /// A conditional REST read.
+    /// A conditional REST read. The `route` is what the cost log counts it as.
     fn request(
         &mut self,
+        route: Route,
         url: &str,
         etag: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
@@ -261,11 +269,14 @@ impl<'a> Client<'a> {
         }
         self.may_ask()?;
         self.cost.rest_calls += 1;
+        // Counted as charged until GitHub says otherwise, also when no answer comes.
+        *self.charged.of_mut(route) += 1;
         let response = request.call().map_err(|error| transport(url, &error))?;
         let interval = header(&response, "x-poll-interval").and_then(|value| value.parse().ok());
         self.poll_interval = self.poll_interval.max(interval);
         if response.status().as_u16() == 304 {
             self.cost.rest_not_modified += 1;
+            *self.charged.of_mut(route) -= 1;
         }
         Ok(response)
     }
@@ -300,8 +311,8 @@ impl<'a> Client<'a> {
     }
 
     /// A conditional read of a list.
-    pub(super) fn get(&mut self, url: &str, etag: Option<&str>) -> Result<Page> {
-        let response = self.request(url, etag)?;
+    pub(super) fn get(&mut self, route: Route, url: &str, etag: Option<&str>) -> Result<Page> {
+        let response = self.request(route, url, etag)?;
         let status = response.status().as_u16();
         if status == 304 {
             return Ok(Page::NotModified);
@@ -339,7 +350,7 @@ impl<'a> Client<'a> {
             self.api.rest, blocker.number
         );
         let etag = previous.as_ref().and_then(|state| state.etag.as_deref());
-        let response = self.request(&url, etag)?;
+        let response = self.request(Route::Blockers, &url, etag)?;
         let status = response.status().as_u16();
         match status {
             304 => return Ok(previous),
@@ -374,6 +385,7 @@ impl<'a> Client<'a> {
     /// Adds the items of the page `next` and of every page after it.
     pub(super) fn rest_of(
         &mut self,
+        route: Route,
         items: &mut Vec<Value>,
         mut next: Option<String>,
     ) -> Result<()> {
@@ -382,7 +394,7 @@ impl<'a> Client<'a> {
                 items: more,
                 next: following,
                 ..
-            } = self.get(&page, None)?
+            } = self.get(route, &page, None)?
             else {
                 return Err(Error::Response(format!("{page} answered 304 unasked")));
             };

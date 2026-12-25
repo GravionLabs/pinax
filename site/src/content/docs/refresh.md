@@ -121,4 +121,22 @@ A read that decides a write, for example claiming an issue, should read GitHub l
 
 ## Cost
 
-Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, and the REST calls answered with `304`, which GitHub does not charge. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, the REST calls answered with `304`, which GitHub does not charge, and the charged requests by kind. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+
+The last column has `<kind>:<count>` for each kind with a charged request, joined by `,`, in this order, and `-` when none was charged:
+
+| Kind | Requests |
+| --- | --- |
+| `issues` | the list of the issues |
+| `events` | `issues/events` |
+| `comments` | `issues/comments` |
+| `milestones` | the milestones |
+| `blockers` | one issue of another repository per [blocker](#blockers-in-other-repositories) |
+
+```text
+2026-12-25T07:00:00Z	github.com/o/r	5	2	3	issues:1,blockers:1
+```
+
+The kind is the route of the request, in an incremental refresh and in a full resync alike, and a further page of a list counts for its list. The counts add up to the REST calls minus those answered with `304`; a request that got no answer counts as charged, as it is among the REST calls. `GET /rate_limit` and the GraphQL queries are in none.
+
+[`pinax report`](/report) of pinax 0.22 and older skips a line with this column, so its sums miss the refreshes of a newer pinax on the same machine.
