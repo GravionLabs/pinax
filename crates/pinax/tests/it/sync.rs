@@ -4363,6 +4363,13 @@ fn a_failed_first_refresh_records_nothing() -> TestResult {
 
     fixture.mirror()?.discard_unfilled()?;
     assert!(!fixture.root.0.join("github.com/o/r").exists());
+
+    // The same failure of a filled copy is recorded.
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad credentials")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    assert!(failure_record(&fixture).is_file());
     Ok(())
 }
 

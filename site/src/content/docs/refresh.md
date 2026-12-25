@@ -95,7 +95,7 @@ Nothing is recorded:
 - when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer), without a token or with a configuration that cannot be read,
 - when the first refresh of a repository fails, which leaves no file and no directory.
 
-A file that cannot be written changes neither the error nor the exit code of the refresh. An older pinax does not remove it: a record older than the last refresh is one that pinax left.
+A file that cannot be written changes neither the error nor the exit code of the refresh. A program that embeds an older pinax refreshes without removing the file, so a failure older than the last refresh can still show.
 
 ## Blockers in other repositories
 

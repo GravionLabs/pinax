@@ -1937,6 +1937,8 @@ fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
             "last_cost": null,
             "project_scope_missing": false,
             "rate_limited_until": null,
+            "last_failure_at": null,
+            "last_failure_reason": null,
         })
     );
     assert!(text.contains("never"), "{text}");
