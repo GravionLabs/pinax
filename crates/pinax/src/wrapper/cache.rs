@@ -6,11 +6,12 @@
 //!
 //! Entries live in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`, one file per
 //! host, token (hashed, never stored), route and headers, mode 0600. They are
-//! bounded by age and total size and pruned on each store.
+//! bounded by age and total size (`cache-size`) and pruned by a store, at most
+//! once a minute per directory, so in between they may exceed the size.
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,12 +21,19 @@ use serde_json::{Value, json};
 
 use super::mirror::{Reason, split_flag};
 use super::{Gh, sha256, state_home};
+use crate::sync::{Environment, configured_cache_size};
 
 const MAX_AGE: Duration = Duration::from_hours(7 * 24);
 /// How long a file of an interrupted store stays.
 const MAX_TEMPORARY_AGE: Duration = Duration::from_secs(3600);
-const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// The limit of the cache without `cache-size`, in MiB.
+const DEFAULT_CACHE_MIB: u64 = 256;
 const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+/// How long after a pruning the next one waits.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+/// Its modification time is that of the last pruning. No entry: it is neither
+/// removed nor counted.
+const PRUNE_MARKER: &str = ".pruned";
 
 /// A cacheable call.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -191,7 +199,7 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
             if response.status == 200
                 && let Some(etag) = response.etag
             {
-                store_entry(&directory, &id, etag, response.body);
+                store_entry(&directory, &id, etag, response.body, gh.environment);
             }
             (response.body.to_vec(), false)
         }
@@ -284,7 +292,7 @@ fn read_entry(directory: &Path, id: &str) -> Option<Entry> {
 }
 
 /// A cache that cannot be written only costs the next `304`.
-fn store_entry(directory: &Path, id: &str, etag: &str, body: &[u8]) {
+fn store_entry(directory: &Path, id: &str, etag: &str, body: &[u8], environment: &dyn Environment) {
     if body.len() > MAX_ENTRY_BYTES || !is_etag(etag) {
         return;
     }
@@ -313,10 +321,56 @@ fn store_entry(directory: &Path, id: &str, etag: &str, body: &[u8]) {
         file.write_all(body)
     });
     if written.is_ok() && fs::rename(&temporary, directory.join(format!("{id}.cache"))).is_ok() {
-        prune(directory, SystemTime::now(), MAX_TOTAL_BYTES);
+        let now = SystemTime::now();
+        if claim_pruning(directory, now) {
+            prune(directory, now, max_total(environment));
+        }
     } else {
         let _ = fs::remove_file(&temporary);
     }
+}
+
+/// Whether this process prunes now: the last pruning is a minute or more away,
+/// also in the future, after the clock was set back. Of processes that store at
+/// the same time, one gets the claim.
+fn claim_pruning(directory: &Path, now: SystemTime) -> bool {
+    let marker = directory.join(PRUNE_MARKER);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(&marker) {
+        // Never pruned.
+        Ok(_) => return true,
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return false,
+        Err(_) => {}
+    }
+    let Ok(file) = File::options().write(true).open(&marker) else {
+        return false;
+    };
+    // Held until the new time is set. A file system without locks goes on.
+    if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+        return false;
+    }
+    let due = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|last| {
+            now.duration_since(last)
+                .unwrap_or_else(|future| future.duration())
+                >= PRUNE_INTERVAL
+        });
+    due && file.set_modified(now).is_ok()
+}
+
+/// The limit in bytes. A configuration that cannot be read gives the default:
+/// the call of `gh` does not fail for it.
+fn max_total(environment: &dyn Environment) -> u64 {
+    configured_cache_size(environment)
+        .ok()
+        .flatten()
+        .unwrap_or(DEFAULT_CACHE_MIB)
+        .saturating_mul(1024 * 1024)
 }
 
 /// Removes entries unused for 7 days, then the least recently used until the
@@ -327,6 +381,9 @@ fn prune(directory: &Path, now: SystemTime, max_total: u64) {
     };
     let mut kept = Vec::new();
     for entry in entries.flatten() {
+        if entry.file_name() == PRUNE_MARKER {
+            continue;
+        }
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -495,6 +552,34 @@ fn push_number(out: &mut String, number: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pruning_is_claimed_once_a_minute_by_one_process() -> std::io::Result<()> {
+        let directory = env::temp_dir().join(format!("pinax-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory)?;
+        let now = SystemTime::now();
+        let marker = || {
+            File::options()
+                .write(true)
+                .open(directory.join(PRUNE_MARKER))
+        };
+
+        assert!(claim_pruning(&directory, now), "never pruned");
+        marker()?.set_modified(now)?;
+        assert!(!claim_pruning(&directory, now + Duration::from_secs(59)));
+        // The clock was set back.
+        marker()?.set_modified(now + Duration::from_hours(1))?;
+        assert!(claim_pruning(&directory, now));
+
+        let held = marker()?;
+        held.lock()?;
+        assert!(!claim_pruning(&directory, now + PRUNE_INTERVAL), "another");
+        drop(held);
+        assert!(claim_pruning(&directory, now + PRUNE_INTERVAL));
+
+        fs::remove_dir_all(&directory)
+    }
 
     #[test]
     fn only_a_plain_read_is_cached() {

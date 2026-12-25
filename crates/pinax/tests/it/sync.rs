@@ -164,6 +164,10 @@ struct Data {
     broken: Vec<&'static str>,
     /// Holds back some of the answers.
     pace: Option<Arc<Pace>>,
+    /// Holds back requests until enough of them are there at once.
+    meeting: Option<Arc<Meeting>>,
+    /// A request with this text in its path or body is answered this much later.
+    slow_request: Option<(&'static str, Duration)>,
     requests: Vec<Request>,
     /// Issues of other repositories by their route, `owner/repo/issues/n`, with
     /// the state and its reason; any other one answers 404.
@@ -190,7 +194,7 @@ struct Data {
     rate_limit: Option<Value>,
 }
 
-/// A refusal: of the requests with `path` in their path, with this status, these
+/// A refusal: of the requests with `path` in their path or body, with this status, these
 /// header lines and `message`. With the status `200` it is a GraphQL answer
 /// whose error has the type `message`.
 #[derive(Clone)]
@@ -288,6 +292,59 @@ impl Pace {
     }
 }
 
+/// Holds the requests `holds` picks, by method and path, until `of` of them are
+/// there at once, and counts how many there were at most.
+struct Meeting {
+    holds: fn(&str, &str) -> bool,
+    of: usize,
+    /// How many arrived, are there now and were there at most.
+    counts: Mutex<(usize, usize, usize)>,
+    more: Condvar,
+}
+
+impl Meeting {
+    fn new(of: usize, holds: fn(&str, &str) -> bool) -> Arc<Self> {
+        Arc::new(Self {
+            holds,
+            of,
+            counts: Mutex::default(),
+            more: Condvar::new(),
+        })
+    }
+
+    fn counts(&self) -> MutexGuard<'_, (usize, usize, usize)> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An error when the others do not come, which breaks the connection.
+    fn arrive(&self) -> std::io::Result<()> {
+        let mut counts = self.counts();
+        counts.0 += 1;
+        counts.1 += 1;
+        counts.2 = counts.2.max(counts.1);
+        self.more.notify_all();
+        let (counts, waited) = self
+            .more
+            .wait_timeout_while(counts, Duration::from_secs(5), |counts| counts.0 < self.of)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(counts);
+        if waited.timed_out() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        // Long enough for one too many to be counted.
+        thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
+    fn leave(&self) {
+        self.counts().1 -= 1;
+    }
+
+    fn most(&self) -> usize {
+        self.counts().2
+    }
+}
+
 struct FakeGitHub {
     url: String,
     data: Arc<Mutex<Data>>,
@@ -358,51 +415,17 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let (Some(pace), Some(list)) = (&pacing, list) {
         pace.wait(list)?;
     }
+    let meeting = locked().meeting.clone();
+    let meeting = meeting.filter(|meeting| (meeting.holds)(&method, &path));
+    if let Some(meeting) = &meeting {
+        meeting.arrive()?;
+    }
+    let body = String::from_utf8_lossy(&body).into_owned();
     let mut data = locked();
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     let if_none_match = headers.get("if-none-match").cloned();
     let access = authorization == format!("Bearer {}", data.token);
-    let mut extra = String::new();
-    let (mut status, mut answer) = if let Some(refused) = refusal(&data, &path) {
-        extra = refused.0;
-        (refused.1, refused.2)
-    } else if method == "POST" {
-        (200, graphql(&data, access, &body).to_string())
-    } else if !access {
-        (404, json!({ "message": "Not Found" }).to_string())
-    } else if path == "/rate_limit" {
-        match &data.rate_limit {
-            Some(answer) => (200, answer.to_string()),
-            None => (404, json!({ "message": "Not Found" }).to_string()),
-        }
-    } else if list.is_some_and(|list| data.broken.contains(&list)) {
-        (500, json!({ "message": "broken" }).to_string())
-    } else if path.contains("/issues/events") {
-        let (items, next) = events(&data, &path);
-        if let Some(page) = next {
-            extra = format!(
-                "Link: <{base}/repos/o/r/issues/events?per_page=100&page={page}>; rel=\"next\"\r\n"
-            );
-        }
-        (200, items.to_string())
-    } else if path.contains("/issues/comments") {
-        let (body, header) = paged(base, &path, comments(&data, &path));
-        extra = header;
-        (200, body)
-    } else if path.contains("/milestones?") {
-        let page: usize = path
-            .split_once("&page=")
-            .and_then(|(_, page)| page.parse().ok())
-            .unwrap_or(1);
-        let items = data.milestones.iter().skip((page - 1) * 100).take(100);
-        (200, Value::Array(items.cloned().collect()).to_string())
-    } else if !path.contains('?') {
-        single(&data, &path)
-    } else {
-        let (body, header) = paged(base, &path, listed(&data, &path));
-        extra = header;
-        (200, body)
-    };
+    let (mut status, mut answer, mut extra) = route(&data, base, (&method, &path, &body), access);
     if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
         extra = format!("Link: {link}\r\n");
     }
@@ -417,13 +440,16 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let Some(interval) = list.and_then(|list| data.poll_intervals.get(list)) {
         extra = format!("{extra}X-Poll-Interval: {interval}\r\n");
     }
+    let slow_request = data
+        .slow_request
+        .filter(|slow| path.contains(slow.0) || body.contains(slow.0));
     data.requests.push(Request {
         method,
         path,
         authorization,
         if_none_match,
         status,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body,
     });
     if let (Some(pace), Some(list)) = (&pacing, list) {
         pace.answered(list, &mut data);
@@ -431,12 +457,64 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     let slow = data.slow.filter(|slow| Some(slow.0) == list);
     let delay = data.delay + slow.map_or(Duration::ZERO, |slow| slow.1);
     drop(data);
-    thread::sleep(delay);
+    thread::sleep(delay + slow_request.map_or(Duration::ZERO, |slow| slow.1));
+    // Before the answer: the client may send its next request right after it.
+    if let Some(meeting) = &meeting {
+        meeting.leave();
+    }
     let length = answer.len();
     write!(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
+}
+
+/// The status, body and further header lines of the answer to a request.
+fn route(
+    data: &Data,
+    base: &str,
+    (method, path, body): (&str, &str, &str),
+    access: bool,
+) -> (u16, String, String) {
+    let list = list(path);
+    let mut extra = String::new();
+    let (status, answer) = if let Some(refused) = refusal(data, path, body) {
+        extra = refused.0;
+        (refused.1, refused.2)
+    } else if method == "POST" {
+        (200, graphql(data, access, body.as_bytes()).to_string())
+    } else if !access {
+        (404, json!({ "message": "Not Found" }).to_string())
+    } else if path == "/rate_limit" {
+        match &data.rate_limit {
+            Some(answer) => (200, answer.to_string()),
+            None => (404, json!({ "message": "Not Found" }).to_string()),
+        }
+    } else if list.is_some_and(|list| data.broken.contains(&list)) {
+        (500, json!({ "message": "broken" }).to_string())
+    } else if path.contains("/issues/events") {
+        let (body, header) = paged(base, path, events(data, path));
+        extra = header;
+        (200, body)
+    } else if path.contains("/issues/comments") {
+        let (body, header) = paged(base, path, comments(data, path));
+        extra = header;
+        (200, body)
+    } else if path.contains("/milestones?") {
+        let page: usize = path
+            .split_once("&page=")
+            .and_then(|(_, page)| page.parse().ok())
+            .unwrap_or(1);
+        let items = data.milestones.iter().skip((page - 1) * 100).take(100);
+        (200, Value::Array(items.cloned().collect()).to_string())
+    } else if !path.contains('?') {
+        single(data, path)
+    } else {
+        let (body, header) = paged(base, path, listed(data, path));
+        extra = header;
+        (200, body)
+    };
+    (status, answer, extra)
 }
 
 /// The headers of a request, by their name in lower case.
@@ -454,11 +532,11 @@ fn read_headers(reader: &mut impl BufRead) -> std::io::Result<BTreeMap<String, S
 
 /// The header lines, status and body of the refusal of `path`, when
 /// [`Data::refusals`] has one.
-fn refusal(data: &Data, path: &str) -> Option<(String, u16, String)> {
+fn refusal(data: &Data, path: &str, body: &str) -> Option<(String, u16, String)> {
     let refused = data
         .refusals
         .iter()
-        .find(|refused| path.contains(refused.path))?;
+        .find(|refused| path.contains(refused.path) || body.contains(refused.path))?;
     let answer = if refused.status == 200 {
         json!({ "errors": [{ "type": refused.message, "message": "the quota is spent" }] })
     } else {
@@ -499,12 +577,13 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
         .split_once("&page=")
         .and_then(|(_, page)| page.parse().ok())
         .unwrap_or(1);
+    let per_page = page_size(path, data.events_per_page);
     let items: Vec<_> = data
         .events
         .iter()
         .rev()
-        .skip((page - 1) * data.events_per_page)
-        .take(data.events_per_page)
+        .skip((page - 1) * per_page)
+        .take(per_page)
         .map(|(id, number)| {
             let mut issue = json!({ "number": number });
             if data.pull_requests.contains_key(number) {
@@ -513,13 +592,21 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
             json!({ "id": id, "issue": issue })
         })
         .collect();
-    let next = (page * data.events_per_page < data.events.len()).then_some(page + 1);
+    let next = (page * per_page < data.events.len()).then_some(page + 1);
     (Value::Array(items), next)
 }
 
 fn parameter<'a>(path: &'a str, name: &str) -> Option<&'a str> {
     path.split(['?', '&'])
         .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The size of a page of `path`: what it asks for, or the smaller `limit` of a
+/// test.
+fn page_size(path: &str, limit: usize) -> usize {
+    parameter(path, "per_page")
+        .and_then(|size| size.parse().ok())
+        .map_or(limit, |size: usize| size.min(limit))
 }
 
 fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
@@ -597,7 +684,7 @@ fn listed(data: &Data, path: &str) -> (Value, Option<usize>) {
             }),
     );
     items.sort_by(|a, b| b.0.cmp(&a.0));
-    let per_page = data.issues_per_page;
+    let per_page = page_size(path, data.issues_per_page);
     let next = (page * per_page < items.len()).then_some(page + 1);
     let items = items
         .into_iter()
@@ -1585,6 +1672,133 @@ fn new_events_are_read_over_pages_down_to_the_last_one_seen() -> TestResult {
 }
 
 #[test]
+fn new_events_beyond_one_page_of_30_are_all_read() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        if let Some(issue) = data.issues.get_mut(&2) {
+            issue.body = "by event".to_owned();
+        }
+        // The oldest new event, which alone names issue 2, is the 31st.
+        data.events.push((11, 2));
+        data.events.extend((12..=41).map(|id| (id, 1)));
+    }
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    let pages: Vec<_> = fixture
+        .server
+        .take_requests()
+        .into_iter()
+        .filter(|request| list(&request.path) == Some("events"))
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            "/repos/o/r/issues/events?per_page=30",
+            "/repos/o/r/issues/events?per_page=30&page=2"
+        ]
+    );
+    let issue = fixture.mirror()?.issue(2)?.ok_or("issue 2 is missing")?;
+    assert_eq!(issue.body, "by event");
+    Ok(())
+}
+
+#[test]
+fn about_1000_new_events_are_read_and_more_than_34_pages_are_not() -> TestResult {
+    for (new, outcome) in [(1000, Outcome::Incremental), (1021, Outcome::Full)] {
+        let fixture = Fixture::synced()?;
+        let events = (11..11 + new).map(|id| (id, 1));
+        fixture.server.data().events.extend(events);
+
+        assert_eq!(fixture.refresh()?.outcome, outcome, "{new}");
+
+        let pages = fixture
+            .server
+            .take_requests()
+            .iter()
+            .filter(|request| list(&request.path) == Some("events"))
+            .count();
+        assert_eq!(pages, 34, "{new}");
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_issues_beyond_one_page_of_30_are_all_read() -> TestResult {
+    // The list also names the issue of the watermark: 30 and 31 entries.
+    for (new, second_page, since) in [
+        (29, false, "2026-12-01T00:00:03Z"),
+        (30, true, "2026-12-10T00:00:33Z"),
+    ] {
+        let fixture = Fixture::synced()?;
+        let numbers = 4..4 + new;
+        {
+            let mut data = fixture.server.data();
+            for number in numbers.clone() {
+                data.issues.insert(number, fake_issue(number));
+                update_issue(&mut data, number, &format!("2026-12-10T00:00:{number:02}Z"));
+            }
+        }
+
+        fixture.refresh()?;
+
+        let pages: Vec<_> = fixture
+            .server
+            .take_requests()
+            .into_iter()
+            .filter(|request| list(&request.path) == Some("issues"))
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(pages.len(), 1 + usize::from(second_page), "{pages:?}");
+        assert!(pages[0].contains("&per_page=30&"), "{pages:?}");
+        let mirror = fixture.mirror()?;
+        for number in numbers {
+            assert!(mirror.issue(number)?.is_some(), "{new}: {number}");
+        }
+        assert_eq!(mirror.sync_state()?.since.as_deref(), Some(since), "{new}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_store_with_the_etags_of_pages_of_100_refreshes_incrementally() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut mirror = fixture.mirror()?;
+        let mut state = mirror.sync_state()?;
+        state.etags = state
+            .etags
+            .into_iter()
+            .map(|(url, etag)| {
+                let old = if url.contains("/milestones?") {
+                    url
+                } else {
+                    url.replace("per_page=30", "per_page=100")
+                };
+                (old, etag)
+            })
+            .collect();
+        mirror.write_sync_state(&state)?;
+    }
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    let first = fixture.server.take_requests();
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+    let second = fixture.server.take_requests();
+
+    for name in ["events", "issues"] {
+        let request = asked_list(&first, name)?;
+        assert!(request.path.contains("per_page=30"), "{}", request.path);
+        assert_eq!(request.if_none_match, None, "{name}");
+        assert_eq!(asked_list(&second, name)?.status, 304, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn too_many_new_events_cause_a_full_resync() -> TestResult {
     let fixture = Fixture::synced()?;
     {
@@ -1592,15 +1806,15 @@ fn too_many_new_events_cause_a_full_resync() -> TestResult {
         change_everything(&mut data);
         data.issues.remove(&3);
         data.events_per_page = 1;
-        data.events.extend((12..=30).map(|id| (id, 1)));
+        data.events.extend((12..=50).map(|id| (id, 1)));
     }
 
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Full);
-    // Ten pages of events and the three lists that are dropped, then the
+    // 34 pages of events and the three lists that are dropped, then the
     // comments and the milestones in full.
-    assert_eq!(refresh.cost.rest_calls, 15);
+    assert_eq!(refresh.cost.rest_calls, 39);
     assert_changed(&fixture)?;
     let mirror = fixture.mirror()?;
     assert_eq!(mirror.issue(3)?, None);
@@ -3178,6 +3392,217 @@ fn a_blocker_that_is_forbidden_is_unknown_but_a_spent_quota_fails_the_refresh() 
     Ok(())
 }
 
+const ISSUE_QUERY: &str = "issue(number: ";
+const PULL_REQUEST_QUERY: &str = "pullRequest(number: ";
+
+fn is_query(method: &str, _: &str) -> bool {
+    method == "POST"
+}
+
+fn is_blocker(_: &str, path: &str) -> bool {
+    path.starts_with("/repos/o/other/")
+}
+
+/// A synced repository in which issue 1 changed and pull request 4 is new, with
+/// the two queries for them held until both have arrived.
+fn one_issue_and_one_pull_request_changed() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        let issue = data.issues.get_mut(&1).ok_or("no issue 1")?;
+        "[PBI] changed".clone_into(&mut issue.title);
+        "2026-12-02T00:00:00Z".clone_into(&mut issue.updated_at);
+        data.pull_requests
+            .insert(4, fake_pull_request("2026-12-02T00:00:00Z"));
+        data.events.extend([(11, 1), (12, 4)]);
+        data.meeting = Some(Meeting::new(2, is_query));
+    }
+    Ok(fixture)
+}
+
+fn queries(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .count()
+}
+
+#[test]
+fn the_changed_issues_and_pull_requests_are_read_at_the_same_time() -> TestResult {
+    let fixture = one_issue_and_one_pull_request_changed()?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(refresh.cost.rest_calls, 4);
+    // Each of the two has a further page of labels.
+    assert_eq!(refresh.cost.graphql_points, 4);
+    assert_eq!(queries(&fixture.server.take_requests()), 4);
+    let issue = fixture.mirror()?.issue(1)?.ok_or("no issue 1")?;
+    assert_eq!(issue.title, "[PBI] changed");
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_query_of_the_two_is_waited_for_and_the_one_of_the_issues_comes_first() -> TestResult {
+    let issues = Refused::new(ISSUE_QUERY, 500, "", "no issues");
+    let pulls = Refused::new(PULL_REQUEST_QUERY, 500, "", "no pull requests");
+    // The refused queries, the error that is returned, and the queries sent and
+    // points spent: the other one reads its further page too.
+    for (refused, message, sent, points) in [
+        (vec![pulls.clone(), issues.clone()], "no issues", 2, "0"),
+        (vec![issues], "no issues", 3, "2"),
+        (vec![pulls], "no pull requests", 3, "2"),
+    ] {
+        let fixture = one_issue_and_one_pull_request_changed()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refused;
+            // The error of the issues comes last.
+            data.slow_request = Some((ISSUE_QUERY, Duration::from_millis(200)));
+        }
+        let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let mirror = fixture.mirror()?;
+            let state = mirror.sync_state()?;
+            Ok((state, mirror.issue(1)?, pull_requests(&fixture)?))
+        };
+        let before = copy()?;
+
+        let Err(error) = fixture.refresh() else {
+            return Err("the refresh did not fail".into());
+        };
+
+        assert!(error.to_string().ends_with(message), "{error}");
+        assert_eq!(copy()?, before, "{message}");
+        assert_eq!(queries(&fixture.server.take_requests()), sent, "{message}");
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        let last = log.lines().last().ok_or("an empty log")?;
+        assert_eq!(last.split('\t').nth(3), Some(points), "{log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_of_the_two_queries_starts_the_wait() -> TestResult {
+    for query in [ISSUE_QUERY, PULL_REQUEST_QUERY] {
+        let fixture = one_issue_and_one_pull_request_changed()?;
+        fixture.server.data().refusals = vec![Refused::new(
+            query,
+            429,
+            "retry-after: 600\r\n",
+            "slow down",
+        )];
+
+        assert!(fixture.refresh().is_err(), "{query}");
+        fixture.server.take_requests();
+        assert!(fixture.refresh().is_err(), "{query}");
+
+        assert_eq!(fixture.server.take_requests().len(), 0, "{query}");
+    }
+    Ok(())
+}
+
+/// Issue 1 is open and blocked by the issues 10 to 19 of `o/other`, all open;
+/// their reads are held until four have arrived.
+fn block_by_ten(fixture: &Fixture) -> Result<Arc<Meeting>, Box<dyn Error + Send + Sync>> {
+    let meeting = Meeting::new(4, is_blocker);
+    let mut data = fixture.server.data();
+    let issue = data.issues.get_mut(&1).ok_or("no issue 1")?;
+    issue.open = true;
+    issue.blocked_by = (10..20)
+        .map(|number| ("other".to_owned(), number))
+        .collect();
+    "2026-12-02T00:00:00Z".clone_into(&mut issue.updated_at);
+    data.elsewhere = (10..20)
+        .map(|number| (format!("o/other/issues/{number}"), ("open", None)))
+        .collect();
+    data.events.push((11, 1));
+    data.meeting = Some(Arc::clone(&meeting));
+    Ok(meeting)
+}
+
+fn blocker_requests(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| is_blocker(&request.method, &request.path))
+        .count()
+}
+
+#[test]
+fn the_blockers_in_other_repositories_are_read_four_at_once() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let meeting = block_by_ten(&fixture)?;
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(meeting.most(), 4);
+    // The four lists and each blocker once.
+    assert_eq!(refresh.cost.rest_calls, 14);
+    assert_eq!(blocker_requests(&fixture.server.take_requests()), 10);
+    let answer = fixture.mirror()?.blocked()?;
+    let blocked = answer.result.first().ok_or("nothing is blocked")?;
+    assert_eq!(blocked.blockers.len(), 10);
+    assert!(
+        blocked
+            .blockers
+            .iter()
+            .all(|blocker| blocker.state == Some(State::Open))
+    );
+    Ok(())
+}
+
+#[test]
+fn after_a_failed_blocker_read_no_further_one_starts_and_the_first_is_reported() -> TestResult {
+    let fixture = Fixture::synced()?;
+    block_by_ten(&fixture)?;
+    {
+        let mut data = fixture.server.data();
+        data.refusals = vec![
+            Refused::new("/o/other/issues/10", 500, "", "the first is broken"),
+            Refused::new("/o/other/issues/", 500, "", "broken"),
+        ];
+        // The first one is answered last.
+        data.slow_request = Some(("/o/other/issues/10", Duration::from_millis(200)));
+    }
+    let before = fixture.mirror()?.issue(1)?;
+
+    let Err(error) = fixture.refresh() else {
+        return Err("the refresh did not fail".into());
+    };
+
+    assert!(
+        error.to_string().ends_with("the first is broken"),
+        "{error}"
+    );
+    assert_eq!(fixture.mirror()?.issue(1)?, before);
+    let requests = fixture.server.take_requests();
+    assert_eq!(blocker_requests(&requests), 4);
+    // Four lists and four blockers, and the two queries of the issue.
+    let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+    assert!(log.ends_with("\tgithub.com/o/r\t8\t2\t2\n"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_of_the_parallel_blockers_starts_the_wait() -> TestResult {
+    let fixture = Fixture::synced()?;
+    block_by_ten(&fixture)?;
+    fixture.server.data().refusals = vec![Refused::new(
+        "/o/other/issues/12",
+        429,
+        "retry-after: 600\r\n",
+        "slow down",
+    )];
+
+    assert!(fixture.refresh().is_err());
+    fixture.server.take_requests();
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(fixture.server.take_requests().len(), 0);
+    Ok(())
+}
+
 fn fake_milestone(number: u64, title: &str) -> Value {
     json!({
         "number": number,
@@ -4271,6 +4696,147 @@ fn the_status_names_the_wait_of_the_token_a_refresh_would_use() -> TestResult {
     Ok(())
 }
 
+/// The record of the last failed refresh, beside the database.
+fn failure_record(fixture: &Fixture) -> PathBuf {
+    fixture.root.0.join("github.com/o/r/last-failure.json")
+}
+
+/// What `status` says of the last failed refresh.
+fn last_failure(fixture: &Fixture) -> pinax::Result<(Option<String>, Option<String>)> {
+    let status = fixture.mirror()?.status()?;
+    Ok((status.last_failure_at, status.last_failure_reason))
+}
+
+#[test]
+fn a_failed_refresh_is_recorded_until_one_succeeds() -> TestResult {
+    let fixture = Fixture::synced()?;
+    assert_eq!(last_failure(&fixture)?, (None, None));
+    fixture.server.data().issues.insert(4, fake_issue(4));
+    fixture.server.data().events.push((11, 4));
+    fixture.mirror()?.mark_stale(&[1])?;
+    let copy = |fixture: &Fixture| -> pinax::Result<_> {
+        let mirror = fixture.mirror()?;
+        let status = mirror.status()?;
+        let issues: Vec<_> = (1..=4)
+            .map(|number| mirror.issue(number))
+            .collect::<pinax::Result<_>>()?;
+        let comments = mirror.comments(1)?;
+        Ok((
+            issues,
+            comments,
+            mirror.sync_state()?,
+            mirror.stale()?,
+            status.last_refresh,
+        ))
+    };
+    let before = copy(&fixture)?;
+
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad secret-token")];
+    fixture.environment.wait(31);
+    let time = printed(clock(&fixture.environment) - START);
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+
+    assert_eq!(copy(&fixture)?, before);
+    let (at, reason) = last_failure(&fixture)?;
+    assert_eq!(at, Some(time));
+    let reason = reason.ok_or("no reason")?;
+    assert!(reason.contains("401 Bad <token>"), "{reason}");
+    assert!(!reason.contains('?'), "{reason}");
+    assert!(error.to_string().contains('?'), "{error}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(failure_record(&fixture))?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // A later failure replaces the record.
+    fixture.server.data().refusals = vec![Refused::new("/", 404, "", "Not Found")];
+    fixture.environment.wait(31);
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    let (at, reason) = last_failure(&fixture)?;
+    assert_eq!(at, Some(printed(clock(&fixture.environment) - START)));
+    assert!(reason.ok_or("no reason")?.contains("404 Not Found"));
+
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    assert_eq!(last_failure(&fixture)?, (None, None));
+    assert!(!failure_record(&fixture).exists());
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_sends_no_request_records_nothing() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    let recorded = last_failure(&fixture)?;
+    assert!(recorded.0.is_some());
+    fixture.server.take_requests();
+
+    // During the wait, and without a token.
+    fixture.environment.wait(1);
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    let nobody = FakeEnvironment::new(&fixture.root.0, &[("github.com", &fixture.server)]);
+    assert!(forced(&fixture, &nobody, "r").is_err());
+
+    assert!(fixture.server.take_requests().is_empty());
+    assert_eq!(last_failure(&fixture)?, recorded);
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_refresh_records_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad credentials")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    assert!(!failure_record(&fixture).exists());
+
+    fixture.mirror()?.discard_unfilled()?;
+    assert!(!fixture.root.0.join("github.com/o/r").exists());
+
+    // The same failure of a filled copy is recorded.
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad credentials")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    assert!(failure_record(&fixture).is_file());
+    Ok(())
+}
+
+#[test]
+fn a_failure_record_that_cannot_be_written_does_not_change_the_error() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // A directory where the file belongs.
+    fs::create_dir_all(failure_record(&fixture).join("in-the-way"))?;
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad credentials")];
+
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+
+    assert!(
+        matches!(error, pinax::sync::Error::Http { status: 401, .. }),
+        "{error}"
+    );
+    assert_eq!(last_failure(&fixture)?, (None, None));
+    let names: Vec<_> = fs::read_dir(fixture.root.0.join("github.com/o/r"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_string_lossy().starts_with("last-failure.json.")),
+        "{names:?}"
+    );
+
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    Ok(())
+}
+
 /// An answer of `GET /rate_limit` with this much of 5000 left of each.
 fn quota(core: u64, graphql: u64) -> Value {
     let resource = |remaining| json!({ "limit": 5000, "remaining": remaining });
@@ -4368,6 +4934,31 @@ fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> Tes
 
     assert_eq!(fixture.server.take_requests().len(), 1);
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    let (at, reason) = last_failure(&fixture)?;
+    // 24 hours and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-21T00:00:31Z"));
+    let reason = reason.ok_or("no reason")?;
+    assert!(reason.contains("429 too many"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn a_due_full_resync_that_cannot_ask_for_the_quota_is_recorded() -> TestResult {
+    let mut fixture = aged_resync(25)?;
+    // Nothing listens there once the listener is dropped.
+    let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    fixture
+        .environment
+        .servers
+        .insert("github.com".to_owned(), format!("http://{closed}"));
+
+    assert!(fixture.refresh().is_err());
+
+    let (at, reason) = last_failure(&fixture)?;
+    // 25 hours and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-21T01:00:31Z"));
+    let reason = reason.ok_or("no reason")?;
+    assert!(reason.contains("/rate_limit"), "{reason}");
     Ok(())
 }
 
@@ -4414,7 +5005,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
     {
         let mut data = fixture.server.data();
         data.events_per_page = 1;
-        data.events.extend((12..=30).map(|id| (id, 1)));
+        data.events.extend((12..=50).map(|id| (id, 1)));
     }
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
     assert_eq!(fixture.mirror()?.issue(2)?, None);

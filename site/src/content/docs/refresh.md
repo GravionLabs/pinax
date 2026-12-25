@@ -67,13 +67,13 @@ The first query after that time refreshes again, and a successful refresh remove
 
 ## What a refresh reads
 
-The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL.
+The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments and the milestones in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
 
-The four lists are asked for at the same time; the further pages of one list follow each other, and the GraphQL queries come after the lists. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others, and its cost has all of them.
+The four lists are asked for at the same time; the further pages of one list follow each other. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
 
 ### When the watermark moves
 
-The changed issues and the changed comments are asked for with `since=<watermark>`, and each list has a watermark of its own. It stays where it is while the list is one page (up to 100 entries), so that the next refresh asks the same URL with its `ETag` and pays nothing when nothing changed. An issue or pull request the list names again with the `updatedAt` of the copy is not fetched again, and a comment listed again replaces its copy. When GraphQL does not know a listed number yet, or answers with an older state than the list had, the `ETag` of the issue list is not kept, so that the next refresh gets the list again and reads it.
+The changed issues and the changed comments are asked for with `since=<watermark>`, and each list has a watermark of its own. It stays where it is while the list is one page (up to 30 changed issues, up to 100 changed comments), so that the next refresh asks the same URL with its `ETag` and pays nothing when nothing changed. An issue or pull request the list names again with the `updatedAt` of the copy is not fetched again, and a comment listed again replaces its copy. When GraphQL does not know a listed number yet, or answers with an older state than the list had, the `ETag` of the issue list is not kept, so that the next refresh gets the list again and reads it.
 
 The watermark moves to the newest `updated_at` of the list when the answer has a second page, and every [full resync](#full-resync) sets it anew.
 
@@ -107,11 +107,22 @@ Until it runs, deleted and transferred issues, deleted comments and renamed labe
 
 The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
 
+## What a failed refresh leaves
+
+The issues, comments, watermarks and stale marks stay as they are. Beside `store.db`, the file `last-failure.json` gets the time and the reason, readable by its owner only; [`pinax status`](/commands#refresh-and-status) shows both. The reason is one line of at most 500 characters, without the token and without the parameters of a URL. A successful refresh removes the file.
+
+Nothing is recorded:
+
+- when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer) or [the pause after an outage](#after-a-failed-connection), without a token or with a configuration that cannot be read,
+- when the first refresh of a repository fails, which leaves no file and no directory.
+
+A file that cannot be written changes neither the error nor the exit code of the refresh. A program that embeds an older pinax refreshes without removing the file, so a failure older than the last refresh can still show.
+
 ## Blockers in other repositories
 
-A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
+A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), up to 4 at the same time, and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
 
-`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh.
+`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh. After a failed request no further blocker is asked for.
 
 ## How fresh an answer is
 

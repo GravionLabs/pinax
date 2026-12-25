@@ -18,10 +18,11 @@ The [gh wrapper](/gh-wrapper) does not use these rules: there `gh` chooses the a
 
 ## Configuration file
 
-The file is optional: `${XDG_CONFIG_HOME:-~/.config}/pinax/config.toml`, on Windows `%APPDATA%\pinax\config.toml`. It names the account per host or owner, where a `<host>/<owner>` key wins over a `<host>` key, the default of `--max-age`, and what [`ready`](#what-ready-lists) lists:
+The file is optional: `${XDG_CONFIG_HOME:-~/.config}/pinax/config.toml`, on Windows `%APPDATA%\pinax\config.toml`. It names the account per host or owner, where a `<host>/<owner>` key wins over a `<host>` key, the default of `--max-age`, the size of the [`ETag` cache](/gh-wrapper#cache) of the gh wrapper, and what [`ready`](#what-ready-lists) lists:
 
 ```toml
 max-age = 60
+cache-size = 512
 ready-kinds = ["pbi", "bug", "task"]
 
 [accounts]
@@ -34,6 +35,7 @@ ready-kinds = ["pbi", "bug", "task"]
 ```sh
 pinax config list
 pinax config set max-age 60
+pinax config set cache-size 512
 pinax config set ready-kinds pbi,bug,task
 pinax config set accounts.github.com/GravionLabs GravionLabs
 pinax config get max-age
@@ -41,7 +43,7 @@ pinax config unset max-age
 pinax config path
 ```
 
-The keys are `max-age` (seconds), `project-status` (`true`, the default, or `false`: whether a refresh reads the [Project Status](/refresh#project-status), which needs a token with the scope `read:project`), `ready-kinds` and `hold-labels` (lists, see [What `ready` lists](#what-ready-lists)), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
+The keys are `max-age` (seconds), `cache-size` (the limit of the [`ETag` cache](/gh-wrapper#cache) in MiB, a whole number from 1 up, default 256; it is pruned at most once a minute, so it may be above the limit by what was stored in that minute), `project-status` (`true`, the default, or `false`: whether a refresh reads the [Project Status](/refresh#project-status), which needs a token with the scope `read:project`), `ready-kinds` and `hold-labels` (lists, see [What `ready` lists](#what-ready-lists)), `accounts.<host>` and `accounts.<host>/<owner>`. `set` creates the file when it is missing; `set` and `unset` keep the other entries and the comments. `set` asks `gh` whether it knows the account and writes only its name, never a token. An unknown key, an invalid value or an unknown account exits 1, and so does `get` of a key that is not set.
 
 The age a query accepts is `--max-age`, else `max-age` of the file, else 30 seconds. This also applies to the queries of the [MCP server](/mcp).
 
@@ -99,6 +101,7 @@ The state directory of the mirror is `${XDG_STATE_HOME:-~/.local/state}/pinax`, 
 - `<host>/<owner>/<repo>/store.db`: the copy of one repository, shared by all checkouts and worktrees. [`pinax status`](/commands#refresh-and-status) prints its path.
 - `refresh/<UTC day>.tsv`: the [cost of the refreshes](/refresh#cost).
 - `query/<UTC day>.tsv`: the [queries answered](/report#what-the-mirror-answered), without their arguments.
+- `<host>/<owner>/<repo>/last-failure.json`: the time and reason of the [last failed refresh](/refresh#what-a-failed-refresh-leaves) of the copy, until one succeeds.
 - `rate-limit/<host>/<SHA-256 of the token>/<Unix time>`: an empty file per refused refresh, named after the time until which [no refresh with that token asks GitHub](/refresh#after-a-rate-limit-answer). The token itself is not stored.
 - `outage/<host>/<Unix time>-<seconds>`: an empty file per failed connection or server error, named after the end and the length of [the pause of the host](/refresh#after-a-failed-connection). A successful refresh removes it.
 

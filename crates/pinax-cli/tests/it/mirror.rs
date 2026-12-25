@@ -418,6 +418,39 @@ fn config_takes_true_or_false_for_the_project_status() -> TestResult {
 }
 
 #[test]
+fn config_takes_a_whole_number_of_mib_for_the_cache_size() -> TestResult {
+    let fixture = Fixture::new()?;
+    let config = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let text = fixture.text(&[&["config"], args, &["--json"]].concat())?;
+        let answer: Value = serde_json::from_str(&text)?;
+        let schema = include_str!("../../../../schema/config.schema.json");
+        check(&answer, &serde_json::from_str(schema)?)?;
+        Ok(answer["settings"].clone())
+    };
+    let set = json!([{ "key": "cache-size", "value": 1 }]);
+
+    assert_eq!(config(&["set", "cache-size", "1"])?, set);
+    assert_eq!(config(&["get", "cache-size"])?, set);
+    assert_eq!(config(&["list"])?, set);
+    for value in ["0", "1.5", "big", ""] {
+        let out = fixture.pinax(&["config", "set", "cache-size", value])?;
+        assert_eq!(out.status.code(), Some(1), "{value:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("invalid value for cache-size: expected a whole number of MiB from 1 up"),
+            "{value:?}"
+        );
+    }
+    assert_eq!(fixture.text(&["config", "list"])?, "cache-size = 1\n");
+    assert_eq!(
+        config(&["unset", "cache-size"])?,
+        json!([{ "key": "cache-size", "value": null }])
+    );
+    assert_eq!(fixture.text(&["config", "list"])?, "");
+    Ok(())
+}
+
+#[test]
 fn ready_lists_the_kinds_of_the_settings() -> TestResult {
     let fixture = Fixture::new()?;
     // 2 is a PBI below the Feature 1, 3 is blocked by 2.
@@ -661,6 +694,45 @@ fn a_refused_refresh_exits_1_without_the_token() -> TestResult {
     let message = String::from_utf8_lossy(&out.stderr);
     assert!(message.contains("401"), "{message}");
     assert!(!message.contains("wrong-token"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn status_shows_why_the_last_refresh_failed_until_one_succeeds() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["last_failure_at"], Value::Null);
+    assert_eq!(json["last_failure_reason"], Value::Null);
+    assert!(
+        !fixture
+            .text(&["status", "--repo", "o/r"])?
+            .contains("failed")
+    );
+
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["refresh", "--repo", "o/r"])
+        .env("GH_TOKEN", "wrong-token")
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+
+    let json = fixture.json("status", &["status"])?;
+    let at = json["last_failure_at"].as_str().ok_or("no time")?;
+    let reason = json["last_failure_reason"].as_str().ok_or("no reason")?;
+    assert!(reason.contains("401"), "{reason}");
+    assert!(
+        !reason.contains("wrong-token") && !reason.contains('?'),
+        "{reason}"
+    );
+    let text = fixture.text(&["status", "--repo", "o/r"])?;
+    let line = format!("last failed refresh: {at}: {reason}");
+    assert!(text.lines().any(|found| found == line), "{text}");
+
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["last_failure_at"], Value::Null);
+    assert_eq!(json["last_failure_reason"], Value::Null);
     Ok(())
 }
 
@@ -1955,6 +2027,8 @@ fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
             "last_cost": null,
             "project_scope_missing": false,
             "rate_limited_until": null,
+            "last_failure_at": null,
+            "last_failure_reason": null,
         })
     );
     assert!(text.contains("never"), "{text}");
