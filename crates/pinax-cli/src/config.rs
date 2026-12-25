@@ -23,8 +23,8 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Set one key: `max-age`, `project-status`, `ready-kinds`, `hold-labels`,
-    /// `accounts.<host>` or `accounts.<host>/<owner>`
+    /// Set one key: `max-age`, `cache-size`, `project-status`, `ready-kinds`,
+    /// `hold-labels`, `accounts.<host>` or `accounts.<host>/<owner>`
     Set {
         /// The key of the setting
         key: String,

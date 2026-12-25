@@ -1,6 +1,6 @@
 //! The `gh` wrapper: `pinax gh …` logs one line per call, answers
 //! `gh issue view --json` from the mirror when it can do so exactly, revalidates
-//! plain REST reads, `gh pr view <n> --json` and the comments of `gh issue view`
+//! plain REST reads, `gh pr view --json` and the comments of `gh issue view`
 //! with an `ETag` cache (a `304` costs no quota) and runs every other call of
 //! the real `gh` unchanged. Of a read the caller revalidates itself (`-i` with
 //! an `If-*` header) it reads the status on the way through.
@@ -97,6 +97,7 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     let gh = Gh {
         path: real,
         skip: env::join_paths(&skip).unwrap_or_default(),
+        environment,
     };
     let reason = match mirror::answer(&gh, args, environment) {
         Ok((stdout, None)) => {
@@ -119,7 +120,7 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         Err(reason) => reason,
     };
     let mut unconfirmed = None;
-    let answer = pull::answer(&gh, args)
+    let answer = pull::answer(&gh, args, environment)
         .or_else(|| comments::answer(&gh, args, environment, &mut unconfirmed))
         .or_else(|| cache::answer(&gh, args));
     if let Some(answer) = answer {
@@ -249,12 +250,14 @@ fn reentered() -> bool {
 }
 
 /// The real `gh` and what its children have to know.
-struct Gh {
+struct Gh<'a> {
     path: PathBuf,
     skip: OsString,
+    /// Where the settings of the wrapper come from.
+    environment: &'a dyn Environment,
 }
 
-impl Gh {
+impl Gh<'_> {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
         command

@@ -69,7 +69,7 @@ The first query after that time refreshes again, and a successful refresh remove
 
 The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments and the milestones in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
 
-The four lists are asked for at the same time; the further pages of one list follow each other, and the GraphQL queries come after the lists. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others, and its cost has all of them.
+The four lists are asked for at the same time; the further pages of one list follow each other. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
 
 ### When the watermark moves
 
@@ -134,9 +134,9 @@ A file that cannot be written changes neither the error nor the exit code of the
 
 ## Blockers in other repositories
 
-A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
+A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), up to 4 at the same time, and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.
 
-`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh.
+`ready`, `blocked` and `tree` use that state. When the local copy of the other repository has a newer one, that one wins. A blocker the token cannot read stays unknown and counts as open; the refresh does not fail for it. A spent rate limit fails the refresh. After a failed request no further blocker is asked for.
 
 ## How fresh an answer is
 
@@ -146,4 +146,22 @@ A read that decides a write, for example claiming an issue, should read GitHub l
 
 ## Cost
 
-Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, and the REST calls answered with `304`, which GitHub does not charge. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, the REST calls answered with `304`, which GitHub does not charge, and the charged requests by kind. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+
+The last column has `<kind>:<count>` for each kind with a charged request, joined by `,`, in this order, and `-` when none was charged:
+
+| Kind | Requests |
+| --- | --- |
+| `issues` | the list of the issues |
+| `events` | `issues/events` |
+| `comments` | `issues/comments` |
+| `milestones` | the milestones |
+| `blockers` | one issue of another repository per [blocker](#blockers-in-other-repositories) |
+
+```text
+2026-12-25T07:00:00Z	github.com/o/r	5	2	3	issues:1,blockers:1
+```
+
+The kind is the route of the request, in an incremental refresh and in a full resync alike, and a further page of a list counts for its list. The counts add up to the REST calls minus those answered with `304`; a request that got no answer counts as charged, as it is among the REST calls. `GET /rate_limit` and the GraphQL queries are in none.
+
+[`pinax report`](/report) of pinax 0.22 and older skips a line with this column, so its sums miss the refreshes of a newer pinax on the same machine.

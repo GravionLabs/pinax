@@ -13,8 +13,10 @@
 //! While less than a fifth of the quota is left, that daily read waits, for
 //! 72 hours after the last one at most, and the refresh is incremental.
 //!
-//! The four lists of an incremental refresh are asked at the same time, in
-//! threads that end before the refresh does. The GraphQL queries follow them.
+//! The four lists of an incremental refresh are asked at the same time, then
+//! the changed issues and the changed pull requests, and the blockers in other
+//! repositories up to [`BLOCKER_READS`] at once, all in threads that end before
+//! the refresh does.
 //!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
@@ -48,6 +50,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, io, panic, thread};
 
@@ -61,9 +65,10 @@ pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
+use crate::report::{Charged, Route};
 use crate::store::{
-    self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
-    RefreshLock, RefreshState, Stale, State, SyncState, Update,
+    self, BlockerState, Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequest,
+    PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
 /// How long a refresh that ran without the lock waits for another process to
@@ -80,6 +85,8 @@ const CHANGE_PAGE: usize = 30;
 /// resync.
 const EVENT_PAGES: usize = 1000_usize.div_ceil(CHANGE_PAGE);
 const MILESTONE_PAGE: usize = 100;
+/// The most blockers in other repositories asked for at once.
+const BLOCKER_READS: usize = 4;
 
 /// How [`Mirror::refresh`] behaves.
 #[derive(Debug, Clone)]
@@ -280,6 +287,15 @@ pub fn configured_max_age(environment: &dyn Environment) -> Result<Option<u64>> 
     })
 }
 
+/// `cache-size` of the configuration file of `environment`, in MiB; `None`
+/// without a file or without the setting.
+pub(crate) fn configured_cache_size(environment: &dyn Environment) -> Result<Option<u64>> {
+    Ok(match configured(environment, &Key::CacheSize)? {
+        Some(Setting::Mebibytes(size)) => Some(size),
+        _ => None,
+    })
+}
+
 /// `project-status` of the configuration file of `environment`: whether a
 /// refresh reads the Project Status of issues. True without a file or without
 /// the setting.
@@ -465,7 +481,7 @@ impl Mirror {
             let _ = pause.failed(answered);
         }
         // A failed refresh used quota too; its own error matters more.
-        let logged = self.log_cost(client.cost, now);
+        let logged = self.log_cost(client.cost, client.charged, now);
         let applied = fetched.and_then(|(outcome, mut update)| {
             logged.map_err(Error::Log)?;
             update.refresh.last_refresh = Some(unix_seconds(now));
@@ -587,10 +603,7 @@ impl Mirror {
                 changed.pull_requests.insert(number);
             }
         }
-        let numbers: Vec<u64> = changed.issues.iter().copied().collect();
-        let mut issues = client.issues(&numbers)?;
-        let numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
-        let pull_requests = client.pull_requests(&numbers)?;
+        let (mut issues, pull_requests) = read_listed(client, &changed)?;
         // The merge of a pull request the store did not have marks its number
         // alone: the issues it closed are known just now, and an event may not
         // name them yet.
@@ -669,12 +682,14 @@ impl Mirror {
         let repo = self.names().2;
         wanted.retain(|blocker| blocker.repo != repo);
         let mut stored = self.blocker_states()?;
-        let mut states = BTreeMap::new();
-        for blocker in wanted {
-            let state = client.blocker_state(&blocker, stored.remove(&blocker))?;
-            states.extend(state.map(|state| (blocker, state)));
-        }
-        Ok(states)
+        let wanted = wanted
+            .into_iter()
+            .map(|blocker| {
+                let previous = stored.remove(&blocker);
+                (blocker, previous)
+            })
+            .collect();
+        read_blocker_states(client, wanted)
     }
 
     /// Adds the listed issues and pull requests that differ from their copy.
@@ -704,14 +719,17 @@ impl Mirror {
         let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
     }
 
-    fn log_cost(&self, cost: Cost, now: SystemTime) -> io::Result<()> {
+    fn log_cost(&self, cost: Cost, charged: Charged, now: SystemTime) -> io::Result<()> {
         if cost == Cost::default() {
             return Ok(());
         }
-        // The free requests come last: the columns before keep their meaning.
+        // New columns come last: the columns before keep their meaning.
         let columns = format!(
-            "{}\t{}\t{}",
-            cost.rest_calls, cost.graphql_points, cost.rest_not_modified
+            "{}\t{}\t{}\t{}",
+            cost.rest_calls,
+            cost.graphql_points,
+            cost.rest_not_modified,
+            charged.column()
         );
         self.append_log("refresh", now, &columns)
     }
@@ -840,6 +858,74 @@ fn read_lists(
     })
 }
 
+/// Reads the `changed` issues and pull requests at the same time. When one
+/// fails, the other one is waited for, and the error of the issues comes first;
+/// `client` has the cost of both.
+fn read_listed(
+    client: &mut Client<'_>,
+    changed: &Changed,
+) -> Result<(Vec<Issue>, Vec<PullRequest>)> {
+    let issue_numbers: Vec<u64> = changed.issues.iter().copied().collect();
+    let pull_numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
+    let mut other = client.sibling();
+    // The issues are read with `client` itself: it keeps what their queries
+    // learn about the scope for the Projects.
+    let (issues, pull_requests) = thread::scope(|scope| {
+        let pull_requests = scope.spawn(|| other.pull_requests(&pull_numbers));
+        (client.issues(&issue_numbers), joined(pull_requests))
+    });
+    client.join(&other);
+    Ok((issues?, pull_requests?))
+}
+
+/// Asks for the state of each of the `wanted` blockers, given with the stored
+/// one, up to [`BLOCKER_READS`] at once; one the token cannot read is left out.
+/// After a failure no further one is asked for, those asked already are waited
+/// for, and the error of the first one in the order of `wanted` is returned;
+/// `client` has the cost of all.
+fn read_blocker_states<'a>(
+    client: &mut Client<'a>,
+    wanted: Vec<(IssueRef, Option<BlockerState>)>,
+) -> Result<BTreeMap<IssueRef, BlockerState>> {
+    let threads = wanted.len().min(BLOCKER_READS);
+    let queue = Mutex::new(wanted.into_iter().enumerate());
+    let failed = AtomicBool::new(false);
+    let work = |mut client: Client<'a>| {
+        let mut answers = Vec::new();
+        while !failed.load(Ordering::SeqCst) {
+            // A statement of its own: the queue is free during the request.
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((index, (blocker, previous))) = next else {
+                break;
+            };
+            let answer = client.blocker_state(&blocker, previous);
+            failed.fetch_or(answer.is_err(), Ordering::SeqCst);
+            answers.push((index, blocker, answer));
+        }
+        (client, answers)
+    };
+    let done: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                let sibling = client.sibling();
+                scope.spawn(|| work(sibling))
+            })
+            .collect();
+        threads.into_iter().map(joined).collect()
+    });
+    let mut answers = Vec::new();
+    for (sibling, more) in done {
+        client.join(&sibling);
+        answers.extend(more);
+    }
+    answers.sort_by_key(|(index, ..)| *index);
+    let mut states = BTreeMap::new();
+    for (_, blocker, answer) in answers {
+        states.extend(answer?.map(|state| (blocker, state)));
+    }
+    Ok(states)
+}
+
 /// The answer to one read, with its `ETag`s and the client that has its cost.
 struct Asked<'a, T> {
     answer: Result<T>,
@@ -921,7 +1007,7 @@ fn read_events(
         last_id,
         complete: true,
     };
-    let mut page = client.get(&url, stored.map(String::as_str))?;
+    let mut page = client.get(Route::Events, &url, stored.map(String::as_str))?;
     if matches!(page, Page::NotModified) {
         etags.extend(stored.map(|etag| (url, etag.clone())));
         return Ok(events);
@@ -953,7 +1039,7 @@ fn read_events(
         }
         match next {
             Some(next) if !reached && !full && count < EVENT_PAGES => {
-                page = client.get(&next, None)?;
+                page = client.get(Route::Events, &next, None)?;
             }
             next => {
                 events.complete = reached || next.is_none();
@@ -983,15 +1069,16 @@ fn read_changed(
         items: Vec::new(),
         since: state.since.clone(),
     };
-    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-        Page::NotModified => {
-            etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok(changed);
-        }
-        Page::Modified { items, etag, next } => (items, etag, next),
-    };
+    let (mut items, etag, next) =
+        match client.get(Route::Issues, &url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok(changed);
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
     let paged = next.is_some();
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Issues, &mut items, next)?;
     for item in &items {
         let (Some(number), Some(updated_at)) =
             (item["number"].as_u64(), item["updated_at"].as_str())
@@ -1051,7 +1138,7 @@ fn read_milestones(
             "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
         ));
         let etag = stored.get(&url).filter(|_| conditional);
-        match client.get(&url, etag.map(String::as_str))? {
+        match client.get(Route::Milestones, &url, etag.map(String::as_str))? {
             Page::NotModified => {
                 let Some(etag) = etag else {
                     return Err(Error::Response(format!("{url} answered 304 unasked")));
@@ -1090,14 +1177,14 @@ fn all_comments(client: &mut Client<'_>) -> Result<(Vec<Comment>, Option<String>
     let url = client.repository_url("issues/comments?sort=created&direction=desc&per_page=100");
     let Page::Modified {
         mut items, next, ..
-    } = client.get(&url, None)?
+    } = client.get(Route::Comments, &url, None)?
     else {
         return Err(Error::Response(format!("{url} answered 304 unasked")));
     };
     // Of the first page only: a later page may hold an edit made during the
     // listing, and a newer watermark would skip other edits made until then.
     let since = newest_update(&items).map(str::to_owned);
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Comments, &mut items, next)?;
     Ok((issue_comments(&items)?, since))
 }
 
@@ -1116,15 +1203,16 @@ fn read_changed_comments(
     }
     let url = client.repository_url(&path);
     let stored = state.etags.get(&url);
-    let (mut items, etag, next) = match client.get(&url, stored.map(String::as_str))? {
-        Page::NotModified => {
-            etags.extend(stored.map(|etag| (url, etag.clone())));
-            return Ok((Vec::new(), since.map(str::to_owned)));
-        }
-        Page::Modified { items, etag, next } => (items, etag, next),
-    };
+    let (mut items, etag, next) =
+        match client.get(Route::Comments, &url, stored.map(String::as_str))? {
+            Page::NotModified => {
+                etags.extend(stored.map(|etag| (url, etag.clone())));
+                return Ok((Vec::new(), since.map(str::to_owned)));
+            }
+            Page::Modified { items, etag, next } => (items, etag, next),
+        };
     let paged = next.is_some();
-    client.rest_of(&mut items, next)?;
+    client.rest_of(Route::Comments, &mut items, next)?;
     let newest = watermark(since, &items, paged);
     if newest == since {
         // An ETag belongs to one URL: a moved watermark asks another one.
