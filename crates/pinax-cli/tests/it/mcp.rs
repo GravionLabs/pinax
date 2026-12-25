@@ -1,9 +1,11 @@
 //! `pinax mcp` over stdio against a local fake server.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -635,7 +637,7 @@ fn what_cannot_be_answered_is_an_error_and_the_server_goes_on() -> TestResult {
         ("milestone", json!({ "title": "M9" }), "no milestone \"M9\""),
         ("show", json!({}), "missing field `nr`"),
         ("show", json!({ "nr": -1 }), "invalid value"),
-        ("ready", json!({ "repo": "x/y" }), "unknown field `repo`"),
+        ("ready", json!({ "label": "x" }), "unknown field `label`"),
     ] {
         let result = server.call(name, &arguments)?;
         assert_eq!(result["isError"], true, "{name} {arguments}");
@@ -781,16 +783,8 @@ fn during_the_wait_of_a_rate_limit_the_tools_ask_nothing() -> TestResult {
 }
 
 #[test]
-fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
+fn the_repository_is_taken_from_origin() -> TestResult {
     let fixture = Fixture::new()?;
-    let out = fixture
-        .command(env!("CARGO_BIN_EXE_pinax"))
-        .arg("mcp")
-        .output()?;
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(out.stdout, Vec::<u8>::new());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--repo"));
-
     for args in [
         &["init", "-q"][..],
         &["remote", "add", "origin", "git@github.com:o/r.git"],
@@ -923,5 +917,217 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
         lines,
         ["show", "search", "ready"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
     );
+    Ok(())
+}
+
+/// Each tool with arguments it answers.
+const EACH: [(&str, &str); 10] = [
+    ("list", "{}"),
+    ("ready", "{}"),
+    ("blocked", "{}"),
+    ("show", r#"{"nr":2}"#),
+    ("tree", r#"{"nr":1}"#),
+    ("milestone", r#"{"title":"M1"}"#),
+    ("search", r#"{"query":"comment"}"#),
+    ("prs", "{}"),
+    ("refresh", "{}"),
+    ("status", "{}"),
+];
+
+/// The arguments of [`EACH`] with `repo`.
+fn with_repo(arguments: &str, repo: &str) -> Result<Value, Box<dyn Error>> {
+    let mut arguments: Value = serde_json::from_str(arguments)?;
+    arguments["repo"] = json!(repo);
+    Ok(arguments)
+}
+
+fn filled(fixture: &Fixture, repo: &str) -> TestResult {
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["refresh", "--repo", repo])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(())
+}
+
+/// Every file and directory below `directory`.
+fn entries(directory: &Path) -> Result<BTreeSet<PathBuf>, Box<dyn Error>> {
+    let mut found = BTreeSet::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.extend(entries(&entry.path())?);
+        }
+        found.insert(entry.path());
+    }
+    Ok(found)
+}
+
+fn error_of(result: &Value) -> Result<&str, Box<dyn Error>> {
+    assert_eq!(result["isError"], true, "{result}");
+    Ok(result["content"][0]["text"].as_str().ok_or("no text")?)
+}
+
+#[test]
+fn each_tool_takes_a_repo_and_answers_for_that_copy() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    let retitle = |title: &str| {
+        fs::write(
+            fixture.root.join("changed.json"),
+            json!({ "2": { "title": title } }).to_string(),
+        )
+    };
+    retitle("[PBI] of the other")?;
+    filled(&fixture, "o/other")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    assert_eq!(tools.len(), EACH.len());
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["properties"]["repo"]["type"], "string");
+    }
+
+    for (name, arguments) in EACH {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .ok_or("no tool")?;
+        let result = server.call(name, &with_repo(arguments, "O/Other")?)?;
+        assert_eq!(result["isError"], Value::Null, "{name}: {result}");
+        check(&result["structuredContent"], &tool["outputSchema"])?;
+    }
+    let title = |server: &mut Server, arguments: Value| -> Result<Value, Box<dyn Error>> {
+        Ok(server.call("show", &arguments)?["structuredContent"]["result"]["title"].clone())
+    };
+    let other = json!({ "nr": 2, "repo": "github.com/o/other" });
+    assert_eq!(title(&mut server, other.clone())?, "[PBI] of the other");
+    assert_eq!(title(&mut server, json!({ "nr": 2 }))?, "[PBI] two");
+    // `null` is as no `repo`.
+    let null = json!({ "nr": 2, "repo": null });
+    assert_eq!(title(&mut server, null)?, "[PBI] two");
+    let status = server.call("status", &json!({ "repo": "o/other" }))?;
+    let repository = &status["structuredContent"]["repository"];
+    assert_eq!(repository, "github.com/o/other");
+
+    retitle("[PBI] retitled")?;
+    server.call("refresh", &json!({ "repo": "o/other", "full": true }))?;
+    assert_eq!(title(&mut server, other)?, "[PBI] retitled");
+    assert_eq!(title(&mut server, json!({ "nr": 2 }))?, "[PBI] two");
+    Ok(())
+}
+
+#[test]
+fn a_repo_without_a_copy_is_an_error_that_creates_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let before = entries(&fixture.root)?;
+    let requests = fixture.requests();
+    for (name, arguments) in EACH {
+        let result = server.call(name, &with_repo(arguments, "o/none")?)?;
+        let text = error_of(&result)?;
+        assert!(
+            text.contains("`pinax refresh --repo github.com/o/none`"),
+            "{name}: {text}"
+        );
+    }
+    assert_eq!(entries(&fixture.root)?, before);
+    assert_eq!(fixture.requests(), requests);
+    Ok(())
+}
+
+#[test]
+fn a_repo_that_is_wrong_or_comes_with_an_owner_is_an_error() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    for name in ["ready", "blocked", "milestone", "list"] {
+        let result = server.call(name, &json!({ "repo": "o/r", "owner": "o" }))?;
+        let text = error_of(&result)?;
+        assert!(text.contains("either `repo` or `owner`"), "{name}: {text}");
+    }
+    for (repo, message) in [
+        (json!("r"), "invalid repo"),
+        (json!("o/.."), "invalid repo"),
+        (json!(5), "invalid type"),
+    ] {
+        let result = server.call("ready", &json!({ "repo": repo }))?;
+        let text = error_of(&result)?;
+        assert!(text.contains(message), "{repo}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn outside_a_clone_each_call_names_its_repository_or_owner() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    let mut server = Server::start(&fixture, &[], None)?;
+    let before = entries(&fixture.root)?;
+    for (name, arguments) in EACH {
+        let result = server.call(name, &serde_json::from_str(arguments)?)?;
+        let text = error_of(&result)?;
+        assert!(text.contains("argument `repo`"), "{name}: {text}");
+    }
+    assert_eq!(entries(&fixture.root)?, before);
+
+    for (name, arguments) in EACH {
+        let result = server.call(name, &with_repo(arguments, "o/r")?)?;
+        assert_eq!(result["isError"], Value::Null, "{name}: {result}");
+    }
+    let status = server.call("status", &json!({ "repo": "o/r" }))?;
+    let repository = &status["structuredContent"]["repository"];
+    assert_eq!(repository, "github.com/o/r");
+    for name in ["ready", "blocked", "milestone"] {
+        let result = server.call(name, &json!({ "owner": "o" }))?;
+        assert_eq!(result["isError"], Value::Null, "{name}: {result}");
+    }
+    server.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_repo_without_a_host_is_on_the_host_of_the_server() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &["--repo", "ghe.example.com/o/r"], None)?;
+    let result = server.call("list", &json!({ "repo": "o/none" }))?;
+    let text = error_of(&result)?;
+    assert!(text.contains("--repo ghe.example.com/o/none`"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn each_description_names_the_gh_command_it_replaces() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let replaced = [
+        ("list", "`gh issue list`"),
+        ("ready", "`gh issue list --label ready`"),
+        ("blocked", "`gh issue list`"),
+        ("show", "`gh issue view`"),
+        (
+            "tree",
+            "`gh api repos/{owner}/{repo}/issues/{nr}/sub_issues`",
+        ),
+        ("milestone", "`gh api repos/{owner}/{repo}/milestones`"),
+        ("search", "`gh search issues`"),
+        ("prs", "`gh pr list`"),
+        ("refresh", "`gh issue list`"),
+        ("status", "`gh api rate_limit`"),
+    ];
+    assert_eq!(tools.len(), replaced.len());
+    for (name, command) in replaced {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .ok_or("no tool")?;
+        let description = tool["description"].as_str().ok_or("no description")?;
+        let (_, said) = description.split_once("replaces ").ok_or(name)?;
+        assert!(said.contains(command), "{name}: {description}");
+    }
     Ok(())
 }

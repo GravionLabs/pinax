@@ -147,7 +147,8 @@ enum Verb {
     Status(Target),
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
-        /// Default: the git remote `origin` of the current directory
+        /// Default: the git remote `origin` of the current directory; without
+        /// one, each tool call names its `repo` or `owner`
         #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
         repo: Option<Repository>,
         #[command(flatten)]
@@ -428,9 +429,14 @@ pub(crate) struct Repository {
 impl Repository {
     /// `[host/]owner/repo`; the host is github.com when it is left out.
     fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_on(text, "github.com")
+    }
+
+    /// `[host/]owner/repo`; the host is `default_host` when it is left out.
+    pub(crate) fn parse_on(text: &str, default_host: &str) -> Result<Self, String> {
         let parts: Vec<&str> = text.split('/').collect();
         let (host, owner, name) = match *parts.as_slice() {
-            [owner, name] => ("github.com", owner, name),
+            [owner, name] => (default_host, owner, name),
             [host, owner, name] => (host, owner, name),
             _ => return Err("expected [host/]owner/repo".to_owned()),
         };
@@ -630,6 +636,18 @@ pub(crate) fn open(repository: Option<&Repository>) -> Result<Mirror, Failure> {
         &repository.owner,
         &repository.name,
     )?)
+}
+
+/// The copy of a repository a call names. Nothing is created for one that has
+/// none.
+pub(crate) fn copy_of(repository: &Repository) -> Result<Mirror, Failure> {
+    let Repository { host, owner, name } = repository;
+    match Mirror::existing(host, owner, name)? {
+        Some(mirror) if mirror.is_refreshed()? => Ok(mirror),
+        _ => Err(Failure::Error(format!(
+            "no copy of {repository}: create one with `pinax refresh --repo {repository}`"
+        ))),
+    }
 }
 
 /// Refreshes the store. A first refresh that fails leaves none behind.
