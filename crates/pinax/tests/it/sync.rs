@@ -186,6 +186,8 @@ struct Data {
     refusals: Vec<Refused>,
     /// A list that answers this much later.
     slow: Option<(&'static str, Duration)>,
+    /// The answer to `GET /rate_limit`; `404` without one.
+    rate_limit: Option<Value>,
 }
 
 /// A refusal: of the requests with `path` in their path, with this status, these
@@ -368,6 +370,11 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         (200, graphql(&data, access, &body).to_string())
     } else if !access {
         (404, json!({ "message": "Not Found" }).to_string())
+    } else if path == "/rate_limit" {
+        match &data.rate_limit {
+            Some(answer) => (200, answer.to_string()),
+            None => (404, json!({ "message": "Not Found" }).to_string()),
+        }
     } else if list.is_some_and(|list| data.broken.contains(&list)) {
         (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
@@ -4261,6 +4268,166 @@ fn the_status_names_the_wait_of_the_token_a_refresh_would_use() -> TestResult {
 
     fixture.environment.wait(60);
     assert_eq!(read(&fixture, None)?, None);
+    Ok(())
+}
+
+/// An answer of `GET /rate_limit` with this much of 5000 left of each.
+fn quota(core: u64, graphql: u64) -> Value {
+    let resource = |remaining| json!({ "limit": 5000, "remaining": remaining });
+    json!({ "resources": { "core": resource(core), "graphql": resource(graphql) } })
+}
+
+fn asks_the_quota(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.path == "/rate_limit")
+        .count()
+}
+
+/// A synced copy whose full resync is `hours` old at the next refresh, with
+/// issue 2 gone on GitHub, which only a full resync notices.
+fn aged_resync(hours: u64) -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::synced()?;
+    let last = fixture
+        .mirror()?
+        .sync_state()?
+        .last_full_resync
+        .ok_or("no full resync")?;
+    assert_eq!(last, printed(31));
+    // `Fixture::refresh` waits 31 s before it refreshes.
+    let now = clock(&fixture.environment) - START;
+    fixture.environment.wait(hours * 60 * 60 - now);
+    fixture.server.data().issues.remove(&2);
+    Ok(fixture)
+}
+
+#[test]
+fn a_due_full_resync_waits_while_a_quota_is_below_a_fifth() -> TestResult {
+    for (core, graphql) in [(999, 5000), (5000, 999), (0, 0)] {
+        let case = format!("core {core}, graphql {graphql}");
+        let fixture = aged_resync(24)?;
+        fixture.server.data().rate_limit = Some(quota(core, graphql));
+        let before = fixture.mirror()?.sync_state()?.last_full_resync;
+
+        let refresh = fixture.refresh()?;
+
+        assert_eq!(refresh.outcome, Outcome::Incremental, "{case}");
+        // The four lists; the question for the quota is free.
+        assert_eq!(refresh.cost.rest_calls, 4, "{case}");
+        assert_eq!(asks_the_quota(&fixture.server.take_requests()), 1, "{case}");
+        let mirror = fixture.mirror()?;
+        assert!(mirror.issue(2)?.is_some(), "{case}");
+        assert_eq!(mirror.sync_state()?.last_full_resync, before, "{case}");
+
+        // A fifth of both is enough again.
+        fixture.server.data().rate_limit = Some(quota(1000, 1000));
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Full, "{case}");
+        assert_eq!(fixture.mirror()?.issue(2)?, None, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_more_than_72_hours_old_runs_whatever_is_left() -> TestResult {
+    for (seconds_more, expected) in [(0, Outcome::Incremental), (1, Outcome::Full)] {
+        let fixture = aged_resync(72)?;
+        fixture.environment.wait(seconds_more);
+        fixture.server.data().rate_limit = Some(quota(0, 0));
+
+        assert_eq!(fixture.refresh()?.outcome, expected, "{seconds_more}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_without_the_quota_does_not_hold_the_full_resync_back() -> TestResult {
+    for answer in [
+        None,
+        Some(json!({})),
+        Some(json!({ "resources": { "core": { "limit": 5000 } } })),
+        Some(json!("no quota")),
+    ] {
+        let case = format!("{answer:?}");
+        let fixture = aged_resync(24)?;
+        fixture.server.data().rate_limit = answer;
+
+        let refresh = fixture.refresh()?;
+
+        assert_eq!(refresh.outcome, Outcome::Full, "{case}");
+        assert_eq!(asks_the_quota(&fixture.server.take_requests()), 1, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> TestResult {
+    let fixture = aged_resync(24)?;
+    fixture.server.data().refusals = vec![Refused::new("/rate_limit", 429, "", "too many")];
+
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(fixture.server.take_requests().len(), 1);
+    assert_eq!(records(&fixture, "github.com")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> TestResult {
+    let low = |fixture: &Fixture| fixture.server.data().rate_limit = Some(quota(0, 0));
+    let options = |full| RefreshOptions {
+        full,
+        force: true,
+        ..RefreshOptions::default()
+    };
+
+    // The first refresh of a copy.
+    let fixture = Fixture::new()?;
+    low(&fixture);
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(asks_the_quota(&fixture.server.take_requests()), 0);
+
+    // `--full`, a whole-repository mark and a migration, which all leave the
+    // age aside.
+    for case in ["--full", "mark", "migration"] {
+        let fixture = aged_resync(24)?;
+        low(&fixture);
+        fixture.environment.wait(31);
+        let mut mirror = fixture.mirror()?;
+        if case == "mark" {
+            mirror.mark_all_stale()?;
+        }
+        if case == "migration" {
+            let mut state = mirror.sync_state()?;
+            state.last_full_resync = None;
+            mirror.write_sync_state(&state)?;
+        }
+
+        let refresh = mirror.refresh_in(&fixture.environment, &options(case == "--full"))?;
+
+        assert_eq!(refresh.outcome, Outcome::Full, "{case}");
+        assert_eq!(asks_the_quota(&fixture.server.take_requests()), 0, "{case}");
+    }
+
+    // The events no longer reach the last one seen.
+    let fixture = aged_resync(24)?;
+    low(&fixture);
+    {
+        let mut data = fixture.server.data();
+        data.events_per_page = 1;
+        data.events.extend((12..=30).map(|id| (id, 1)));
+    }
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
+    assert_eq!(fixture.mirror()?.issue(2)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_refresh_without_a_due_full_resync_does_not_ask_for_the_quota() -> TestResult {
+    let fixture = aged_resync(23)?;
+
+    assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+    assert_eq!(asks_the_quota(&fixture.server.take_requests()), 0);
     Ok(())
 }
 

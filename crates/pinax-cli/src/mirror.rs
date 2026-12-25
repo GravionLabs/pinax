@@ -2024,10 +2024,30 @@ fn status_table(status: &Status) -> String {
     ] {
         line(&mut text, &row);
     }
+    if is_full_resync_deferred(status) {
+        line(
+            &mut text,
+            "full resync: deferred while less than 20 % of the quota is left, \
+             for 72 hours at most",
+        );
+    }
     if let Some(until) = &status.rate_limited_until {
         line(&mut text, &format!("rate limit: no refresh before {until}"));
     }
     text
+}
+
+/// Whether the last refresh is more than a day after the last full resync: it
+/// then found one due and left it for later.
+fn is_full_resync_deferred(status: &Status) -> bool {
+    let time = |text: &Option<String>| since::parse(text.as_deref()?).ok();
+    let (Some(refresh), Some(full)) = (time(&status.last_refresh), time(&status.last_full_resync))
+    else {
+        return false;
+    };
+    refresh
+        .duration_since(full)
+        .is_ok_and(|age| age > Duration::from_hours(24))
 }
 
 #[cfg(test)]
@@ -2063,6 +2083,30 @@ mod tests {
             "",
         ] {
             assert_eq!(Repository::of_remote(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_full_resync_is_deferred_more_than_a_day_after_the_last_one() {
+        let mut status = Status {
+            repository: "github.com/o/r".to_owned(),
+            store: PathBuf::new(),
+            last_refresh: None,
+            age_seconds: None,
+            last_full_resync: Some("2026-12-01T10:00:00Z".to_owned()),
+            last_cost: None,
+            project_scope_missing: false,
+            rate_limited_until: None,
+        };
+        assert!(!is_full_resync_deferred(&status), "never refreshed");
+        for (refresh, expected) in [
+            ("2026-12-02T10:00:00Z", false),
+            ("2026-12-02T10:00:01Z", true),
+            // A clock that was set back.
+            ("2026-11-01T10:00:00Z", false),
+        ] {
+            status.last_refresh = Some(refresh.to_owned());
+            assert_eq!(is_full_resync_deferred(&status), expected, "{refresh}");
         }
     }
 
