@@ -342,15 +342,7 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         words.next().unwrap_or_default(),
         words.next().unwrap_or_default(),
     );
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
-        let Some((name, value)) = header.trim_end().split_once(": ") else {
-            break;
-        };
-        headers.insert(name.to_ascii_lowercase(), value.to_owned());
-    }
+    let headers = read_headers(&mut reader)?;
     let length = headers
         .get("content-length")
         .and_then(|length| length.parse().ok())
@@ -369,19 +361,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     let if_none_match = headers.get("if-none-match").cloned();
     let access = authorization == format!("Bearer {}", data.token);
     let mut extra = String::new();
-    let refused = data
-        .refusals
-        .iter()
-        .find(|refused| path.contains(refused.path))
-        .cloned();
-    let (mut status, mut answer) = if let Some(refused) = refused {
-        extra = refused.headers;
-        let answer = if refused.status == 200 {
-            json!({ "errors": [{ "type": refused.message, "message": "the quota is spent" }] })
-        } else {
-            json!({ "message": refused.message })
-        };
-        (refused.status, answer.to_string())
+    let (mut status, mut answer) = if let Some(refused) = refusal(&data, &path) {
+        extra = refused.0;
+        (refused.1, refused.2)
     } else if method == "POST" {
         (200, graphql(&data, access, &body).to_string())
     } else if !access {
@@ -448,6 +430,34 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
+}
+
+/// The headers of a request, by their name in lower case.
+fn read_headers(reader: &mut impl BufRead) -> std::io::Result<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let Some((name, value)) = header.trim_end().split_once(": ") else {
+            return Ok(headers);
+        };
+        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+}
+
+/// The header lines, status and body of the refusal of `path`, when
+/// [`Data::refusals`] has one.
+fn refusal(data: &Data, path: &str) -> Option<(String, u16, String)> {
+    let refused = data
+        .refusals
+        .iter()
+        .find(|refused| path.contains(refused.path))?;
+    let answer = if refused.status == 200 {
+        json!({ "errors": [{ "type": refused.message, "message": "the quota is spent" }] })
+    } else {
+        json!({ "message": refused.message })
+    };
+    Some((refused.headers.clone(), refused.status, answer.to_string()))
 }
 
 /// The body of one page of a list, and its `Link` header when `next` names one.

@@ -15,7 +15,7 @@ Commands:
   search          Issues whose title, body or comments match the words, the best first
   prs             Pull requests, the most recently updated first
   refresh         Bring the copy up to date now
-  status          Store path, age, last full resync and last quota cost
+  status          Store path, age, last full resync, last quota cost and rate-limit wait
   mcp             Serve the queries over MCP on stdio until stdin closes
   init            Set up pinax for a repository: first sync, gh wrapper, MCP server
   config          Read and change the configuration file
@@ -188,7 +188,7 @@ Options:
   -h, --help                      Print help
 
 $ pinax status --help
-Store path, age, last full resync and last quota cost
+Store path, age, last full resync, last quota cost and rate-limit wait
 
 Usage: pinax status [OPTIONS]
 
