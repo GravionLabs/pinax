@@ -769,8 +769,58 @@ without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates
                 {"repo": "o/c", "calls": 2},
                 {"repo": "o/a", "calls": 1},
                 {"repo": "o/b", "calls": 1}
-            ]
+            ],
+            "failed_refresh": []
         })
+    );
+    Ok(())
+}
+
+/// The plain `refresh` is what an older pinax logged.
+#[test]
+fn names_the_repositories_whose_refresh_failed() -> TestResult {
+    let state = State::new("failed-refresh")?;
+    let log = [
+        "refresh:o/b",
+        "refresh:o/c",
+        "refresh",
+        "refresh:o/c",
+        "refresh:o/a",
+        "no-store:o/d",
+    ]
+    .map(|reason| {
+        let time = format!("{DAY}T07:00:00Z");
+        let line = line(&time, "/w/a", "claude", "-", "issue view", "pass");
+        format!("{line}\t{reason}")
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "\nnot from the mirror: 6 calls: refresh 5, no-store 1
+failed refresh: o/c 2, o/a 1, o/b 1
+without a mirror: o/d 1 ("
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("failed refresh").count(), 1, "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_mirrored"]["reasons"],
+        json!([{"reason": "refresh", "calls": 5}, {"reason": "no-store", "calls": 1}])
+    );
+    assert_eq!(
+        report["not_mirrored"]["failed_refresh"],
+        json!([
+            {"repo": "o/c", "calls": 2},
+            {"repo": "o/a", "calls": 1},
+            {"repo": "o/b", "calls": 1}
+        ])
     );
     Ok(())
 }
@@ -794,6 +844,7 @@ fn reasons_without_a_missing_mirror_print_one_line() -> TestResult {
         "{text}"
     );
     assert!(!text.contains("without a mirror"), "{text}");
+    assert!(!text.contains("failed refresh"), "{text}");
     Ok(())
 }
 
@@ -808,7 +859,7 @@ fn a_log_without_reasons_has_empty_lists() -> TestResult {
     validate(&report, &schema, &schema, "$")?;
     assert_eq!(
         report["not_mirrored"],
-        json!({"calls": 0, "reasons": [], "without_mirror": []})
+        json!({"calls": 0, "reasons": [], "without_mirror": [], "failed_refresh": []})
     );
     Ok(())
 }

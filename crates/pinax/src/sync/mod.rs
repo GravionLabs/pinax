@@ -31,6 +31,10 @@
 //!
 //! After a rate-limit answer no refresh with that token sends a request to that
 //! host before the time the answer named (see `limit`).
+//!
+//! After a refresh that could not reach the host, or got a server error, only a
+//! forced refresh sends a request to that host during a pause, which each
+//! further such failure doubles.
 
 mod account;
 mod github;
@@ -75,7 +79,8 @@ pub struct RefreshOptions {
     pub account: Option<String>,
     /// Read all issues again.
     pub full: bool,
-    /// Ask GitHub although the last refresh is younger than `min_age`.
+    /// Ask GitHub although the last refresh is younger than `min_age`, and
+    /// although the host is paused after an outage.
     pub force: bool,
     /// N of the ADR.
     pub min_age: Duration,
@@ -156,7 +161,7 @@ pub enum Error {
         message: String,
     },
     /// GitHub could not be reached, or may not be asked before the time a
-    /// rate-limit answer named.
+    /// rate-limit answer named or the pause after an outage ends.
     Transport {
         url: String,
         reason: String,
@@ -170,7 +175,7 @@ pub enum Error {
 impl Error {
     /// Whether GitHub could not answer at all: it cannot be reached, has a
     /// server error or the quota is spent, also while a refresh waits for the
-    /// time a rate-limit answer named. A caller may then answer from the
+    /// time a rate-limit answer named or for the end of a pause. A caller may then answer from the
     /// copy, which is unchanged. A refusal (no token, a missing permission, an
     /// unknown repository) is none.
     #[must_use]
@@ -188,6 +193,19 @@ impl Error {
             _ => false,
         }
     }
+}
+
+/// Whether a refresh that failed with `error` pauses its host: it could not be
+/// reached or had a server error.
+fn starts_pause(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Transport { .. }
+            | Error::Http {
+                status: 500..=599,
+                ..
+            }
+    )
 }
 
 /// Whether the message of a `403` is about the quota, not about a permission.
@@ -350,8 +368,9 @@ impl Mirror {
     /// # Errors
     ///
     /// Fails without a token, when GitHub cannot be reached or refuses a
-    /// request, until the time a rate-limit answer named, and when the store or the log cannot be written. The store is
-    /// then unchanged.
+    /// request, until the time a rate-limit answer named, during the pause
+    /// after an outage (unless [`RefreshOptions::force`] is set), and when the
+    /// store or the log cannot be written. The store is then unchanged.
     pub fn refresh(&mut self, options: &RefreshOptions) -> Result<Refresh> {
         self.refresh_in(&System, options)
     }
@@ -400,6 +419,17 @@ impl Mirror {
                 reason: format!("rate limit: no request before {}", rfc3339_of(until)),
             });
         }
+        // Also read under the lock, for the same reason.
+        let asked = environment.now();
+        let pause = limit::Pause::read(self.root(), &host, asked);
+        if !options.force
+            && let Some(until) = pause.until(asked)
+        {
+            return Err(Error::Transport {
+                url: api.rest,
+                reason: format!("outage: no attempt before {}", rfc3339_of(until)),
+            });
+        }
         let mut client = Client::new(api, token, &owner, &repo, project_status);
         let fetched =
             self.fetch(&mut client, options.full, stale, now)
@@ -418,6 +448,10 @@ impl Mirror {
         if let Some(until) = waits.iter().map(|wait| wait.end(answered)).max() {
             let _ = record.add(until);
         }
+        // A rate-limit answer names its own time.
+        if waits.is_empty() && fetched.as_ref().is_err_and(starts_pause) {
+            let _ = pause.failed(answered);
+        }
         // A failed refresh used quota too; its own error matters more.
         let logged = self.log_cost(client.cost, now);
         let (outcome, mut update) = fetched?;
@@ -432,6 +466,7 @@ impl Mirror {
         }
         self.apply(&update)?;
         record.remove_passed(environment.now());
+        pause.end();
         // Without the lock, a first refresh that failed may be removing this
         // store just now: that takes a moment, and the lock is free when it is
         // done. The limit was waited for already, so no second full wait.

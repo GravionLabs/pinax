@@ -1268,7 +1268,7 @@ mod issue_view {
         fs::write(&config, "max-age = 0\n")?;
         fs::write(mirrored.fixture.root.join("broken"), "r 404\n")?;
         let list = ["issue", "list", "--json", "title", "-R", "o/r"];
-        mirrored.passes_for(&list, &[], "refresh")
+        mirrored.passes_for(&list, &[], "refresh:o/r")
     }
 
     #[test]
@@ -1278,11 +1278,11 @@ mod issue_view {
         fs::write(&config, "max-age = 0\n")?;
         fs::write(mirrored.fixture.root.join("broken"), "r 429\n")?;
         let list = ["issue", "list", "--json", "title", "-R", "o/r"];
-        mirrored.passes_for(&list, &[], "refresh")?;
+        mirrored.passes_for(&list, &[], "refresh:o/r")?;
         fs::remove_file(mirrored.fixture.root.join("broken"))?;
         let requests = mirrored.requests();
 
-        mirrored.passes_for(&list, &[], "refresh")?;
+        mirrored.passes_for(&list, &[], "refresh:o/r")?;
 
         assert_eq!(mirrored.requests(), requests);
         Ok(())
@@ -1295,7 +1295,10 @@ mod issue_view {
         fs::write(&config, "max-age = 0\n")?;
         let list = ["issue", "list", "--json", "title", "-R", "o/r"];
         fs::write(mirrored.fixture.root.join("unreachable"), "")?;
-        mirrored.passes_for(&list, &[], "refresh")
+        mirrored.passes_for(&list, &[], "refresh:o/r")?;
+        // An issue the copy lacks is refreshed for, not confirmed by a read.
+        let view = ["issue", "view", "99", "--json", "title", "-R", "o/r"];
+        mirrored.passes_for(&view, &[], "refresh:o/r")
     }
 
     #[test]

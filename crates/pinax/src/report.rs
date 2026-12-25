@@ -151,11 +151,14 @@ pub struct NotMirrored {
     pub reasons: Vec<ReasonCount>,
     /// The repositories without a copy, the most frequent first, then by name.
     pub without_mirror: Vec<RepoCount>,
+    /// The repositories whose refresh failed, the most frequent first, then by
+    /// name; a log of an older pinax does not name them.
+    pub failed_refresh: Vec<RepoCount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReasonCount {
-    /// As in the log, `no-store` without its repository.
+    /// As in the log, `no-store` and `refresh` without their repository.
     pub reason: String,
     pub calls: u64,
 }
@@ -630,16 +633,10 @@ impl Calls {
 impl NotMirrored {
     fn of(entries: &[Entry]) -> Self {
         let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry.reason).collect();
-        let kinds = reasons.iter().map(|reason| {
-            if reason.starts_with("no-store:") {
-                "no-store"
-            } else {
-                reason
-            }
+        let kinds = reasons.iter().map(|reason| match reason.split_once(':') {
+            Some((kind @ ("no-store" | "refresh"), _)) => kind,
+            _ => reason,
         });
-        let repositories = reasons
-            .iter()
-            .filter_map(|reason| reason.strip_prefix("no-store:"));
         Self {
             calls: reasons.len() as u64,
             reasons: tally(kinds, |reason| (*reason).to_owned())
@@ -649,15 +646,34 @@ impl NotMirrored {
                     calls,
                 })
                 .collect(),
-            without_mirror: tally(repositories, |repo| (*repo).to_owned())
-                .into_iter()
-                .map(|(repo, calls)| RepoCount {
-                    repo: repo.to_owned(),
-                    calls,
-                })
-                .collect(),
+            without_mirror: repositories(&reasons, "no-store:"),
+            failed_refresh: repositories(&reasons, "refresh:"),
         }
     }
+}
+
+/// The repositories the reasons with `prefix` name, the most frequent first,
+/// then by name.
+fn repositories(reasons: &[&str], prefix: &str) -> Vec<RepoCount> {
+    let named = reasons
+        .iter()
+        .filter_map(|reason| reason.strip_prefix(prefix));
+    tally(named, |repo| (*repo).to_owned())
+        .into_iter()
+        .map(|(repo, calls)| RepoCount {
+            repo: repo.to_owned(),
+            calls,
+        })
+        .collect()
+}
+
+/// `<owner>/<repo> <calls>`, separated by commas.
+fn counted(repositories: &[RepoCount]) -> String {
+    let counted: Vec<String> = repositories
+        .iter()
+        .map(|count| format!("{} {}", count.repo, count.calls))
+        .collect();
+    counted.join(", ")
 }
 
 /// The lines under the totals of the day, none without a reason.
@@ -678,19 +694,17 @@ impl fmt::Display for NotMirrored {
             self.calls,
             reasons.join(", ")
         )?;
+        if !self.failed_refresh.is_empty() {
+            writeln!(f, "failed refresh: {}", counted(&self.failed_refresh))?;
+        }
         if self.without_mirror.is_empty() {
             return Ok(());
         }
-        let repositories: Vec<String> = self
-            .without_mirror
-            .iter()
-            .map(|count| format!("{} {}", count.repo, count.calls))
-            .collect();
         writeln!(
             f,
             "without a mirror: {} (pinax refresh --repo <owner/repo> creates one, \
              pinax refresh --missing those with {MISSING_CALLS} calls or more)",
-            repositories.join(", ")
+            counted(&self.without_mirror)
         )
     }
 }

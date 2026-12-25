@@ -1756,7 +1756,8 @@ fn of_several_failed_lists_the_first_one_is_reported() -> TestResult {
     {
         fixture.server.data().broken = LISTS[first..].to_vec();
 
-        let Err(error) = fixture.refresh() else {
+        // Forced: each failure pauses the host.
+        let Err(error) = forced(&fixture, &fixture.environment, "r") else {
             return Err("a refresh with a broken list succeeded".into());
         };
 
@@ -4428,4 +4429,232 @@ fn a_refresh_without_a_due_full_resync_does_not_ask_for_the_quota() -> TestResul
 
     assert_eq!(asks_the_quota(&fixture.server.take_requests()), 0);
     Ok(())
+}
+
+/// A refresh of `repo` as a query asks for it.
+fn unforced(fixture: &Fixture, repo: &str) -> Result<Refresh, pinax::sync::Error> {
+    let mut mirror = Mirror::open_in(&fixture.root.0, "github.com", "o", repo)?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())
+}
+
+/// The names of the recorded pauses of github.com.
+fn pauses(fixture: &Fixture) -> std::io::Result<Vec<String>> {
+    let directory = fixture.root.0.join("outage/github.com");
+    if !directory.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Fails one refresh with a `status`, after which GitHub answers again.
+fn fail_once(
+    fixture: &Fixture,
+    status: u16,
+) -> Result<pinax::sync::Error, Box<dyn Error + Send + Sync>> {
+    fixture.server.data().refusals = vec![Refused::new("/issues/events", status, "", "down")];
+    let error = forced(fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+    fixture.server.data().refusals.clear();
+    fixture.server.take_requests();
+    Ok(error)
+}
+
+/// No refresh of the host sends a request until `seconds` from now.
+fn paused_for(fixture: &Fixture, seconds: u64) -> TestResult {
+    let until = printed(clock(&fixture.environment) - START + seconds);
+    fixture.environment.wait(seconds - 1);
+    for repo in ["r", "other"] {
+        let error = unforced(fixture, repo).err().ok_or("no error")?;
+        assert!(
+            matches!(error, pinax::sync::Error::Transport { .. }),
+            "{error}"
+        );
+        assert!(error.is_outage(), "{error}");
+        let reason = format!("no attempt before {until}");
+        assert!(error.to_string().contains(&reason), "{error}");
+    }
+    assert!(fixture.server.take_requests().is_empty(), "{seconds}");
+    fixture.environment.wait(1);
+    Ok(())
+}
+
+#[test]
+fn each_failure_in_a_row_doubles_the_pause_up_to_15_minutes() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    for seconds in [30, 60, 120, 240, 480, 900, 900] {
+        fail_once(&fixture, 502)?;
+        paused_for(&fixture, seconds)?;
+        assert_eq!(pauses(&fixture)?.len(), 1, "{seconds}");
+    }
+
+    // The pause is over: a refresh asks, and its success ends the count.
+    unforced(&fixture, "r")?;
+    assert!(!fixture.server.take_requests().is_empty());
+    assert_eq!(pauses(&fixture)?, Vec::<String>::new());
+    fixture.environment.wait(31);
+    fail_once(&fixture, 500)?;
+    paused_for(&fixture, 30)
+}
+
+#[test]
+fn a_query_that_fails_after_the_pause_doubles_it() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    fixture.server.data().refusals = vec![Refused::new("/issues/events", 503, "", "down")];
+    assert!(unforced(&fixture, "r").is_err());
+    fixture.server.take_requests();
+    paused_for(&fixture, 30)?;
+
+    assert!(unforced(&fixture, "r").is_err());
+    assert!(!fixture.server.take_requests().is_empty());
+    paused_for(&fixture, 60)
+}
+
+#[test]
+fn a_host_that_cannot_be_reached_pauses_its_repositories_alone() -> TestResult {
+    let mut fixture = Fixture::synced()?;
+    let url = fixture.server.url.clone();
+    // Nothing listens there.
+    fixture
+        .environment
+        .servers
+        .insert("github.com".to_owned(), "http://127.0.0.1:1".to_owned());
+    fixture.environment.wait(31);
+    assert!(unforced(&fixture, "r").is_err());
+    fixture
+        .environment
+        .servers
+        .insert("github.com".to_owned(), url);
+    let enterprise = FakeGitHub::start("secret-token")?;
+    fixture
+        .environment
+        .servers
+        .insert("ghe.example.com".to_owned(), enterprise.url.clone());
+    let variables = &mut fixture.environment.variables;
+    variables.insert("GH_ENTERPRISE_TOKEN".to_owned(), "secret-token".to_owned());
+
+    let mut mirror = Mirror::open_in(&fixture.root.0, "ghe.example.com", "o", "r")?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    assert!(!enterprise.take_requests().is_empty());
+
+    paused_for(&fixture, 30)
+}
+
+#[test]
+fn a_forced_refresh_ignores_the_pause_and_its_success_ends_it() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    fail_once(&fixture, 502)?;
+    assert_eq!(pauses(&fixture)?.len(), 1);
+
+    forced(&fixture, &fixture.environment, "r")?;
+
+    assert!(!fixture.server.take_requests().is_empty());
+    assert_eq!(pauses(&fixture)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_failure_that_is_no_outage_starts_no_pause() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    for status in [401, 403, 404] {
+        fail_once(&fixture, status)?;
+        assert_eq!(pauses(&fixture)?, Vec::<String>::new(), "{status}");
+    }
+    let no_token = FakeEnvironment::new(&fixture.root.0, &[("github.com", &fixture.server)]);
+    assert!(forced(&fixture, &no_token, "r").is_err());
+    assert_eq!(pauses(&fixture)?, Vec::<String>::new());
+
+    // Neither a rate-limit answer nor the refusal of its wait, and neither an
+    // answer of the same refresh that has a server error.
+    fixture.server.data().refusals = vec![
+        Refused::new("/issues/events", 502, "", "down"),
+        Refused::new("/", 429, "", "too many"),
+    ];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    assert_eq!(pauses(&fixture)?, Vec::<String>::new());
+
+    // A server error alone, after that wait, does start one.
+    fixture.environment.wait(60);
+    fail_once(&fixture, 502)?;
+    assert_eq!(pauses(&fixture)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_record_of_a_pause_further_ahead_than_15_minutes_counts_as_none() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    fail_once(&fixture, 502)?;
+    let directory = fixture.root.0.join("outage/github.com");
+    let [name] = &pauses(&fixture)?[..] else {
+        return Err("no record".into());
+    };
+    fs::remove_file(directory.join(name))?;
+    fs::write(directory.join("soon"), "")?;
+    let far = clock(&fixture.environment) + 901;
+    fs::write(directory.join(format!("{far}-900")), "")?;
+
+    unforced(&fixture, "r")?;
+    assert!(!fixture.server.take_requests().is_empty());
+    fixture.environment.wait(31);
+
+    // Nor does it count for the length of the next pause.
+    fs::write(directory.join(format!("{}-900", far + 60)), "")?;
+    fail_once(&fixture, 502)?;
+    paused_for(&fixture, 30)
+}
+
+#[test]
+fn the_record_of_a_pause_is_private_holds_no_token_and_is_no_store() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(31);
+    let end = clock(&fixture.environment) + 30;
+    fail_once(&fixture, 502)?;
+
+    assert_eq!(pauses(&fixture)?, [format!("{end}-30")]);
+    let path = fixture.root.0.join("outage/github.com");
+    let file = path.join(format!("{end}-30"));
+    assert_eq!(fs::read(&file)?, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| fs::metadata(path).map(|found| found.permissions().mode() & 0o777);
+        assert_eq!(mode(&path)?, 0o700);
+        assert_eq!(mode(&file)?, 0o600);
+    }
+    for (host, owner) in [("outage", "github.com"), ("github.com", "outage")] {
+        assert!(Mirror::all_of_in(&fixture.root.0, host, owner)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pause_that_cannot_be_recorded_does_not_change_the_error() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fs::write(fixture.root.0.join("outage"), "a file")?;
+    fixture.environment.wait(31);
+
+    let error = fail_once(&fixture, 502)?;
+
+    assert!(
+        matches!(error, pinax::sync::Error::Http { status: 502, .. }),
+        "{error}"
+    );
+    // Without a record nothing is held back.
+    unforced(&fixture, "r")?;
+
+    fs::remove_file(fixture.root.0.join("outage"))?;
+    fixture.environment.wait(31);
+    fail_once(&fixture, 502)?;
+    paused_for(&fixture, 30)
 }
