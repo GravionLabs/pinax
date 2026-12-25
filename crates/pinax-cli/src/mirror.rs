@@ -2042,6 +2042,19 @@ fn status_table(status: &Status) -> String {
     ] {
         line(&mut text, &row);
     }
+    if let Some(cost) = &status.last_cost {
+        let left: Vec<String> = [("core", &cost.core), ("graphql", &cost.graphql)]
+            .into_iter()
+            .filter_map(|(resource, count)| {
+                let count = count.as_ref()?;
+                Some(format!("{resource} {} of {}", count.remaining, count.limit))
+            })
+            .collect();
+        if !left.is_empty() {
+            let left = left.join(", ");
+            line(&mut text, &format!("quota left: {left} at {}", cost.time));
+        }
+    }
     if is_full_resync_deferred(status) {
         line(
             &mut text,

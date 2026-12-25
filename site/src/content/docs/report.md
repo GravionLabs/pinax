@@ -59,7 +59,23 @@ estimated quota: REST core 2, GraphQL points 4 (at least), search 1
 saved: 3 calls (cache hit 2, mirror 1, revalidated 0)
 ```
 
-The numbers come from the call log, not from GitHub, so they are estimates:
+### What GitHub counted
+
+Under the estimate of the day, one line per kind of token and resource shows what GitHub itself counted, for the fullest window of the day:
+
+```text
+estimated quota: REST core 970, GraphQL points 754 (at least), search 0
+counted by GitHub: core 4926 of 5000 used (token login-env, reset 2026-12-25T07:40:00Z)
+counted by GitHub: graphql 871 of 5000 used (token login-env, reset 2026-12-25T07:52:00Z)
+```
+
+The two answer different questions. The estimate adds up the calls of this machine's call log, one per call and over the whole day or hour. GitHub's count is that of one token in one window of an hour, and includes what the report cannot see: other machines, programs that do not go through the `gh` wrapper, workflows, and calls that send more than one request. A count far above the estimate means that most of the quota went elsewhere.
+
+The counts are those the [refreshes](/refresh#what-github-counted) of this machine saw, so a day without a refresh has no such line, and a window that filled up after the last refresh shows less than it reached. `--json` has every window of the day as `windows`: `token`, `resource`, `reset`, `used` (the highest seen) and `limit`.
+
+### How the estimate counts
+
+The numbers of the estimate come from the call log, not from GitHub:
 
 - **REST core**: a REST call with the cache result `miss`, `pass` or none costs 1, a `hit` or `revalidated` costs 0. A `pr view` or `issue view` with `miss` was read live ([pull request](/gh-wrapper#pull-request-read-live), [comments](/gh-wrapper#issue-comments-read-live), [one issue of an old copy](/gh-wrapper#an-old-copy-one-read-of-the-issue)) and costs 1 here. Search calls are not in it, and neither is `api rate_limit`, which GitHub does not charge.
 - **GraphQL points**: 1 per GraphQL call that is not a `miss`, a floor. GitHub charges by the size of the query, and the log does not know it, so the real cost is higher or equal. A call served from the cache (`hit`) or the mirror costs 0.

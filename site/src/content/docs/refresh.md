@@ -164,4 +164,14 @@ The last column has `<kind>:<count>` for each kind with a charged request, joine
 
 The kind is the route of the request, in an incremental refresh and in a full resync alike, and a further page of a list counts for its list. The counts add up to the REST calls minus those answered with `304`; a request that got no answer counts as charged, as it is among the REST calls. `GET /rate_limit` and the GraphQL queries are in none.
 
-[`pinax report`](/report) of pinax 0.22 and older skips a line with this column, so its sums miss the refreshes of a newer pinax on the same machine.
+### What GitHub counted
+
+Behind those columns come the counts GitHub stated with its answers, nine columns: the kind of the token, as the [call log](/gh-wrapper#log) names it (`login`, `login-env` or `app`; never the token), then limit, used, remaining and reset time of the REST resource `core`, then the same four of the GraphQL resource. The four of a resource are empty when no answer of the refresh stated them.
+
+```text
+2026-12-25T07:00:00Z	github.com/o/r	5	2	3	issues:1,blockers:1	login-env	5000	345	4655	2026-12-25T07:40:00Z	5000	64	4936	2026-12-25T07:52:00Z
+```
+
+The counts come from the `x-ratelimit-*` headers of the answers, so no request is sent for them. Of the answers of one refresh, the one with the latest window and the most used counts. A count holds for one token until its reset time and includes everything that used the token, also other machines and programs.
+
+[`pinax report`](/report) of pinax 0.23 and older skips a line with these columns (0.22 and older also one with the charged requests), so its sums miss the refreshes of a newer pinax on the same machine.

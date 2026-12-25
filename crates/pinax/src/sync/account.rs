@@ -17,6 +17,19 @@ const TOKEN_VARIABLES: [&str; 4] = [
     "GITHUB_ENTERPRISE_TOKEN",
 ];
 
+/// What the logs call a token of `gh` itself.
+pub(crate) const LOGIN: &str = "login";
+
+/// What the logs call the token a variable names; never the token.
+pub(crate) fn variable_kind(token: &str) -> &'static str {
+    // The prefix of the installation token of a GitHub App.
+    if token.starts_with("ghs_") {
+        "app"
+    } else {
+        "login-env"
+    }
+}
+
 /// An access token. It is never printed or stored.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Token(String);
@@ -162,19 +175,21 @@ fn config_directory() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// The token for `owner` on `host`, both in lower case. In this order: the
-/// account the caller names, the token variable of the host, the account of the
-/// configuration file, the active `gh` account of the host.
+/// The token for `owner` on `host`, both in lower case, and what the logs call
+/// it. In this order: the account the caller names, the token variable of the
+/// host, the account of the configuration file, the active `gh` account of the
+/// host.
 pub(super) fn token(
     environment: &dyn Environment,
     account: Option<&str>,
     host: &str,
     owner: &str,
-) -> Result<Token> {
+) -> Result<(Token, &'static str)> {
     // A named account that is unknown is an error, never another account.
     let of_account = |name: String| {
         environment
             .gh_token(host, Some(&name))
+            .map(|token| (token, LOGIN))
             .map_err(|reason| Error::Account {
                 host: host.to_owned(),
                 name,
@@ -194,7 +209,8 @@ pub(super) fn token(
         .filter_map(|name| environment.var(name))
         .find(|value| !value.is_empty());
     if let Some(value) = from_variable {
-        return Ok(Token(value));
+        let kind = variable_kind(&value);
+        return Ok((Token(value), kind));
     }
     if let Some(file) = environment.config_file()
         && let Some(name) = configured_account(&file, host, owner)?
@@ -203,6 +219,7 @@ pub(super) fn token(
     }
     environment
         .gh_token(host, None)
+        .map(|token| (token, LOGIN))
         .map_err(|reason| Error::NoToken {
             host: host.to_owned(),
             reason,

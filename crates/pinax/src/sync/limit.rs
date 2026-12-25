@@ -220,7 +220,7 @@ pub(crate) fn waiting(
     if !host_directory(root, host).is_dir() {
         return None;
     }
-    let token = account::token(environment, account, host, owner).ok()?;
+    let (token, _) = account::token(environment, account, host, owner).ok()?;
     Record::new(root, host, &token).until(environment.now())
 }
 

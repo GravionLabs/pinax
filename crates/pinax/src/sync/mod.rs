@@ -57,8 +57,8 @@ use std::{fmt, io, panic, thread};
 
 use serde_json::Value;
 
-pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
+pub(crate) use account::{LOGIN, gh_token_of, variable_kind};
 pub(crate) use failure::read as last_failure;
 use github::{Client, Page};
 pub(crate) use limit::waiting;
@@ -122,7 +122,7 @@ pub enum Interface {
     Mcp,
 }
 
-/// The quota a refresh used.
+/// The quota a refresh used, and how GitHub counted it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cost {
     /// REST requests, including those answered with `304`.
@@ -131,6 +131,48 @@ pub struct Cost {
     /// charge them.
     pub rest_not_modified: u64,
     pub graphql_points: u64,
+    /// The REST resource `core`; `None` without an answer that states it.
+    pub core: Option<Count>,
+    /// The GraphQL resource; `None` without an answer that states it.
+    pub graphql: Option<Count>,
+}
+
+/// One quota of a token as the last answer of GitHub stated it: it holds for
+/// one window, and counts every user of the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    pub limit: u64,
+    pub used: u64,
+    pub remaining: u64,
+    /// When the window ends, in seconds since the Unix epoch.
+    pub reset: u64,
+}
+
+impl Count {
+    /// Of two counts of one refresh the later one: that of the later window,
+    /// and in one window that with more used. Parallel answers come in any
+    /// order.
+    fn later(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        one.into_iter()
+            .chain(other)
+            .max_by_key(|count| (count.reset, count.used))
+    }
+
+    /// The four columns of the refresh log, empty without a count.
+    fn columns(count: Option<Self>) -> String {
+        count.map_or_else(
+            || "\t\t\t".to_owned(),
+            |count| {
+                format!(
+                    "{}\t{}\t{}\t{}",
+                    count.limit,
+                    count.used,
+                    count.remaining,
+                    rfc3339_of(count.reset)
+                )
+            },
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,7 +478,7 @@ impl Mirror {
         let (host, owner, repo) = self.names();
         let (host, owner, repo) = (host.to_owned(), owner.to_owned(), repo.to_owned());
         let project_status = configured_project_status(environment)?;
-        let token = account::token(environment, options.account.as_deref(), &host, &owner)?;
+        let (token, kind) = account::token(environment, options.account.as_deref(), &host, &owner)?;
         // Read under the lock: the refresh that was waited for may have been
         // refused.
         let record = limit::Record::new(self.root(), &host, &token);
@@ -481,7 +523,7 @@ impl Mirror {
             let _ = pause.failed(answered);
         }
         // A failed refresh used quota too; its own error matters more.
-        let logged = self.log_cost(client.cost, client.charged, now);
+        let logged = self.log_cost(client.cost, client.charged, kind, now);
         let applied = fetched.and_then(|(outcome, mut update)| {
             logged.map_err(Error::Log)?;
             update.refresh.last_refresh = Some(unix_seconds(now));
@@ -719,17 +761,25 @@ impl Mirror {
         let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
     }
 
-    fn log_cost(&self, cost: Cost, charged: Charged, now: SystemTime) -> io::Result<()> {
+    fn log_cost(
+        &self,
+        cost: Cost,
+        charged: Charged,
+        kind: &str,
+        now: SystemTime,
+    ) -> io::Result<()> {
         if cost == Cost::default() {
             return Ok(());
         }
         // New columns come last: the columns before keep their meaning.
         let columns = format!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{kind}\t{}\t{}",
             cost.rest_calls,
             cost.graphql_points,
             cost.rest_not_modified,
-            charged.column()
+            charged.column(),
+            Count::columns(cost.core),
+            Count::columns(cost.graphql)
         );
         self.append_log("refresh", now, &columns)
     }
