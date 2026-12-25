@@ -773,3 +773,34 @@ fn issues_with_a_status_filter_are_those_with_a_matching_item() -> TestResult {
     assert_eq!(numbers("")?, Vec::<u64>::new());
     Ok(())
 }
+
+#[test]
+fn existing_opens_a_store_and_creates_none() -> TestResult {
+    let root = TempDir::new()?;
+    let existing = || Mirror::existing_in(root.path(), "github.com", "GravionLabs", "pinax");
+
+    assert!(existing()?.is_none());
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+
+    let path = open(root.path())?.path().to_owned();
+    let found = existing()?.ok_or("the store is there")?;
+    assert_eq!(found.path(), path);
+    assert!(!found.is_refreshed()?);
+    Ok(())
+}
+
+#[test]
+fn a_store_whose_refresh_lock_is_held_is_not_discarded() -> TestResult {
+    let root = TempDir::new()?;
+    let path = open(root.path())?.path().to_owned();
+    let lock = fs::File::create(path.with_file_name("refresh.lock"))?;
+    lock.try_lock()?;
+
+    open(root.path())?.discard_unfilled()?;
+    assert!(path.is_file());
+
+    lock.unlock()?;
+    open(root.path())?.discard_unfilled()?;
+    assert!(!path.parent().is_some_and(Path::exists));
+    Ok(())
+}

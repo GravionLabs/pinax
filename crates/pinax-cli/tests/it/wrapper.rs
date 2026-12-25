@@ -1171,6 +1171,11 @@ mod issue_view {
             serde_json::from_str(calls.lines().last().unwrap_or_default()).unwrap_or_default()
         }
 
+        /// A store that was never refreshed, as an older pinax left it.
+        fn empty_store(&self, repo: &str) -> pinax::Result<Mirror> {
+            Mirror::open_in(&self.fixture.root.join("pinax"), "github.com", "o", repo)
+        }
+
         /// The call reaches `gh` unchanged and its line ends with `reason`.
         fn passes_for(&self, args: &[&str], variables: &[(&str, &str)], reason: &str) -> Outcome {
             let before = self.calls();
@@ -1181,6 +1186,29 @@ mod issue_view {
             assert_eq!(self.tail(), ["pass", reason], "{args:?} {variables:?}");
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_read_of_a_store_that_was_never_refreshed_runs_gh() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let empty = mirrored.empty_store("other")?;
+        let requests = mirrored.requests();
+
+        for args in [
+            &["issue", "view", "7", "--json", "title", "-R", "o/other"][..],
+            &["issue", "list", "--json", "title", "-R", "o/other"],
+        ] {
+            mirrored.passes_for(args, &[], "no-store:o/other")?;
+        }
+
+        assert_eq!(mirrored.requests(), requests, "no refresh");
+        assert!(!empty.is_refreshed()?);
+        let report = mirrored.report()?;
+        assert_eq!(
+            report["not_mirrored"]["without_mirror"][0]["repo"],
+            "o/other"
+        );
+        Ok(())
     }
 
     #[test]

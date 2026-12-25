@@ -698,10 +698,12 @@ pub(super) fn answer(
 /// The copy of a repository, as it is.
 fn opened((host, owner, repo): (&str, &str, &str)) -> Result<Mirror, Reason> {
     let root = store::state_directory().map_err(|_| Reason::Other)?;
-    if !Mirror::exists_in(&root, host, owner, repo) {
-        return Err(Reason::no_store(owner, repo));
+    let mirror = Mirror::existing_in(&root, host, owner, repo).map_err(|_| Reason::Other)?;
+    match mirror {
+        // One that was never refreshed is no copy: the call creates none.
+        Some(mirror) if mirror.is_refreshed().map_err(|_| Reason::Other)? => Ok(mirror),
+        _ => Err(Reason::no_store(owner, repo)),
     }
-    Mirror::open_in(&root, host, owner, repo).map_err(|_| Reason::Other)
 }
 
 fn refresh(mirror: &mut Mirror, gh: &Gh, environment: &dyn Environment) -> Result<(), Reason> {

@@ -5,6 +5,8 @@ use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
 use crate::common::isolate;
+use pinax::Mirror;
+
 use crate::fixture::{Fixture, check};
 use serde_json::{Value, json};
 
@@ -322,6 +324,27 @@ fn missing_leaves_out_a_copy_and_an_owner_without_one_and_asks_nothing() -> Test
     );
     assert_eq!(fixture.requests(), before);
     assert!(!has_store(&fixture, "p/x"));
+    Ok(())
+}
+
+#[test]
+fn missing_takes_a_store_that_was_never_refreshed_for_no_copy() -> TestResult {
+    let fixture = with_a_copy()?;
+    let root = fixture.root.join("pinax");
+    // One of an owner with a copy, one of an owner that has nothing else.
+    Mirror::open_in(&root, "github.com", "o", "a")?;
+    Mirror::open_in(&root, "github.com", "p", "y")?;
+    log_calls(&fixture, DAY, &[("o/a", 6), ("p/x", 5)])?;
+
+    let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
+
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("o/a: 6 calls, created: "), "{text}");
+    assert!(text.contains("p/x: 5 calls, not created: "), "{text}");
+    let status = run(&fixture, &["status", "--repo", "o/a", "--json"])?;
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert!(status["last_refresh"].is_string());
     Ok(())
 }
 

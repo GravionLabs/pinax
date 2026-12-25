@@ -47,7 +47,7 @@ use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
 use crate::store::{
     self, BlockerState, Comment, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequestState,
-    RefreshState, Stale, State, SyncState, Update,
+    RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
@@ -360,7 +360,7 @@ impl Mirror {
         }
         // Held until this function returns. Without it the refresh runs all the
         // same: it may then repeat the requests of another one.
-        let _lock = self.lock_refresh(environment.refresh_wait());
+        let lock = self.lock_on_disk(environment.refresh_wait())?;
         // Another refresh may have done the work meanwhile. The time is read
         // again too, else a refresh that began during the wait is in the future.
         let now = environment.now();
@@ -397,10 +397,35 @@ impl Mirror {
             update.refresh.project_scope = update.refresh.project_scope.after(missing);
         }
         self.apply(&update)?;
+        // Without the lock, a first refresh that failed may be removing the
+        // store just now: the lock is free when it is done.
+        let _late = match lock {
+            Some(_) => None,
+            None => self.lock_refresh(environment.refresh_wait()),
+        };
+        if !self.is_on_disk() {
+            return Err(removed().into());
+        }
         Ok(Refresh {
             outcome,
             cost: client.cost,
         })
+    }
+
+    /// The refresh lock, waited for up to `wait`, of the store that is on disk:
+    /// a first refresh that failed removes it, and it is then created again.
+    fn lock_on_disk(&mut self, wait: Duration) -> Result<Option<RefreshLock>> {
+        // Each further turn needs another removal in between.
+        for _ in 0..3 {
+            let lock = self.lock_refresh(wait);
+            if self.is_on_disk() {
+                return Ok(lock);
+            }
+            drop(lock);
+            let (host, owner, repo) = self.names();
+            *self = Self::open_in(self.root(), host, owner, repo)?;
+        }
+        Err(removed().into())
     }
 
     /// The marks a refresh at `now` has to answer, maybe none; `None` when the
@@ -603,6 +628,15 @@ impl Mirror {
             .open(directory.join(format!("{}.tsv", &time[..10])))?
             .write_all(line.as_bytes())
     }
+}
+
+/// The store was removed while it was refreshed.
+fn removed() -> crate::store::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the store was removed during the refresh",
+    )
+    .into()
 }
 
 /// The numbers to read again.

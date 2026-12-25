@@ -425,6 +425,19 @@ fn init_refuses_an_unknown_account_and_names_how_to_keep_a_known_one() -> TestRe
 }
 
 #[test]
+fn init_whose_first_sync_fails_leaves_no_store() -> TestResult {
+    let machine = Machine::new()?;
+    fs::write(machine.0.root.join("broken"), "r 404\n")?;
+
+    let out = machine.pinax(&INIT)?;
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("404"));
+    assert!(!machine.0.root.join("pinax/github.com/o/r").exists());
+    Ok(())
+}
+
+#[test]
 fn config_creates_the_file_and_keeps_what_it_holds() -> TestResult {
     let machine = Machine::new()?;
     let file = machine.config_file();

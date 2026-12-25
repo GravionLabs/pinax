@@ -44,7 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Mirror
 
-`Mirror` is the local copy of one repository. `Mirror::open` uses the [state directory](/configuration#where-the-data-is) of the user, `Mirror::open_in` a directory you choose.
+`Mirror` is the local copy of one repository. `Mirror::open` uses the [state directory](/configuration#where-the-data-is) of the user, `Mirror::open_in` a directory you choose. Both create the store when there is none; `Mirror::existing` and `Mirror::existing_in` give `None` then and create nothing.
+
+A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirror::discard_unfilled` removes such a store, for example after a first refresh that failed, but leaves it while a refresh holds its `refresh.lock`. A `refresh` of a store removed that way creates it again, or fails when it is removed while the refresh runs. `Status::without_store` is the status of a repository without a store.
 
 | Method | Answer |
 | --- | --- |

@@ -2535,6 +2535,64 @@ fn a_failed_refresh_releases_the_lock_and_the_waiting_one_asks_itself() -> TestR
     Ok(())
 }
 
+/// Unix only: Windows does not remove a store that is open.
+#[cfg(unix)]
+#[test]
+fn a_refresh_of_a_removed_store_creates_it_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+    fixture.mirror()?.discard_unfilled()?;
+    assert!(!mirror.path().exists());
+
+    let refresh = mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    assert!(fixture.mirror()?.issue(1)?.is_some());
+    Ok(())
+}
+
+/// Unix only, see above.
+#[cfg(unix)]
+#[test]
+fn a_refresh_that_waited_while_the_store_was_removed_creates_it_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut mirror = fixture.mirror()?;
+    let directory = fixture.root.0.join("github.com/o/r");
+    let lock = fs::File::create(refresh_lock(&fixture))?;
+    lock.try_lock()?;
+
+    let refresh = thread::scope(|scope| -> Result<_, Box<dyn Error + Send + Sync>> {
+        let environment = fixture.environment.clone();
+        let waiting =
+            scope.spawn(move || mirror.refresh_in(&environment, &RefreshOptions::default()));
+        // Long enough that it waits; if not, it finds the store gone before.
+        thread::sleep(Duration::from_millis(200));
+        fs::remove_dir_all(&directory)?;
+        drop(lock);
+        Ok(waiting.join().map_err(|_| "a refresh panicked")??)
+    })?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    assert!(fixture.mirror()?.issue(1)?.is_some());
+    Ok(())
+}
+
+/// Unix only, see above.
+#[cfg(unix)]
+#[test]
+fn a_store_removed_during_a_refresh_is_not_reported_as_refreshed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let directory = fixture.root.0.join("github.com/o/r");
+
+    let (refresh, removed) = refresh_during(&fixture, fixture.environment.clone(), || {
+        fs::remove_dir_all(&directory)
+    })?;
+
+    removed?;
+    assert!(refresh.is_err(), "{refresh:?}");
+    Ok(())
+}
+
 #[test]
 fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let mut fixture = Fixture::synced()?;

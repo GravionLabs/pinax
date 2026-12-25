@@ -1,6 +1,7 @@
 //! `pinax mcp` over stdio against a local fake server.
 
 use std::error::Error;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
@@ -731,6 +732,27 @@ fn the_repository_is_taken_from_origin_and_its_lack_exits_2() -> TestResult {
     let status = server.call("status", &json!({}))?;
     assert_eq!(status["structuredContent"]["repository"], "github.com/o/r");
     assert_eq!(status["structuredContent"]["as_of"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn status_and_a_failed_first_refresh_leave_no_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let status = server.call("status", &json!({}))?;
+    assert_eq!(status["structuredContent"]["last_refresh"], Value::Null);
+    assert!(!fixture.root.join("pinax").exists());
+
+    for tool in ["list", "refresh"] {
+        let answer = server.call(tool, &json!({}))?;
+        assert_eq!(answer["isError"], true, "{tool}: {answer}");
+        assert!(
+            !fixture.root.join("pinax/github.com/o/r").exists(),
+            "{tool}"
+        );
+    }
     Ok(())
 }
 
