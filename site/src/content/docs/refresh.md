@@ -9,6 +9,18 @@ GitHub is the only source of truth; pinax never writes through its copy. There i
 
 A query refreshes first when the last refresh is older than `--max-age` seconds (default 30). When GitHub asks for a longer pause with `X-Poll-Interval`, that one wins. A copy with [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) is refreshed however young it is: it reads the marked issues and pull requests, or everything when the whole repository is marked. A marked number the copy does not know is asked for as an issue and as a pull request.
 
+### A young copy with marked numbers
+
+When the marks are all that makes a refresh due (the copy is younger than `--max-age`, no full resync is due, and only numbers are marked), it reads the marked issues and pull requests with GraphQL and asks for [none of the lists](#what-a-refresh-reads), so that several writes of one agent do not pay for the lists each time. The issues a marked, merged pull request closes are read too, and the [blockers in other repositories](#blockers-in-other-repositories) of the issues it read.
+
+Such a read does not move the time of the last refresh (`as_of` of a query stays), the watermarks, the `ETag`s or the last event, so the next refresh of the lists sees every change since the last one that asked them. Until then, what only the lists carry is as old as that refresh:
+
+- **comments**, also one just written through the wrapper: `show`, `search` and the MCP tools do not have it yet. `gh issue view --comments` and `--json comments` read [comments live](/gh-wrapper#issue-comments-read-live) and have it,
+- the other end of a changed link, such as the sub-issues of a new parent, and the counts of a milestone,
+- changes others made.
+
+`pinax refresh` brings the copy up to date at once.
+
 The [`gh` wrapper](/gh-wrapper) refreshes in the same way, with one exception: for `gh issue view` of an issue an old copy holds and has no stale mark for, it [reads that issue alone](/gh-wrapper#an-old-copy-one-read-of-the-issue) through its `ETag` cache. Such a read is not a refresh: the copy and its age stay as they are, and it is in the call log, not in the refresh log.
 
 `pinax refresh` always asks GitHub, also during [the pause after an outage](#after-a-failed-connection), and fails when GitHub does.
