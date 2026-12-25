@@ -1,7 +1,8 @@
 //! The `ETag` cache: a plain REST read (`gh api <route>`, GET, no field) is
 //! revalidated with `If-None-Match`, so an unchanged answer (`304`) costs no
-//! quota. Anything else, an HTTP error, a `jq` error or a broken cache gives
-//! no answer here, and the caller runs the real `gh` with the call unchanged.
+//! quota. Anything else, an HTTP error or a `jq` error gives no answer here but
+//! the reason for the log, and the caller runs the real `gh` with the call
+//! unchanged. A broken cache is a miss.
 //!
 //! Entries live in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`, one file per
 //! host, token (hashed, never stored), route and headers, mode 0600. They are
@@ -18,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::mirror::Reason;
+use super::mirror::{Reason, split_flag};
 use super::{Gh, sha256, state_home};
 use crate::sync::{Environment, configured_cache_size};
 
@@ -64,23 +65,27 @@ pub(super) struct Answer {
 }
 
 /// The read of a `gh api` call on the allow-list: `-X GET`, `-H`, `--jq` and
-/// `--silent`, no own `If-*` header, no placeholder and no GraphQL.
-fn parse_read<'a>(args: &[&'a str]) -> Option<Read<'a>> {
-    let (&"api", rest) = args.split_first()? else {
-        return None;
+/// `--silent`, no own `If-*` header, no placeholder and no GraphQL. Else the
+/// reason: the first flag off the list, then the route.
+fn parse_read<'a>(args: &[&'a str]) -> Result<Read<'a>, Reason> {
+    let Some((&"api", rest)) = args.split_first() else {
+        return Err(Reason::Other);
     };
     let mut read = Read::default();
     let mut rest = rest.iter().copied();
+    let mut routes = 0;
     while let Some(arg) = rest.next() {
+        let mut value = || rest.next().ok_or(Reason::Other);
+        let filter = |jq: &'a str| Some(jq).filter(|jq| !jq.is_empty()).ok_or(Reason::Other);
         match arg {
             "-X" | "--method" => {
-                if rest.next()? != "GET" {
-                    return None;
+                if value()? != "GET" {
+                    return Err(Reason::Other);
                 }
             }
             "-XGET" | "--method=GET" => {}
-            "-H" | "--header" => read.headers.push(rest.next()?),
-            "-q" | "--jq" => read.jq = Some(rest.next().filter(|jq| !jq.is_empty())?),
+            "-H" | "--header" => read.headers.push(value()?),
+            "-q" | "--jq" => read.jq = Some(filter(value()?)?),
             "--silent" => read.silent = true,
             _ => {
                 if let Some(header) = arg
@@ -91,53 +96,68 @@ fn parse_read<'a>(args: &[&'a str]) -> Option<Read<'a>> {
                 } else if let Some(jq) =
                     arg.strip_prefix("--jq=").or_else(|| arg.strip_prefix("-q"))
                 {
-                    read.jq = Some(Some(jq).filter(|jq| !jq.is_empty())?);
-                } else if arg.starts_with('-') || !read.route.is_empty() {
-                    return None;
+                    read.jq = Some(filter(jq)?);
+                } else if arg.starts_with('-') {
+                    // Only the name: an attached value is not logged.
+                    return Err(
+                        split_flag(arg).map_or(Reason::Flag(None), |(name, _)| Reason::flag(name))
+                    );
                 } else {
                     read.route = arg;
+                    routes += 1;
                 }
             }
         }
+    }
+    let route = read.route;
+    if routes != 1
+        || route.is_empty()
+        || route == "graphql"
+        || route.contains(['{', '}'])
+        || route.contains("://")
+    {
+        return Err(Reason::Route);
     }
     let conditional = read
         .headers
         .iter()
         .any(|header| header.to_ascii_lowercase().starts_with("if-"));
-    let route = read.route;
-    let cacheable = !conditional
-        && !route.is_empty()
-        && route != "graphql"
-        && !route.contains(['{', '}'])
-        && !route.contains("://");
-    cacheable.then_some(read)
+    if conditional {
+        return Err(Reason::Other);
+    }
+    Ok(read)
 }
 
-/// The answer to a call from a revalidated or a new response; `None` when the
-/// call is not cached. Nothing is printed here.
-pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Option<Answer> {
-    may_answer().ok()?;
-    let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+/// The answer to a call from a revalidated or a new response, else why the
+/// call is not answered. Nothing is printed here.
+pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
+    may_answer()?;
+    let args: Vec<&str> = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<_>>()
+        .ok_or(Reason::Other)?;
     let read = parse_read(&args)?;
     // Asked before the request, so a missing `jq` does not cost quota twice.
     let jq = match read.jq {
-        Some(filter) => Some((find_jq()?, filter)),
+        Some(filter) => Some((find_jq().ok_or(Reason::Jq)?, filter)),
         None => None,
     };
     let answer = fetch(gh, &read)?;
     let mut stdout = match jq {
-        Some((jq, filter)) => apply_jq(&jq, filter, &answer.stdout)?,
+        Some((jq, filter)) => apply_jq(&jq, filter, &answer.stdout).ok_or(Reason::Jq)?,
         None => answer.stdout,
     };
     if read.silent {
         stdout.clear();
     }
-    Some(Answer { stdout, ..answer })
+    Ok(Answer { stdout, ..answer })
 }
 
 /// The body of a revalidated or a new response, before `--jq` and `--silent`.
-/// `None` for an error of `gh` or GitHub.
-pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Option<Answer> {
+/// An error answer of GitHub has its status as the reason, an error of `gh`
+/// none.
+pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
     let host = match read.host {
         Some(host) => host.to_owned(),
         None => env::var("GH_HOST")
@@ -145,8 +165,8 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Option<Answer> {
             .filter(|host| !host.is_empty())
             .unwrap_or_else(|| "github.com".to_owned()),
     };
-    let token = token(gh, &host)?;
-    let directory = state_home()?.join("gh-cache");
+    let token = token(gh, &host).ok_or(Reason::Other)?;
+    let directory = state_home().ok_or(Reason::Other)?.join("gh-cache");
     let id = entry_id(&host, &token, read);
     let entry = read_entry(&directory, &id);
 
@@ -162,8 +182,11 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Option<Answer> {
     if let Some(entry) = &entry {
         request.args(["-H", &format!("If-None-Match: {}", entry.etag)]);
     }
-    let output = request.stdin(Stdio::null()).output().ok()?;
-    let response = parse_include(&output.stdout)?;
+    let output = request
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| Reason::Other)?;
+    let response = parse_include(&output.stdout).ok_or(Reason::Other)?;
     let (body, hit) = match entry {
         Some(entry) if response.status == 304 => {
             // Used now, so it is pruned later.
@@ -180,9 +203,10 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Option<Answer> {
             }
             (response.body.to_vec(), false)
         }
-        _ => return None,
+        _ if (200..300).contains(&response.status) => return Err(Reason::Other),
+        _ => return Err(Reason::Status(response.status)),
     };
-    Some(Answer {
+    Ok(Answer {
         stdout: body,
         stderr: if hit { Vec::new() } else { output.stderr },
         hit,
@@ -570,7 +594,7 @@ mod tests {
         ]);
         assert_eq!(
             plain,
-            Some(Read {
+            Ok(Read {
                 route: "repos/o/r",
                 host: None,
                 headers: vec!["Accept: a"],
@@ -578,31 +602,37 @@ mod tests {
                 silent: true,
             })
         );
-        for args in [
-            &["pr", "list"][..],
-            &["api"],
-            &["api", "r", "--paginate"],
-            &["api", "r", "--template", "{{.}}"],
-            &["api", "r", "-t", "{{.}}"],
-            &["api", "r", "-i"],
-            &["api", "r", "--include"],
-            &["api", "r", "-f", "name=x"],
-            &["api", "r", "--raw-field=name=x"],
-            &["api", "r", "-F", "n=1", "-X", "GET"],
-            &["api", "r", "--input", "-"],
-            &["api", "-X", "POST", "r"],
-            &["api", "-XPOST", "r"],
-            &["api", "--method=PATCH", "r"],
-            &["api", "graphql"],
-            &["api", "repos/{owner}/{repo}/milestones"],
-            &["api", "https://example.com/x"],
-            &["api", "r", "-H", "If-None-Match: \"x\""],
-            &["api", "r", "--header=if-modified-since: x"],
-            &["api", "r", "--jq"],
-            &["api", "r", "-q", ""],
-            &["api", "r", "s"],
+        for (args, reason) in [
+            (&["pr", "list"][..], "other"),
+            (&["api"], "route"),
+            (&["api", "r", "--paginate", "--slurp"], "flag:--paginate"),
+            (&["api", "r", "--template", "{{.}}"], "flag:--template"),
+            (&["api", "r", "-t", "{{.}}"], "flag:-t"),
+            (&["api", "r", "-i"], "flag:-i"),
+            (&["api", "r", "--include"], "flag:--include"),
+            (&["api", "r", "-f", "name=x"], "flag:-f"),
+            (&["api", "r", "-fname=x"], "flag:-f"),
+            (&["api", "r", "--raw-field=name=x"], "flag:--raw-field"),
+            (&["api", "r", "-F", "n=1", "-X", "GET"], "flag:-F"),
+            (&["api", "r", "--input", "-"], "flag:--input"),
+            (&["api", "r", "--x_y=1"], "flag"),
+            (&["api", "r", "-"], "flag"),
+            (&["api", "{owner}", "--paginate"], "flag:--paginate"),
+            (&["api", "-X", "POST", "r"], "other"),
+            (&["api", "-XPOST", "r"], "flag:-X"),
+            (&["api", "--method=PATCH", "r"], "flag:--method"),
+            (&["api", "graphql"], "route"),
+            (&["api", "repos/{owner}/{repo}/milestones"], "route"),
+            (&["api", "https://example.com/x"], "route"),
+            (&["api", "r", "s"], "route"),
+            (&["api", ""], "route"),
+            (&["api", "r", "-H", "If-None-Match: \"x\""], "other"),
+            (&["api", "r", "--header=if-modified-since: x"], "other"),
+            (&["api", "r", "--jq"], "other"),
+            (&["api", "r", "-q", ""], "other"),
         ] {
-            assert_eq!(parse_read(args), None, "{args:?}");
+            let found = parse_read(args).map_err(|reason| reason.to_string());
+            assert_eq!(found, Err(reason.to_owned()), "{args:?}");
         }
     }
 
