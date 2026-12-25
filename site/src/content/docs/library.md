@@ -3,11 +3,22 @@ title: Rust library
 description: Embed the mirror in another tool.
 ---
 
-The CLI is a thin shell over the library `pinax`, which other tools (such as [poimen](https://github.com/GravionLabs/poimen)) embed.
+The CLI is a thin shell over the library `pinax`, which other tools embed.
 
 ```sh
 cargo add pinax --git https://github.com/GravionLabs/pinax
 ```
+
+## What pinax is and is not
+
+pinax is a read copy of the issues of GitHub repositories, with a [`gh` wrapper](/gh-wrapper), for one machine. It is no service: nothing runs while nobody asks. It is no dispatcher: it hands out no work and starts no agent.
+
+Two projects use it:
+
+- [poimen](https://github.com/GravionLabs/poimen) embeds the library, at a pinned version.
+- [partition](https://github.com/GravionLabs/partition) can run the `pinax` CLI as its reader of candidate issues, with a [state directory](/configuration#where-the-data-is) of its own.
+
+A second state directory on a machine means a second copy of a repository, with its own refreshes.
 
 ## Example
 
