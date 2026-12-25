@@ -1,7 +1,7 @@
 //! `Mirror::refresh` against a local fake server.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -141,12 +141,21 @@ struct Data {
     issues: BTreeMap<u64, FakeIssue>,
     /// Numbered apart from the issues, as on GitHub.
     pull_requests: BTreeMap<u64, FakePullRequest>,
+    /// Older states that the queries by number answer with, although the lists
+    /// have the newer ones.
+    issues_behind: BTreeMap<u64, FakeIssue>,
+    pull_requests_behind: BTreeMap<u64, FakePullRequest>,
+    /// Numbers that the queries by number do not know, although the lists have
+    /// them.
+    unknown: BTreeSet<u64>,
     /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
     /// By id, which also gives the order of creation.
     comments: BTreeMap<u64, FakeComment>,
     comments_per_page: usize,
+    /// Of the list of changed issues.
+    issues_per_page: usize,
     /// By the route of the list.
     poll_intervals: BTreeMap<&'static str, u64>,
     /// Replaces the `Link` header of the list with this route.
@@ -264,6 +273,7 @@ impl FakeGitHub {
             token: token.to_owned(),
             events_per_page: 100,
             comments_per_page: 100,
+            issues_per_page: 100,
             ..Data::default()
         }));
         let (base, shared) = (url.clone(), Arc::clone(&data));
@@ -348,12 +358,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         }
         (200, items.to_string())
     } else if path.contains("/issues/comments") {
-        let (items, next) = comments(&data, &path);
-        if let Some(page) = next {
-            let first = path.split("&page=").next().unwrap_or_default();
-            extra = format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n");
-        }
-        (200, items.to_string())
+        let (body, header) = paged(base, &path, comments(&data, &path));
+        extra = header;
+        (200, body)
     } else if path.contains("/milestones?") {
         let page: usize = path
             .split_once("&page=")
@@ -364,7 +371,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     } else if !path.contains('?') {
         single(&data, &path)
     } else {
-        (200, listed(&data, &path).to_string())
+        let (body, header) = paged(base, &path, listed(&data, &path));
+        extra = header;
+        (200, body)
     };
     if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
         extra = format!("Link: {link}\r\n");
@@ -399,6 +408,13 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
     )
+}
+
+/// The body of one page of a list, and its `Link` header when `next` names one.
+fn paged(base: &str, path: &str, (items, next): (Value, Option<usize>)) -> (String, String) {
+    let first = path.split("&page=").next().unwrap_or_default();
+    let link = next.map(|page| format!("Link: <{base}{first}&page={page}>; rel=\"next\"\r\n"));
+    (items.to_string(), link.unwrap_or_default())
 }
 
 fn checksum(text: &str) -> u64 {
@@ -444,22 +460,23 @@ fn events(data: &Data, path: &str) -> (Value, Option<usize>) {
     (Value::Array(items), next)
 }
 
+fn parameter<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    path.split(['?', '&'])
+        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+}
+
 fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
-    let parameter = |name: &str| {
-        path.split(['?', '&'])
-            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
-    };
-    let page: usize = parameter("page")
+    let page: usize = parameter(path, "page")
         .and_then(|page| page.parse().ok())
         .unwrap_or(1);
-    let since = parameter("since").unwrap_or("");
+    let since = parameter(path, "since").unwrap_or("");
     let mut comments: Vec<_> = data
         .comments
         .iter()
         .rev()
         .filter(|(_, comment)| comment.updated_at.as_str() >= since)
         .collect();
-    if parameter("sort") == Some("updated") {
+    if parameter(path, "sort") == Some("updated") {
         comments.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
     }
     let per_page = data.comments_per_page;
@@ -490,15 +507,15 @@ fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
     (Value::Array(items), next)
 }
 
-fn listed(data: &Data, path: &str) -> Value {
-    let since = path
-        .split_once("&since=")
-        .map_or("", |(_, since)| since)
-        .to_owned();
+fn listed(data: &Data, path: &str) -> (Value, Option<usize>) {
+    let page: usize = parameter(path, "page")
+        .and_then(|page| page.parse().ok())
+        .unwrap_or(1);
+    let since = parameter(path, "since").unwrap_or("");
     let mut issues: Vec<_> = data
         .issues
         .iter()
-        .filter(|(_, issue)| issue.updated_at >= since)
+        .filter(|(_, issue)| issue.updated_at.as_str() >= since)
         .collect();
     issues.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
     let mut items: Vec<_> = issues
@@ -514,7 +531,7 @@ fn listed(data: &Data, path: &str) -> Value {
     items.extend(
         data.pull_requests
             .iter()
-            .filter(|(_, pull_request)| pull_request.updated_at.as_str() >= since.as_str())
+            .filter(|(_, pull_request)| pull_request.updated_at.as_str() >= since)
             .map(|(number, pull_request)| {
                 let item = json!({
                     "number": number, "updated_at": pull_request.updated_at, "pull_request": {},
@@ -523,7 +540,15 @@ fn listed(data: &Data, path: &str) -> Value {
             }),
     );
     items.sort_by(|a, b| b.0.cmp(&a.0));
-    Value::Array(items.into_iter().map(|(_, item)| item).collect())
+    let per_page = data.issues_per_page;
+    let next = (page * per_page < items.len()).then_some(page + 1);
+    let items = items
+        .into_iter()
+        .skip((page - 1) * per_page)
+        .take(per_page)
+        .map(|(_, item)| item)
+        .collect();
+    (Value::Array(items), next)
 }
 
 /// One issue per page and one label per page, to exercise the pagination.
@@ -570,11 +595,17 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
                 .and_then(|(number, _)| number.parse().ok())
                 .unwrap_or(0);
             let value = if alias == 'p' {
-                let pull_request = data.pull_requests.get(&number);
-                pull_request.map(|pull_request| pull_request_node(data, number, pull_request))
+                let behind = data.pull_requests_behind.get(&number);
+                let pull_request = behind.or_else(|| data.pull_requests.get(&number));
+                pull_request
+                    .filter(|_| !data.unknown.contains(&number))
+                    .map(|pull_request| pull_request_node(data, number, pull_request))
             } else {
-                let issue = data.issues.get(&number);
-                issue.map(|issue| node(data, number, issue, query))
+                let behind = data.issues_behind.get(&number);
+                let issue = behind.or_else(|| data.issues.get(&number));
+                issue
+                    .filter(|_| !data.unknown.contains(&number))
+                    .map(|issue| node(data, number, issue, query))
             };
             if value.is_none() {
                 errors.push(json!({ "type": "NOT_FOUND", "message": "no such number" }));
@@ -1354,9 +1385,10 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
         assert_eq!(issue.labels, ["c"]);
         assert_eq!(issue.blocked_by, [reference("r", 3)]);
     }
+    // One page: the watermark stays.
     assert_eq!(
         mirror.sync_state()?.since.as_deref(),
-        Some("2026-12-10T00:00:02Z")
+        Some("2026-12-01T00:00:03Z")
     );
     Ok(())
 }
@@ -3408,5 +3440,300 @@ fn a_project_status_that_is_no_switch_is_an_error() -> TestResult {
 
     assert!(error.to_string().contains("project-status"), "{error}");
     assert!(fixture.server.take_requests().is_empty());
+    Ok(())
+}
+
+fn update_issue(data: &mut Data, number: u64, updated_at: &str) {
+    if let Some(issue) = data.issues.get_mut(&number) {
+        issue.body = format!("new {number}");
+        updated_at.clone_into(&mut issue.updated_at);
+    }
+}
+
+/// The request for the list `name` among `requests`.
+fn asked_list<'a>(requests: &'a [Request], name: &str) -> Result<&'a Request, String> {
+    requests
+        .iter()
+        .find(|request| list(&request.path) == Some(name))
+        .ok_or_else(|| format!("the {name} were not asked"))
+}
+
+/// The watermarks of the issues and of the comments.
+fn watermarks(fixture: &Fixture) -> Result<[Option<String>; 2], Box<dyn Error + Send + Sync>> {
+    let mirror = fixture.mirror()?;
+    let issues = mirror.sync_state()?.since;
+    // The comment watermark shows only in the URL the next refresh asks.
+    fixture.server.take_requests();
+    fixture.environment.wait(31);
+    let mut mirror = fixture.mirror()?;
+    mirror.refresh_in(&fixture.environment, &RefreshOptions::default())?;
+    let comments = fixture
+        .server
+        .take_requests()
+        .iter()
+        .find(|request| list(&request.path) == Some("comments"))
+        .and_then(|request| parameter(&request.path, "since").map(str::to_owned));
+    Ok([issues, comments])
+}
+
+fn times(issues: &str, comments: &str) -> [Option<String>; 2] {
+    [issues, comments].map(|time| Some(time.to_owned()))
+}
+
+/// A synced fixture with one comment, whose lists have their `ETag`s.
+fn synced_with_a_comment() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    fixture.server.data().comments.insert(1, fake_comment(1, 4));
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+#[test]
+fn after_a_change_the_next_refresh_asks_the_same_lists_for_free() -> TestResult {
+    let fixture = synced_with_a_comment()?;
+    {
+        let mut data = fixture.server.data();
+        update_issue(&mut data, 1, "2026-12-10T00:00:00Z");
+        let comment = FakeComment {
+            updated_at: "2026-12-10T00:00:00Z".to_owned(),
+            ..fake_comment(1, 5)
+        };
+        data.comments.insert(2, comment);
+    }
+
+    fixture.refresh()?;
+    let first = fixture.server.take_requests();
+    let second_refresh = fixture.refresh()?;
+    let second = fixture.server.take_requests();
+
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4", "comment 5"]);
+    for name in ["issues", "comments"] {
+        let (before, after) = (asked_list(&first, name)?, asked_list(&second, name)?);
+        assert_eq!(before.path, after.path);
+        assert!(after.if_none_match.is_some(), "{name}");
+        assert_eq!(after.status, 304, "{name}");
+        let charged = first
+            .iter()
+            .chain(&second)
+            .filter(|request| list(&request.path) == Some(name) && request.status != 304)
+            .count();
+        assert_eq!(charged, 1, "{name}");
+    }
+    assert_eq!(second_refresh.cost.graphql_points, 0);
+    Ok(())
+}
+
+#[test]
+fn a_watermark_moves_with_a_second_page_and_with_a_full_resync_only() -> TestResult {
+    let fixture = synced_with_a_comment()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues_per_page = 2;
+        data.comments_per_page = 2;
+        // Two entries each: the newest of before and one more, on one page.
+        update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+        data.comments.insert(2, fake_comment(1, 5));
+    }
+    fixture.refresh()?;
+    assert_eq!(
+        watermarks(&fixture)?,
+        times("2026-12-01T00:00:03Z", "2026-12-01T00:00:04Z")
+    );
+
+    {
+        let mut data = fixture.server.data();
+        update_issue(&mut data, 2, "2026-12-10T00:00:02Z");
+        data.comments.insert(3, fake_comment(1, 6));
+    }
+    fixture.refresh()?;
+    assert_eq!(
+        watermarks(&fixture)?,
+        times("2026-12-10T00:00:02Z", "2026-12-01T00:00:06Z")
+    );
+
+    {
+        let mut data = fixture.server.data();
+        data.issues_per_page = 100;
+        data.comments_per_page = 100;
+        update_issue(&mut data, 3, "2026-12-10T00:00:03Z");
+        data.comments.insert(4, fake_comment(1, 7));
+    }
+    let full = RefreshOptions {
+        full: true,
+        ..RefreshOptions::default()
+    };
+    fixture.mirror()?.refresh_in(&fixture.environment, &full)?;
+    assert_eq!(
+        watermarks(&fixture)?,
+        times("2026-12-10T00:00:03Z", "2026-12-01T00:00:07Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn an_issue_or_pull_request_listed_again_unchanged_is_not_queried_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+        let pull_request = fake_pull_request("2026-12-10T00:00:02Z");
+        data.pull_requests.insert(7, pull_request);
+    }
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    update_issue(&mut fixture.server.data(), 2, "2026-12-10T00:00:03Z");
+
+    fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    // The list names all three again, and only issue 2 is new to the copy.
+    assert!(
+        asked_list(&requests, "issues")?
+            .path
+            .ends_with("&since=2026-12-01T00:00:03Z")
+    );
+    assert_eq!(asked(&requests, 2), (true, false));
+    assert_eq!(asked(&requests, 1), (false, false));
+    assert_eq!(asked(&requests, 7), (false, false));
+    Ok(())
+}
+
+#[test]
+fn a_comment_listed_again_is_stored_once_and_reads_no_issue() -> TestResult {
+    let fixture = synced_with_a_comment()?;
+    fixture.server.data().comments.insert(2, fake_comment(1, 5));
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    // A deleted comment changes the list, which then has only known ones.
+    fixture.server.data().comments.remove(&2);
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    let comments = asked_list(&requests, "comments")?;
+    assert!(
+        comments.path.ends_with("&since=2026-12-01T00:00:04Z"),
+        "{}",
+        comments.path
+    );
+    assert_eq!(comments.status, 200);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(refresh.cost.graphql_points, 0);
+    // Listed by two refreshes; the deleted one stays until a full resync.
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4", "comment 5"]);
+    Ok(())
+}
+
+#[test]
+fn an_issue_changed_while_the_lists_are_read_is_read_and_then_costs_nothing() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // After the issue list has its answer, which does not have the change.
+    let order = Order::ChangeBetween("issues", "comments", |data| {
+        update_issue(data, 1, "2026-12-10T00:00:00Z");
+    });
+    fixture.server.data().pace = Some(Pace::new(order));
+    fixture.refresh()?;
+    fixture.server.data().pace = None;
+    let body = || -> Result<String, Box<dyn Error + Send + Sync>> {
+        Ok(fixture.mirror()?.issue(1)?.ok_or("no issue 1")?.body)
+    };
+    assert_eq!(body()?, "body 1");
+
+    fixture.refresh()?;
+    assert_eq!(body()?, "new 1");
+    fixture.server.take_requests();
+    fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(asked_list(&requests, "issues")?.status, 304);
+    Ok(())
+}
+
+#[test]
+fn a_listed_issue_or_pull_request_that_graphql_does_not_know_yet_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    for pull_request in [false, true] {
+        let number = if pull_request { 9 } else { 8 };
+        {
+            let mut data = fixture.server.data();
+            if pull_request {
+                let new = fake_pull_request("2026-12-10T00:00:02Z");
+                data.pull_requests.insert(number, new);
+            } else {
+                data.issues.insert(number, fake_issue(number));
+                update_issue(&mut data, number, "2026-12-10T00:00:01Z");
+            }
+            data.unknown.insert(number);
+        }
+        fixture.refresh()?;
+        fixture.server.data().unknown.clear();
+        fixture.server.take_requests();
+
+        fixture.refresh()?;
+        let caught_up = fixture.server.take_requests();
+        fixture.refresh()?;
+        let unchanged = fixture.server.take_requests();
+
+        assert_eq!(asked_list(&caught_up, "issues")?.status, 200);
+        assert_eq!(asked_list(&unchanged, "issues")?.status, 304);
+        if pull_request {
+            assert_eq!(pull_requests(&fixture)?, [(number, PullRequestState::Open)]);
+        } else {
+            assert!(fixture.mirror()?.issue(number)?.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_issue_or_pull_request_that_graphql_answers_older_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    let old = fake_pull_request("2026-12-10T00:00:00Z");
+    fixture.server.data().pull_requests.insert(7, old.clone());
+    fixture.refresh()?;
+    let body = || -> Result<String, Box<dyn Error + Send + Sync>> {
+        Ok(fixture.mirror()?.issue(1)?.ok_or("no issue 1")?.body)
+    };
+    // The list has the change of one of them, GraphQL not yet.
+    for pull_request in [false, true] {
+        {
+            let mut data = fixture.server.data();
+            if pull_request {
+                let newer = FakePullRequest {
+                    state: "CLOSED",
+                    ..fake_pull_request("2026-12-10T00:00:02Z")
+                };
+                data.pull_requests.insert(7, newer);
+                data.pull_requests_behind.insert(7, old.clone());
+            } else {
+                update_issue(&mut data, 1, "2026-12-10T00:00:01Z");
+                data.issues_behind.insert(1, fake_issue(1));
+            }
+        }
+        fixture.refresh()?;
+        {
+            let mut data = fixture.server.data();
+            data.issues_behind.clear();
+            data.pull_requests_behind.clear();
+        }
+        fixture.server.take_requests();
+
+        fixture.refresh()?;
+        let caught_up = fixture.server.take_requests();
+        fixture.refresh()?;
+        let unchanged = fixture.server.take_requests();
+
+        assert_eq!(asked_list(&caught_up, "issues")?.status, 200);
+        assert_eq!(asked_list(&unchanged, "issues")?.status, 304);
+        assert_eq!(body()?, "new 1");
+        let state = if pull_request {
+            PullRequestState::Closed
+        } else {
+            PullRequestState::Open
+        };
+        assert_eq!(pull_requests(&fixture)?, [(7, state)]);
+    }
     Ok(())
 }

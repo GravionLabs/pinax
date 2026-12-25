@@ -4,6 +4,10 @@
 //! and for the issue events, each with its `ETag`: a `304` costs no quota. The
 //! events name the changes that do not bump `updatedAt` (sub-issues, blockers,
 //! the Status in a Project).
+//!
+//! A watermark stays while the answer of its list is one page, so that the next
+//! refresh asks the same URL and its `ETag` still applies. What the list names
+//! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
 //!
@@ -446,7 +450,7 @@ impl Mirror {
         }
         let numbers: Vec<u64> = changed.issues.iter().copied().collect();
         let mut issues = client.issues(&numbers)?;
-        let numbers: Vec<u64> = changed.pull_requests.into_iter().collect();
+        let numbers: Vec<u64> = changed.pull_requests.iter().copied().collect();
         let pull_requests = client.pull_requests(&numbers)?;
         // The merge of a pull request the store did not have marks its number
         // alone: the issues it closed are known just now, and an event may not
@@ -466,6 +470,20 @@ impl Mirror {
         issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
         let mut etags = lists.event_etags;
         etags.extend(lists.other_etags);
+        // GraphQL may answer with an older state than the list had, or not
+        // know a listed number yet. The next refresh must get the list again,
+        // not a 304, to read it once more.
+        let read = issues
+            .iter()
+            .map(|issue| (issue.number, false, issue.updated_at.as_str()))
+            .chain(
+                pull_requests
+                    .iter()
+                    .map(|pull| (pull.number, true, pull.updated_at.as_str())),
+            );
+        if is_behind(&changed, read, &lists.issues.items) {
+            etags.remove(&lists.issues.url);
+        }
         let update = Update {
             issues,
             comments: lists.comments,
@@ -590,6 +608,8 @@ struct Listed {
 }
 
 struct ChangedIssues {
+    /// Under which its `ETag` is kept.
+    url: String,
     items: Vec<Listed>,
     /// The new watermark.
     since: Option<String>,
@@ -811,6 +831,7 @@ fn read_changed(
     let url = client.repository_url(&path);
     let stored = state.etags.get(&url);
     let mut changed = ChangedIssues {
+        url: url.clone(),
         items: Vec::new(),
         since: state.since.clone(),
     };
@@ -821,6 +842,7 @@ fn read_changed(
         }
         Page::Modified { items, etag, next } => (items, etag, next),
     };
+    let paged = next.is_some();
     client.rest_of(&mut items, next)?;
     for item in &items {
         let (Some(number), Some(updated_at)) =
@@ -828,24 +850,38 @@ fn read_changed(
         else {
             return Err(Error::Response(format!("{url} listed an incomplete issue")));
         };
-        if changed
-            .since
-            .as_deref()
-            .is_none_or(|since| since < updated_at)
-        {
-            changed.since = Some(updated_at.to_owned());
-        }
         changed.items.push(Listed {
             number,
             updated_at: updated_at.to_owned(),
             pull_request: is_pull_request(item),
         });
     }
+    changed.since = watermark(state.since.as_deref(), &items, paged).map(str::to_owned);
     // An ETag belongs to one URL: a moved watermark asks another one.
     if changed.since == state.since {
         etags.extend(etag.map(|etag| (url, etag)));
     }
     Ok(changed)
+}
+
+/// Whether one of the `listed` is older in `read` (number, pull request,
+/// `updated_at`) than the list said, or was `asked` for and is not in it.
+fn is_behind<'a>(
+    asked: &Changed,
+    read: impl Iterator<Item = (u64, bool, &'a str)>,
+    listed: &[Listed],
+) -> bool {
+    let read: BTreeMap<_, _> = read
+        .map(|(number, pull_request, updated_at)| ((number, pull_request), updated_at))
+        .collect();
+    listed.iter().any(|item| {
+        match read.get(&(item.number, item.pull_request)) {
+            // Timestamps of one format sort as text.
+            Some(updated_at) => *updated_at < item.updated_at.as_str(),
+            None if item.pull_request => asked.pull_requests.contains(&item.number),
+            None => asked.issues.contains(&item.number),
+        }
+    })
 }
 
 /// All milestones, or `None` when every page of the stored ones is
@@ -939,13 +975,25 @@ fn read_changed_comments(
         }
         Page::Modified { items, etag, next } => (items, etag, next),
     };
+    let paged = next.is_some();
     client.rest_of(&mut items, next)?;
-    let newest = newest_update(&items).max(since);
+    let newest = watermark(since, &items, paged);
     if newest == since {
         // An ETag belongs to one URL: a moved watermark asks another one.
         etags.extend(etag.map(|etag| (url, etag)));
     }
     Ok((issue_comments(&items)?, newest.map(str::to_owned)))
+}
+
+/// The watermark of a list after its answer `items`. It moves only when the
+/// answer had a second page: else the next refresh asks the same URL, whose
+/// `ETag` answers for free when nothing changed.
+fn watermark<'a>(since: Option<&'a str>, items: &'a [Value], paged: bool) -> Option<&'a str> {
+    if paged {
+        newest_update(items).max(since)
+    } else {
+        since
+    }
 }
 
 fn newest_update(items: &[Value]) -> Option<&str> {
