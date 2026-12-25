@@ -3,7 +3,7 @@ title: gh wrapper
 description: An optional gh wrapper that answers issue, pull request and repository reads from the mirror, with an ETag cache and a call log.
 ---
 
-`pinax gh <argument>…` runs a `gh` call and writes one log line for it. A call is answered without the real `gh` only when the output is exactly the same; every other call runs unchanged. `gh` chooses the account: the `[accounts]` of the [configuration](/configuration) do not apply.
+`pinax gh <argument>…` runs a `gh` call and writes one log line for it. A call is answered without the real `gh` only when the output is exactly the same; every other call runs unchanged. `gh` chooses the account of a call: the `[accounts]` of the [configuration](/configuration) do not apply to it. They do apply to [the token of a refresh](/refresh#the-token-and-the-etags) the wrapper makes.
 
 ## What is answered
 
