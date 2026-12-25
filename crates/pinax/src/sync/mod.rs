@@ -4,6 +4,10 @@
 //! and for the issue events, each with its `ETag`: a `304` costs no quota. The
 //! events name the changes that do not bump `updatedAt` (sub-issues, blockers,
 //! the Status in a Project).
+//!
+//! A watermark stays while the answer of its list is one page, so that the next
+//! refresh asks the same URL and its `ETag` still applies. What the list names
+//! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
 //!
@@ -821,6 +825,7 @@ fn read_changed(
         }
         Page::Modified { items, etag, next } => (items, etag, next),
     };
+    let paged = next.is_some();
     client.rest_of(&mut items, next)?;
     for item in &items {
         let (Some(number), Some(updated_at)) =
@@ -828,19 +833,13 @@ fn read_changed(
         else {
             return Err(Error::Response(format!("{url} listed an incomplete issue")));
         };
-        if changed
-            .since
-            .as_deref()
-            .is_none_or(|since| since < updated_at)
-        {
-            changed.since = Some(updated_at.to_owned());
-        }
         changed.items.push(Listed {
             number,
             updated_at: updated_at.to_owned(),
             pull_request: is_pull_request(item),
         });
     }
+    changed.since = watermark(state.since.as_deref(), &items, paged).map(str::to_owned);
     // An ETag belongs to one URL: a moved watermark asks another one.
     if changed.since == state.since {
         etags.extend(etag.map(|etag| (url, etag)));
@@ -939,13 +938,25 @@ fn read_changed_comments(
         }
         Page::Modified { items, etag, next } => (items, etag, next),
     };
+    let paged = next.is_some();
     client.rest_of(&mut items, next)?;
-    let newest = newest_update(&items).max(since);
+    let newest = watermark(since, &items, paged);
     if newest == since {
         // An ETag belongs to one URL: a moved watermark asks another one.
         etags.extend(etag.map(|etag| (url, etag)));
     }
     Ok((issue_comments(&items)?, newest.map(str::to_owned)))
+}
+
+/// The watermark of a list after its answer `items`. It moves only when the
+/// answer had a second page: else the next refresh asks the same URL, whose
+/// `ETag` answers for free when nothing changed.
+fn watermark<'a>(since: Option<&'a str>, items: &'a [Value], paged: bool) -> Option<&'a str> {
+    if paged {
+        newest_update(items).max(since)
+    } else {
+        since
+    }
 }
 
 fn newest_update(items: &[Value]) -> Option<&str> {
