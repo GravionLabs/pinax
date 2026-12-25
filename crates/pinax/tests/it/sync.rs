@@ -378,14 +378,9 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     } else if list.is_some_and(|list| data.broken.contains(&list)) {
         (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
-        let (items, next) = events(&data, &path);
-        if let Some(page) = next {
-            extra = format!(
-                "Link: <{base}/repos/o/r/issues/events?per_page={}&page={page}>; rel=\"next\"\r\n",
-                parameter(&path, "per_page").unwrap_or_default()
-            );
-        }
-        (200, items.to_string())
+        let (body, header) = paged(base, &path, events(&data, &path));
+        extra = header;
+        (200, body)
     } else if path.contains("/issues/comments") {
         let (body, header) = paged(base, &path, comments(&data, &path));
         extra = header;
