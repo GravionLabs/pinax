@@ -58,7 +58,7 @@ A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirr
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
 | `milestones` | All milestones, open and closed, by number. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
-| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). Its `rate_limited_until` is `None` until `Status::read_rate_limit_in(environment, account)` looks for [a wait](/refresh#after-a-rate-limit-answer). |
+| `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). Its `rate_limited_until` is `None` until `Status::read_rate_limit_in(environment, account)` looks for [a wait](/refresh#after-a-rate-limit-answer). `last_failure_at` and `last_failure_reason` hold the time and reason of the [last failed refresh](/refresh#what-a-failed-refresh-leaves), both `None` without a record. |
 | `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
 | `issue`, `comments` | One stored issue; its comments, oldest first. |
 | `repository` | The `RepositoryInfo` of the last full resync: node id, name, `name_with_owner`, URL, owner and default branch, in the case GitHub writes them. `None` before the first one. `default_branch` is `None` without a branch or when the token could not read it. |

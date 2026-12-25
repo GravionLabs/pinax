@@ -2027,6 +2027,9 @@ fn status_table(status: &Status) -> String {
     if let Some(until) = &status.rate_limited_until {
         line(&mut text, &format!("rate limit: no refresh before {until}"));
     }
+    if let (Some(at), Some(reason)) = (&status.last_failure_at, &status.last_failure_reason) {
+        line(&mut text, &format!("last failed refresh: {at}: {reason}"));
+    }
     text
 }
 

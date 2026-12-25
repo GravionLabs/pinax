@@ -99,6 +99,7 @@ The state directory of the mirror is `${XDG_STATE_HOME:-~/.local/state}/pinax`, 
 - `<host>/<owner>/<repo>/store.db`: the copy of one repository, shared by all checkouts and worktrees. [`pinax status`](/commands#refresh-and-status) prints its path.
 - `refresh/<UTC day>.tsv`: the [cost of the refreshes](/refresh#cost).
 - `query/<UTC day>.tsv`: the [queries answered](/report#what-the-mirror-answered), without their arguments.
+- `<host>/<owner>/<repo>/last-failure.json`: the time and reason of the [last failed refresh](/refresh#what-a-failed-refresh-leaves) of the copy, until one succeeds.
 - `rate-limit/<host>/<SHA-256 of the token>/<Unix time>`: an empty file per refused refresh, named after the time until which [no refresh with that token asks GitHub](/refresh#after-a-rate-limit-answer). The token itself is not stored.
 
 The [cache](/gh-wrapper#cache) and the [log](/gh-wrapper#log) of the gh wrapper are beside it.

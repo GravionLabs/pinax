@@ -4262,3 +4262,137 @@ fn the_status_names_the_wait_of_the_token_a_refresh_would_use() -> TestResult {
     assert_eq!(read(&fixture, None)?, None);
     Ok(())
 }
+
+/// The record of the last failed refresh, beside the database.
+fn failure_record(fixture: &Fixture) -> PathBuf {
+    fixture.root.0.join("github.com/o/r/last-failure.json")
+}
+
+/// What `status` says of the last failed refresh.
+fn last_failure(fixture: &Fixture) -> pinax::Result<(Option<String>, Option<String>)> {
+    let status = fixture.mirror()?.status()?;
+    Ok((status.last_failure_at, status.last_failure_reason))
+}
+
+#[test]
+fn a_failed_refresh_is_recorded_until_one_succeeds() -> TestResult {
+    let fixture = Fixture::synced()?;
+    assert_eq!(last_failure(&fixture)?, (None, None));
+    fixture.server.data().issues.insert(4, fake_issue(4));
+    fixture.server.data().events.push((11, 4));
+    fixture.mirror()?.mark_stale(&[1])?;
+    let copy = |fixture: &Fixture| -> pinax::Result<_> {
+        let mirror = fixture.mirror()?;
+        let status = mirror.status()?;
+        let issues: Vec<_> = (1..=4)
+            .map(|number| mirror.issue(number))
+            .collect::<pinax::Result<_>>()?;
+        let comments = mirror.comments(1)?;
+        Ok((
+            issues,
+            comments,
+            mirror.sync_state()?,
+            mirror.stale()?,
+            status.last_refresh,
+        ))
+    };
+    let before = copy(&fixture)?;
+
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad secret-token")];
+    fixture.environment.wait(31);
+    let time = printed(clock(&fixture.environment) - START);
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+
+    assert_eq!(copy(&fixture)?, before);
+    let (at, reason) = last_failure(&fixture)?;
+    assert_eq!(at, Some(time));
+    let reason = reason.ok_or("no reason")?;
+    assert!(reason.contains("401 Bad <token>"), "{reason}");
+    assert!(!reason.contains('?'), "{reason}");
+    assert!(error.to_string().contains('?'), "{error}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(failure_record(&fixture))?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // A later failure replaces the record.
+    fixture.server.data().refusals = vec![Refused::new("/", 404, "", "Not Found")];
+    fixture.environment.wait(31);
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    let (at, reason) = last_failure(&fixture)?;
+    assert_eq!(at, Some(printed(clock(&fixture.environment) - START)));
+    assert!(reason.ok_or("no reason")?.contains("404 Not Found"));
+
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    assert_eq!(last_failure(&fixture)?, (None, None));
+    assert!(!failure_record(&fixture).exists());
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_sends_no_request_records_nothing() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 429, "", "too many")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    let recorded = last_failure(&fixture)?;
+    assert!(recorded.0.is_some());
+    fixture.server.take_requests();
+
+    // During the wait, and without a token.
+    fixture.environment.wait(1);
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    let nobody = FakeEnvironment::new(&fixture.root.0, &[("github.com", &fixture.server)]);
+    assert!(forced(&fixture, &nobody, "r").is_err());
+
+    assert!(fixture.server.take_requests().is_empty());
+    assert_eq!(last_failure(&fixture)?, recorded);
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_refresh_records_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad credentials")];
+    assert!(forced(&fixture, &fixture.environment, "r").is_err());
+    assert!(!failure_record(&fixture).exists());
+
+    fixture.mirror()?.discard_unfilled()?;
+    assert!(!fixture.root.0.join("github.com/o/r").exists());
+    Ok(())
+}
+
+#[test]
+fn a_failure_record_that_cannot_be_written_does_not_change_the_error() -> TestResult {
+    let fixture = Fixture::synced()?;
+    // A directory where the file belongs.
+    fs::create_dir_all(failure_record(&fixture).join("in-the-way"))?;
+    fixture.server.data().refusals = vec![Refused::new("/", 401, "", "Bad credentials")];
+
+    let error = forced(&fixture, &fixture.environment, "r")
+        .err()
+        .ok_or("no error")?;
+
+    assert!(
+        matches!(error, pinax::sync::Error::Http { status: 401, .. }),
+        "{error}"
+    );
+    assert_eq!(last_failure(&fixture)?, (None, None));
+    let names: Vec<_> = fs::read_dir(fixture.root.0.join("github.com/o/r"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_string_lossy().starts_with("last-failure.json.")),
+        "{names:?}"
+    );
+
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    Ok(())
+}

@@ -29,8 +29,12 @@
 //!
 //! After a rate-limit answer no refresh with that token sends a request to that
 //! host before the time the answer named (see `limit`).
+//!
+//! A refresh of a filled copy that fails after a request leaves its time and
+//! reason beside the database until one succeeds (see `failure`).
 
 mod account;
+mod failure;
 mod github;
 mod limit;
 
@@ -45,6 +49,7 @@ use serde_json::Value;
 
 pub(crate) use account::gh_token_of;
 pub use account::{Api, Environment, System, Token};
+pub(crate) use failure::read as last_failure;
 use github::{Client, Page};
 pub(crate) use limit::waiting;
 
@@ -125,7 +130,7 @@ pub struct Refresh {
     pub cost: Cost,
 }
 
-/// Why a refresh failed. The store is then unchanged.
+/// Why a refresh failed. The data of the store is then unchanged.
 #[derive(Debug)]
 pub enum Error {
     Store(store::Error),
@@ -346,8 +351,10 @@ impl Mirror {
     /// # Errors
     ///
     /// Fails without a token, when GitHub cannot be reached or refuses a
-    /// request, until the time a rate-limit answer named, and when the store or the log cannot be written. The store is
-    /// then unchanged.
+    /// request, until the time a rate-limit answer named, and when the store or the log cannot be written. The data of
+    /// the store is then unchanged. When the store was filled before and a
+    /// request was sent, [`Mirror::status`] names the time and the reason of the
+    /// failure until a refresh succeeds.
     pub fn refresh(&mut self, options: &RefreshOptions) -> Result<Refresh> {
         self.refresh_in(&System, options)
     }
@@ -396,7 +403,7 @@ impl Mirror {
                 reason: format!("rate limit: no request before {}", rfc3339_of(until)),
             });
         }
-        let mut client = Client::new(api, token, &owner, &repo, project_status);
+        let mut client = Client::new(api, token.clone(), &owner, &repo, project_status);
         let fetched =
             self.fetch(&mut client, options.full, stale, now)
                 .and_then(|(outcome, mut update)| {
@@ -416,17 +423,31 @@ impl Mirror {
         }
         // A failed refresh used quota too; its own error matters more.
         let logged = self.log_cost(client.cost, now);
-        let (outcome, mut update) = fetched?;
-        logged.map_err(Error::Log)?;
-
-        update.refresh.last_refresh = Some(unix_seconds(now));
-        update.refresh.poll_interval = client.poll_interval;
-        if !project_status {
-            update.refresh.project_scope = ProjectScope::Present;
-        } else if let Some(missing) = client.project_scope_missing {
-            update.refresh.project_scope = update.refresh.project_scope.after(missing);
-        }
-        self.apply(&update)?;
+        let applied = fetched.and_then(|(outcome, mut update)| {
+            logged.map_err(Error::Log)?;
+            update.refresh.last_refresh = Some(unix_seconds(now));
+            update.refresh.poll_interval = client.poll_interval;
+            if !project_status {
+                update.refresh.project_scope = ProjectScope::Present;
+            } else if let Some(missing) = client.project_scope_missing {
+                update.refresh.project_scope = update.refresh.project_scope.after(missing);
+            }
+            self.apply(&update)?;
+            Ok(outcome)
+        });
+        let outcome = match applied {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A first refresh that fails leaves nothing behind, and one that
+                // sent no request is not recorded. A record that cannot be
+                // written changes nothing else.
+                if !first && client.cost != Cost::default() {
+                    let _ = failure::write(self.path(), environment.now(), &error, &token);
+                }
+                return Err(error);
+            }
+        };
+        failure::remove(self.path());
         record.remove_passed(environment.now());
         // Without the lock, a first refresh that failed may be removing this
         // store just now: that takes a moment, and the lock is free when it is

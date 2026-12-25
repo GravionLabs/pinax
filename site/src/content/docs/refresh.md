@@ -86,6 +86,17 @@ Every refresh reads the milestones, also one without issues. A renamed or delete
 
 A failed refresh leaves the copy unchanged.
 
+## What a failed refresh leaves
+
+The issues, comments, watermarks and stale marks stay as they are. Beside `store.db`, the file `last-failure.json` gets the time and the reason, readable by its owner only; [`pinax status`](/commands#refresh-and-status) shows both. The reason is one line of at most 500 characters, without the token and without the parameters of a URL. A successful refresh removes the file.
+
+Nothing is recorded:
+
+- when the refresh sent no request: during [a rate-limit wait](#after-a-rate-limit-answer), without a token or with a configuration that cannot be read,
+- when the first refresh of a repository fails, which leaves no file and no directory.
+
+A file that cannot be written changes neither the error nor the exit code of the refresh. An older pinax does not remove it: a record older than the last refresh is one that pinax left.
+
 ## Blockers in other repositories
 
 A refresh also reads the state of each blocker that an open issue has in another repository, of the same or another owner, with one conditional REST request each (`GET /repos/{owner}/{repo}/issues/{number}`), and keeps it in the copy of the refreshed repository. An unchanged one answers `304` and costs no quota.

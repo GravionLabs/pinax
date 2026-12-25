@@ -644,6 +644,45 @@ fn a_refused_refresh_exits_1_without_the_token() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn status_shows_why_the_last_refresh_failed_until_one_succeeds() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["last_failure_at"], Value::Null);
+    assert_eq!(json["last_failure_reason"], Value::Null);
+    assert!(
+        !fixture
+            .text(&["status", "--repo", "o/r"])?
+            .contains("failed")
+    );
+
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["refresh", "--repo", "o/r"])
+        .env("GH_TOKEN", "wrong-token")
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+
+    let json = fixture.json("status", &["status"])?;
+    let at = json["last_failure_at"].as_str().ok_or("no time")?;
+    let reason = json["last_failure_reason"].as_str().ok_or("no reason")?;
+    assert!(reason.contains("401"), "{reason}");
+    assert!(
+        !reason.contains("wrong-token") && !reason.contains('?'),
+        "{reason}"
+    );
+    let text = fixture.text(&["status", "--repo", "o/r"])?;
+    let line = format!("last failed refresh: {at}: {reason}");
+    assert!(text.lines().any(|found| found == line), "{text}");
+
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let json = fixture.json("status", &["status"])?;
+    assert_eq!(json["last_failure_at"], Value::Null);
+    assert_eq!(json["last_failure_reason"], Value::Null);
+    Ok(())
+}
+
 /// Runs a query on `o/r` that has to refresh first.
 fn aged(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
     fixture.pinax(&[args, &["--repo", "o/r", "--max-age", "0"]].concat())
