@@ -1,7 +1,7 @@
 //! `Mirror::refresh` against a local fake server.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -145,6 +145,9 @@ struct Data {
     /// have the newer ones.
     issues_behind: BTreeMap<u64, FakeIssue>,
     pull_requests_behind: BTreeMap<u64, FakePullRequest>,
+    /// Numbers that the queries by number do not know, although the lists have
+    /// them.
+    unknown: BTreeSet<u64>,
     /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
@@ -594,11 +597,15 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             let value = if alias == 'p' {
                 let behind = data.pull_requests_behind.get(&number);
                 let pull_request = behind.or_else(|| data.pull_requests.get(&number));
-                pull_request.map(|pull_request| pull_request_node(data, number, pull_request))
+                pull_request
+                    .filter(|_| !data.unknown.contains(&number))
+                    .map(|pull_request| pull_request_node(data, number, pull_request))
             } else {
                 let behind = data.issues_behind.get(&number);
                 let issue = behind.or_else(|| data.issues.get(&number));
-                issue.map(|issue| node(data, number, issue, query))
+                issue
+                    .filter(|_| !data.unknown.contains(&number))
+                    .map(|issue| node(data, number, issue, query))
             };
             if value.is_none() {
                 errors.push(json!({ "type": "NOT_FOUND", "message": "no such number" }));
@@ -3641,6 +3648,42 @@ fn an_issue_changed_while_the_lists_are_read_is_read_and_then_costs_nothing() ->
 
     let requests = fixture.server.take_requests();
     assert_eq!(asked_list(&requests, "issues")?.status, 304);
+    Ok(())
+}
+
+#[test]
+fn a_listed_issue_or_pull_request_that_graphql_does_not_know_yet_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    for pull_request in [false, true] {
+        let number = if pull_request { 9 } else { 8 };
+        {
+            let mut data = fixture.server.data();
+            if pull_request {
+                let new = fake_pull_request("2026-12-10T00:00:02Z");
+                data.pull_requests.insert(number, new);
+            } else {
+                data.issues.insert(number, fake_issue(number));
+                update_issue(&mut data, number, "2026-12-10T00:00:01Z");
+            }
+            data.unknown.insert(number);
+        }
+        fixture.refresh()?;
+        fixture.server.data().unknown.clear();
+        fixture.server.take_requests();
+
+        fixture.refresh()?;
+        let caught_up = fixture.server.take_requests();
+        fixture.refresh()?;
+        let unchanged = fixture.server.take_requests();
+
+        assert_eq!(asked_list(&caught_up, "issues")?.status, 200);
+        assert_eq!(asked_list(&unchanged, "issues")?.status, 304);
+        if pull_request {
+            assert_eq!(pull_requests(&fixture)?, [(number, PullRequestState::Open)]);
+        } else {
+            assert!(fixture.mirror()?.issue(number)?.is_some());
+        }
+    }
     Ok(())
 }
 
