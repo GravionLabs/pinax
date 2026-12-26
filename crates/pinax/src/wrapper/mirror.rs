@@ -180,6 +180,8 @@ pub(super) enum Reason {
     Status(u16),
     /// A route the cache does not take.
     Route,
+    /// The answer to a `--paginate` read of the cache has a further page.
+    Paged,
     Other,
 }
 
@@ -344,6 +346,7 @@ impl fmt::Display for Reason {
             Self::Status(status) => return write!(f, "status:{status}"),
             Self::Jq => ("jq", None),
             Self::Route => ("route", None),
+            Self::Paged => ("paged", None),
             Self::Off => ("off", None),
             Self::Tty => ("tty", None),
             Self::NoJson => ("no-json", None),

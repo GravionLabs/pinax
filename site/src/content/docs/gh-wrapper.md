@@ -14,7 +14,7 @@ description: An optional gh wrapper that answers issue, pull request and reposit
 | `gh pr view` | [From the mirror](#pull-requests-from-the-mirror) with `--json` and fields of the copy; with `headRefOid` or `body` it is [read live](#pull-request-read-live) | `statusCheckRollup`, `mergeable`, `reviews`, `files`, `--comments`, no `--json` |
 | `gh pr list` | [From the mirror](#pull-requests-from-the-mirror) with `--json`, `--state`, `--head`, `--base`, `--label`, `--author`, `--draft`, `--limit` | `--search`, `@me`, fields the copy does not hold, no `--json` |
 | `gh repo view` | [From the mirror](#repository-view-from-the-mirror) with `--json` and `id`, `name`, `nameWithOwner`, `url`, `owner`, `defaultBranchRef` | Other fields, `--web`, `--branch`, `--template`, no `--json` |
-| `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate`, fields, `{placeholder}`; a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
+| `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate` of [several pages](#cache), fields, `{placeholder}`; a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
 
 - **From the mirror**: the local copy answers, refreshed first when it is older than `max-age`. The log says `mirror`. For [`issue view` of an old copy](#an-old-copy-one-read-of-the-issue) one read of the issue takes the place of the refresh, and the log says `hit` or `miss`.
 - **Read live** and **from the cache**: GitHub is asked with an `ETag`, and an unchanged answer (`304`) costs no quota. The log says `hit` or `miss`.
@@ -131,7 +131,16 @@ The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 
-A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and an error answer of GitHub or of the filter, runs the real `gh`; the [log](#log) says why.
+A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq`, `--silent`, `--paginate` and `--slurp`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and an error answer of GitHub or of the filter, runs the real `gh`; the [log](#log) says why.
+
+`--paginate` is answered when the answer has one page, that is no `Link` header with `rel="next"`. The output is that of `gh` byte for byte, with `--slurp` the body inside one more array. A call with and a call without `--paginate` share the entry of their route.
+
+- The route is asked as written, so without `per_page` GitHub gives 30 items a page, where `gh --paginate` asks for 100: a list of more than 30 items runs `gh`.
+- An answer with a further page runs `gh`, with the reason `paged`. The entry records it, and a later `--paginate` call of the route runs `gh` at once, without a request of the wrapper. A list that shrank to one page is noticed after a read without `--paginate` stored the entry anew.
+- A `304` does not say whether a further page follows. So two entries are asked once more without `If-None-Match` for `--paginate`, which costs a request: one that an older pinax stored, and one whose list is as long as its page, after which a further page may have come.
+- A commit (`repos/<owner>/<repo>/commits/<ref>`) and a comparison (`…/compare/…`) without `per_page` run `gh`: they have fewer pages without the `per_page=100` that `gh` adds.
+- A route with `page` and without `per_page` runs `gh`: with the `per_page=100` that `gh` adds, the page starts at another item.
+- `--slurp` without `--paginate` or with `--jq` runs `gh`, which refuses it.
 
 `GITHUB_QUOTA_CACHE=off` turns the cache off.
 
@@ -177,9 +186,10 @@ A `gh api` call with the method `GET` that reaches `gh` has one reason in the 11
 |---|---|
 | `off` | `GITHUB_QUOTA_CACHE=off` |
 | `tty` | the output goes to a terminal |
-| `flag:<name>` | the first flag off the list of the [cache](#cache), such as `flag:--paginate` |
+| `flag:<name>` | the first flag off the list of the [cache](#cache), such as `flag:--template` |
 | `route` | the route has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
 | `jq` | there is no `jq` on `PATH`, or the filter failed |
+| `paged` | `--paginate` of an answer with a [further page](#cache) |
 | `status:<code>` | GitHub answered the read with an error |
 | `other` | anything else, such as an `If-*` header without `-i` |
 

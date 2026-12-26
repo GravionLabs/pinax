@@ -80,13 +80,19 @@ fn read(route: &str, rest: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     write!(stream, "{route}\n{condition}\n")?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer)?;
-    let mut parts = answer.splitn(3, '\n');
-    let (Some(status), Some(etag), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
+    let mut parts = answer.splitn(4, '\n');
+    let (Some(status), Some(etag), Some(link), Some(body)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err("a broken answer of the fake server".into());
     };
     let mut stdout = std::io::stdout();
     if include {
-        write!(stdout, "HTTP/2.0 {status}\nEtag: {etag}\r\n\r\n")?;
+        write!(stdout, "HTTP/2.0 {status}\nEtag: {etag}\r\n")?;
+        if !link.is_empty() {
+            write!(stdout, "Link: {link}\r\n")?;
+        }
+        write!(stdout, "\r\n")?;
     }
     if status.starts_with("304") {
         eprintln!("gh: HTTP 304");
