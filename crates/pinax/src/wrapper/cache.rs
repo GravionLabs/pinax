@@ -30,6 +30,16 @@ const MAX_AGE: Duration = Duration::from_hours(7 * 24);
 const MAX_TEMPORARY_AGE: Duration = Duration::from_secs(3600);
 /// The limit of the cache without `cache-size`, in MiB.
 const DEFAULT_CACHE_MIB: u64 = 256;
+/// What follows the ref in the route of a list of a commit.
+const COMMIT_LISTS: [&str; 7] = [
+    "branches-where-head",
+    "check-runs",
+    "check-suites",
+    "comments",
+    "pulls",
+    "status",
+    "statuses",
+];
 const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 /// How long after a pruning the next one waits.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
@@ -152,17 +162,26 @@ fn split_per_page(route: &str) -> (&str, Option<&str>) {
     (path, per_page)
 }
 
-/// A commit and a comparison have one page of up to 300 files or 250 commits,
-/// but several with the `per_page=100` that `gh --paginate` adds to a route
-/// without one.
+/// Whether `gh --paginate`, which adds `per_page=100` to a route without one,
+/// asks for other data than the route as written: its `page` starts at another
+/// item, and a commit and a comparison have one page of up to 300 files or 250
+/// commits, but several with that `per_page`.
 fn pages_differently(route: &str) -> bool {
     let (path, per_page) = split_per_page(route);
+    if per_page.is_some() {
+        return false;
+    }
+    let numbered = route
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair.starts_with("page=")));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    per_page.is_none()
-        && matches!(
-            parts.as_slice(),
-            ["repos", _, _, "commits", _] | ["repos", _, _, "compare", ..]
-        )
+    numbered
+        || match parts.as_slice() {
+            // A ref may hold slashes (`heads/main`): else a list of a commit.
+            ["repos", _, _, "commits", _] | ["repos", _, _, "compare", ..] => true,
+            ["repos", _, _, "commits", .., last] => !COMMIT_LISTS.contains(last),
+            _ => false,
+        }
 }
 
 /// Whether a body is a list as long as its page: a further page may follow it
@@ -693,25 +712,6 @@ mod tests {
                 slurp: false,
             })
         );
-        for (args, paginate, slurp) in [
-            (&["api", "r", "--paginate"][..], true, false),
-            (&["api", "r", "--slurp", "--paginate"], true, true),
-            (&["api", "repos/o/r/commits", "--paginate"], true, false),
-            (
-                &["api", "repos/o/r/commits/a/pulls", "--paginate"],
-                true,
-                false,
-            ),
-            (
-                &["api", "repos/o/r/commits/a?per_page=100", "--paginate"],
-                true,
-                false,
-            ),
-            (&["api", "repos/o/r/commits/a"], false, false),
-        ] {
-            let read = parse_read(args).map(|read| (read.paginate, read.slurp));
-            assert_eq!(read.ok(), Some((paginate, slurp)), "{args:?}");
-        }
         for (args, reason) in [
             (&["pr", "list"][..], "other"),
             (&["api"], "route"),
@@ -723,6 +723,15 @@ mod tests {
             (&["api", "r", "--paginate=true"], "flag:--paginate"),
             (
                 &["api", "repos/o/r/commits/a", "--paginate"],
+                "flag:--paginate",
+            ),
+            (
+                &["api", "repos/o/r/commits/heads/main", "--paginate"],
+                "flag:--paginate",
+            ),
+            (&["api", "r?page=4", "--paginate"], "flag:--paginate"),
+            (
+                &["api", "r?state=all&page=1", "--paginate"],
                 "flag:--paginate",
             ),
             (
@@ -757,6 +766,36 @@ mod tests {
         ] {
             let found = parse_read(args).map_err(|reason| reason.to_string());
             assert_eq!(found, Err(reason.to_owned()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn paginate_is_read_for_a_route_asked_as_gh_asks_it() {
+        for (args, paginate, slurp) in [
+            (&["api", "r", "--paginate"][..], true, false),
+            (&["api", "r", "--slurp", "--paginate"], true, true),
+            (&["api", "repos/o/r/commits", "--paginate"], true, false),
+            (
+                &["api", "repos/o/r/commits/a/pulls", "--paginate"],
+                true,
+                false,
+            ),
+            (
+                &["api", "repos/o/r/commits/a?per_page=100", "--paginate"],
+                true,
+                false,
+            ),
+            (
+                &["api", "repos/o/r/commits/heads/main/pulls", "--paginate"],
+                true,
+                false,
+            ),
+            (&["api", "r?page=4&per_page=30", "--paginate"], true, false),
+            (&["api", "r?page=4"], false, false),
+            (&["api", "repos/o/r/commits/a"], false, false),
+        ] {
+            let read = parse_read(args).map(|read| (read.paginate, read.slurp));
+            assert_eq!(read.ok(), Some((paginate, slurp)), "{args:?}");
         }
     }
 

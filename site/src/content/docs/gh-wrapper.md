@@ -139,6 +139,7 @@ A call is cached when it is `gh api <route>` with `GET`, with at most the flags 
 - An answer with a further page runs `gh`, with the reason `paged`. The entry records it, and a later `--paginate` call of the route runs `gh` at once, without a request of the wrapper. A list that shrank to one page is noticed after a read without `--paginate` stored the entry anew.
 - A `304` does not say whether a further page follows. So two entries are asked once more without `If-None-Match` for `--paginate`, which costs a request: one that an older pinax stored, and one whose list is as long as its page, after which a further page may have come.
 - A commit (`repos/<owner>/<repo>/commits/<ref>`) and a comparison (`…/compare/…`) without `per_page` run `gh`: they have fewer pages without the `per_page=100` that `gh` adds.
+- A route with `page` and without `per_page` runs `gh`: with the `per_page=100` that `gh` adds, the page starts at another item.
 - `--slurp` without `--paginate` or with `--jq` runs `gh`, which refuses it.
 
 `GITHUB_QUOTA_CACHE=off` turns the cache off.
