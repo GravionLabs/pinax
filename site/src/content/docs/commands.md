@@ -215,7 +215,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
 - A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.
 - `as_of` is that of the oldest copy. Without `--owner` the output has neither `repo` nor `failed`.
-- Branches and the other queries do not take `--owner`.
+- Branches and the other queries do not take `--owner`. [`status --owner`](#refresh-and-status) lists the copies without refreshing them.
 
 ### Links to other repositories
 
@@ -236,6 +236,8 @@ pinax refresh --full
 `status` asks nothing and creates nothing: without a copy it says `age: never` (`last_refresh: null`) and exits 0. It prints the repository, the database file, the age of the copy, the last full resync and the last quota cost. When that refresh saw [what GitHub counted](/refresh#what-github-counted), a line `quota left: core <remaining> of <limit>, graphql <remaining> of <limit> at <time>` follows, with the time of the refresh; in JSON they are `last_cost.core` and `last_cost.graphql` (`limit`, `used`, `remaining`, `reset`), `null` without one. When the last refresh is more than 24 hours after the last full resync, the text also says that [a full resync is deferred](/refresh#the-quota-reserve). In JSON, `project_scope_missing` says whether the token of the last refresh that read issues lacks the [scope `read:project`](/refresh#project-status).
 
 After a rate-limit answer `status` also shows the time before which [no refresh asks GitHub](/refresh#after-a-rate-limit-answer), as the line `rate limit: no refresh before <time>` and in JSON as `rate_limited_until`, `null` when there is none. It is the time of the token a refresh of the repository would use (the MCP tool `status` takes the `--account` of its server). To find the token it may run `gh auth token`; it still sends no request.
+
+`status --owner <[host/]owner>` prints the same block for every copy of the owner, ordered by repository name, with an empty line between two; together with `--repo` it exits 2. It asks GitHub nothing and changes no copy, so it leaves out the once-only text notice about the scope `read:project` (`project_scope_missing` in JSON still says it). A store that was never refreshed is no copy and is left out. One that cannot be read (a newer schema, a broken file) is named with its error on stderr while the others are printed, and the exit code stays 0. An owner without a copy prints nothing and exits 0. `--json` prints `{"owner", "copies", "failed"}`: `owner` as `host/owner`, each of `copies` as `status --json` prints one repository, and `failed` with `repo` (`owner/name`) and `error`; its schema is [`statuses`](https://github.com/GravionLabs/pinax/blob/main/schema/statuses.schema.json).
 
 When the last refresh of a copy failed, `status` shows when and why, as the line `last failed refresh: <time>: <reason>` and in JSON as `last_failure_at` and `last_failure_reason`, both `null` otherwise. So a copy that is old because every refresh fails (a token without access, a renamed repository) can be told from one nobody asked for. See [What a failed refresh leaves](/refresh#what-a-failed-refresh-leaves).
 
@@ -323,6 +325,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `prs` | [`prs`](https://github.com/GravionLabs/pinax/blob/main/schema/prs.schema.json) | `{"as_of", "result": [{"number", "title", "state", "is_draft", "head_ref_name", "closes", …}, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `refresh --missing` | [`refresh-missing`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-missing.schema.json) | `{"created": [{"repo", "calls", "rest_calls", "graphql_points"}, …], "skipped": [{"repo", "calls"}, …], "failed": [{"repo", "calls", "error"}, …]}` |
+| `status --owner` | [`statuses`](https://github.com/GravionLabs/pinax/blob/main/schema/statuses.schema.json) | `{"owner", "copies", "failed"}` |
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost", "project_scope_missing", "rate_limited_until", "last_failure_at", "last_failure_reason"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |

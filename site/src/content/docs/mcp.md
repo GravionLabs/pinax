@@ -71,8 +71,8 @@ Besides these arguments each tool takes [`repo`](#repositories). Its description
 | `search` | `query` (plain words), `fts` (boolean, default `false`: `query` is FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20) | as `pinax search <query>` with `--json` and the same options |
 | `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional) | as `pinax prs` with `--json` and the same options |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
-| `status` | | as the command with `--json`, plus `as_of` |
+| `status` | `owner` (optional) | as the command with `--json`, plus `as_of`; with `owner` as `status --owner --json`, without `as_of` |
 
-With `owner` (a name on the [host of the server](#repositories)), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`.
+With `owner` (a name on the [host of the server](#repositories)), `ready`, `blocked` and `milestone` answer over every mirrored repository of the owner as `--owner` does: `repo` per issue and `failed`. `status` with `owner` answers over every copy of the owner as [`status --owner`](/commands#refresh-and-status) does: `{"owner", "copies", "failed"}`, without a request to GitHub, and an owner without a copy is an empty list, not an error.
 
 The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. When GitHub [cannot be reached](/refresh#when-github-cannot-be-reached) or the quota is spent, they answer from the copy with `"stale": true`, which is no error; `refresh` fails then. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.

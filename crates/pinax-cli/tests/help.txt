@@ -195,6 +195,7 @@ Usage: pinax status [OPTIONS]
 Options:
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
+      --owner <[HOST/]OWNER>      Every copy of this owner instead of one, without a request to GitHub
   -h, --help                      Print help
 
 $ pinax mcp --help
