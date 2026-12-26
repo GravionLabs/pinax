@@ -49,11 +49,22 @@ fn serve(listener: &TcpListener, routes: &Routes) {
         let answer = match found {
             // An etag `!<status>` is an error with that status.
             Some((etag, body)) if etag.starts_with('!') => {
-                format!("{}\n\n{body}", etag.trim_start_matches('!'))
+                format!("{}\n\n\n{body}", etag.trim_start_matches('!'))
             }
-            Some((etag, _)) if etag == condition => format!("304 Not Modified\n{etag}\n"),
-            Some((etag, body)) => format!("200 OK\n{etag}\n{body}"),
-            None => "404 Not Found\n\n{\"message\":\"Not Found\"}".to_owned(),
+            // An etag `><etag>` is an answer with a further page. As from
+            // GitHub, its `304` has no `Link` header.
+            Some((etag, body)) => {
+                let (etag, link) = match etag.strip_prefix('>') {
+                    Some(etag) => (etag, "<https://api.github.com/x?page=2>; rel=\"next\""),
+                    None => (etag.as_str(), ""),
+                };
+                if etag == condition {
+                    format!("304 Not Modified\n{etag}\n\n")
+                } else {
+                    format!("200 OK\n{etag}\n{link}\n{body}")
+                }
+            }
+            None => "404 Not Found\n\n\n{\"message\":\"Not Found\"}".to_owned(),
         };
         let _ = (&stream).write_all(answer.as_bytes());
     }
@@ -384,6 +395,154 @@ fn jq_gives_the_output_of_gh_on_a_miss_and_on_a_hit() -> Outcome {
     Ok(())
 }
 
+/// What the real `gh` 2.91.0 printed for `gh api
+/// repos/octocat/Hello-World/branches --paginate`, one page: the same bytes as
+/// without `--paginate`.
+const ONE_PAGE: &str = r#"[{"name":"master","commit":{"sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d","url":"https://api.github.com/repos/octocat/Hello-World/commits/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"},"protected":false},{"name":"octocat-patch-1","commit":{"sha":"b1b3f9723831141a31a1a7252a213e216ea76e56","url":"https://api.github.com/repos/octocat/Hello-World/commits/b1b3f9723831141a31a1a7252a213e216ea76e56"},"protected":false},{"name":"test","commit":{"sha":"b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf","url":"https://api.github.com/repos/octocat/Hello-World/commits/b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf"},"protected":false}]"#;
+
+/// The same with `--paginate --slurp`, recorded from that `gh`.
+const ONE_PAGE_SLURPED: &str = r#"[[{"name":"master","commit":{"sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d","url":"https://api.github.com/repos/octocat/Hello-World/commits/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"},"protected":false},{"name":"octocat-patch-1","commit":{"sha":"b1b3f9723831141a31a1a7252a213e216ea76e56","url":"https://api.github.com/repos/octocat/Hello-World/commits/b1b3f9723831141a31a1a7252a213e216ea76e56"},"protected":false},{"name":"test","commit":{"sha":"b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf","url":"https://api.github.com/repos/octocat/Hello-World/commits/b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf"},"protected":false}]]"#;
+
+const BRANCHES: &str = "repos/octocat/Hello-World/branches";
+
+/// Whether each `api` call after the first `since` was conditional.
+fn conditions(sandbox: &Sandbox, since: usize) -> Vec<bool> {
+    let calls = sandbox.api_calls(since);
+    calls
+        .iter()
+        .map(|args| args.iter().any(|arg| arg.starts_with("If-None-Match")))
+        .collect()
+}
+
+#[test]
+fn paginate_of_one_page_is_answered_like_gh_and_shares_the_entry() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_page")];
+    sandbox.upstream(BRANCHES, "\"b1\"", ONE_PAGE);
+    for (flags, expected, outcome) in [
+        (&["--paginate"][..], ONE_PAGE, "miss"),
+        (&["--paginate"], ONE_PAGE, "hit"),
+        (&["--paginate", "--slurp"], ONE_PAGE_SLURPED, "hit"),
+        (&[], ONE_PAGE, "hit"),
+        (&["--paginate", "--silent"], "", "hit"),
+        (&["--paginate", "--slurp", "--silent"], "", "hit"),
+    ] {
+        let args = [&["api", BRANCHES][..], flags].concat();
+        let output = sandbox.gh(&args, &token)?;
+        assert_eq!(printed(&output), ok(expected), "{flags:?}");
+        assert_eq!(sandbox.outcome(), outcome, "{flags:?}");
+    }
+    assert_eq!(
+        conditions(&sandbox, 0),
+        [false, true, true, true, true, true]
+    );
+    assert_eq!(sandbox.cache_files().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn paginate_takes_jq() -> Outcome {
+    let name = if cfg!(windows) { "jq.exe" } else { "jq" };
+    let Some(jq) = which(name) else {
+        eprintln!("skipped: no jq");
+        return Ok(());
+    };
+    let sandbox = Sandbox::new()?;
+    sandbox.upstream(BRANCHES, "\"b1\"", ONE_PAGE);
+    let directory = jq.parent().ok_or("jq has no directory")?;
+    let path = std::env::join_paths([sandbox.root.join("fake"), directory.to_owned()])?;
+    let path = path.to_str().ok_or("PATH is not UTF-8")?;
+    let args = ["api", BRANCHES, "--paginate", "--jq", ".[].name"];
+    for outcome in ["miss", "hit"] {
+        let output = sandbox.gh(&args, &[("GH_TOKEN", "ghp_jq"), ("PATH", path)])?;
+        assert_eq!(printed(&output), ok("master\noctocat-patch-1\ntest\n"));
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_with_a_further_page_runs_gh_and_is_not_asked_again() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_paged")];
+    sandbox.upstream("repos/o/r/labels", ">\"p1\"", "[1]");
+    let args = ["api", "repos/o/r/labels", "--paginate", "--slurp"];
+    // The read of the wrapper, then `gh`; later `gh` at once.
+    for calls in [2, 1] {
+        let since = sandbox.calls().len();
+        let output = sandbox.gh(&args, &token)?;
+        assert_eq!(printed(&output), ok("[1]"));
+        let api = sandbox.api_calls(since);
+        assert_eq!(api.len(), calls);
+        assert_eq!(
+            api.last().map(Vec::as_slice),
+            Some(&args.map(str::to_owned)[..])
+        );
+        let line = sandbox.log().pop().ok_or("no log line")?;
+        assert_eq!(line[9..], ["pass", "paged"]);
+    }
+    // Without `--paginate` the first page is answered from the same entry.
+    let output = sandbox.gh(&["api", "repos/o/r/labels"], &token)?;
+    assert_eq!(printed(&output), ok("[1]"));
+    assert_eq!(sandbox.outcome(), "hit");
+    Ok(())
+}
+
+#[test]
+fn a_read_without_paginate_records_a_further_page() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_first")];
+    sandbox.upstream("repos/o/r/labels", ">\"p1\"", "[1]");
+    sandbox.gh(&["api", "repos/o/r/labels"], &token)?;
+    let args = ["api", "repos/o/r/labels", "--paginate"];
+    let since = sandbox.calls().len();
+    sandbox.gh(&args, &token)?;
+    assert_eq!(sandbox.api_calls(since), [args]);
+    Ok(())
+}
+
+#[test]
+fn an_entry_of_an_older_pinax_is_asked_once_without_a_condition() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_old")];
+    sandbox.upstream(BRANCHES, "\"b1\"", ONE_PAGE);
+    sandbox.gh(&["api", BRANCHES], &token)?;
+    let file = sandbox.cache_files().pop().ok_or("no entry")?;
+    let entry = fs::read_to_string(&file)?;
+    let older = entry.replacen(",\"paged\":false", "", 1);
+    assert_ne!(older, entry);
+    fs::write(&file, older)?;
+
+    let since = sandbox.calls().len();
+    // A read without `--paginate` does not need to know.
+    sandbox.gh(&["api", BRANCHES], &token)?;
+    for outcome in ["miss", "hit"] {
+        let output = sandbox.gh(&["api", BRANCHES, "--paginate"], &token)?;
+        assert_eq!(printed(&output), ok(ONE_PAGE));
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    assert_eq!(conditions(&sandbox, since), [true, false, true]);
+    Ok(())
+}
+
+#[test]
+fn a_full_page_is_asked_anew_for_paginate() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_full")];
+    let route = "repos/o/r/labels?per_page=2";
+    sandbox.upstream(route, "\"f1\"", "[1,2]");
+    let args = ["api", route, "--paginate"];
+    sandbox.gh(&args, &token)?;
+    // A third item came: the first page and its `ETag` are the same.
+    sandbox.upstream(route, ">\"f1\"", "[1,2]");
+    let since = sandbox.calls().len();
+    sandbox.gh(&args, &token)?;
+    assert_eq!(conditions(&sandbox, since), [false, false]);
+    let line = sandbox.log().pop().ok_or("no log line")?;
+    assert_eq!(line[9..], ["pass", "paged"]);
+    Ok(())
+}
+
 #[test]
 fn every_other_call_passes_through_unchanged_and_logs_pass() -> Outcome {
     let sandbox = Sandbox::new()?;
@@ -391,7 +550,7 @@ fn every_other_call_passes_through_unchanged_and_logs_pass() -> Outcome {
     for args in [
         &["api", labels, "-f", "name=x"][..],
         &["api", "-X", "POST", labels],
-        &["api", labels, "--paginate"],
+        &["api", labels, "--slurp"],
         &["api", "repos/{owner}/{repo}/milestones", "-X", "GET"],
         &["pr", "list", "--state", "open"],
         &["issue", "comment", "12", "--body", "a b\"c"],
@@ -420,11 +579,7 @@ fn a_gh_api_get_that_reaches_gh_logs_why() -> Outcome {
     for (args, variable, reason) in [
         (&["api", route][..], ("GITHUB_QUOTA_CACHE", "off"), "off"),
         (&["api", route], ("GH_FORCE_TTY", "1"), "tty"),
-        (
-            &["api", route, "--paginate", "--slurp"],
-            token,
-            "flag:--paginate",
-        ),
+        (&["api", route, "--slurp"], token, "flag:--slurp"),
         (
             &["api", route, "--template=hidden1"],
             token,

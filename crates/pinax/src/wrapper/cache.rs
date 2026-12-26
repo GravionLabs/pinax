@@ -1,6 +1,7 @@
 //! The `ETag` cache: a plain REST read (`gh api <route>`, GET, no field) is
 //! revalidated with `If-None-Match`, so an unchanged answer (`304`) costs no
-//! quota. Anything else, an HTTP error or a `jq` error gives no answer here but
+//! quota. With `--paginate` it answers only for an answer without a further
+//! page. Anything else, an HTTP error or a `jq` error gives no answer here but
 //! the reason for the log, and the caller runs the real `gh` with the call
 //! unchanged. A broken cache is a miss.
 //!
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use super::mirror::{Reason, split_flag};
@@ -44,6 +46,9 @@ pub(super) struct Read<'a> {
     headers: Vec<&'a str>,
     jq: Option<&'a str>,
     silent: bool,
+    paginate: bool,
+    /// The body inside one more array; only with `paginate`.
+    slurp: bool,
 }
 
 impl<'a> Read<'a> {
@@ -64,8 +69,9 @@ pub(super) struct Answer {
     pub(super) hit: bool,
 }
 
-/// The read of a `gh api` call on the allow-list: `-X GET`, `-H`, `--jq` and
-/// `--silent`, no own `If-*` header, no placeholder and no GraphQL. Else the
+/// The read of a `gh api` call on the allow-list: `-X GET`, `-H`, `--jq`,
+/// `--silent`, `--paginate` and `--slurp` (with `--paginate`, without `--jq`,
+/// as `gh` takes it), no own `If-*` header, no placeholder and no GraphQL. Else the
 /// reason: the first flag off the list, then the route.
 fn parse_read<'a>(args: &[&'a str]) -> Result<Read<'a>, Reason> {
     let Some((&"api", rest)) = args.split_first() else {
@@ -87,6 +93,8 @@ fn parse_read<'a>(args: &[&'a str]) -> Result<Read<'a>, Reason> {
             "-H" | "--header" => read.headers.push(value()?),
             "-q" | "--jq" => read.jq = Some(filter(value()?)?),
             "--silent" => read.silent = true,
+            "--paginate" => read.paginate = true,
+            "--slurp" => read.slurp = true,
             _ => {
                 if let Some(header) = arg
                     .strip_prefix("--header=")
@@ -109,6 +117,9 @@ fn parse_read<'a>(args: &[&'a str]) -> Result<Read<'a>, Reason> {
             }
         }
     }
+    if read.slurp && (!read.paginate || read.jq.is_some()) {
+        return Err(Reason::flag("--slurp"));
+    }
     let route = read.route;
     if routes != 1
         || route.is_empty()
@@ -118,6 +129,9 @@ fn parse_read<'a>(args: &[&'a str]) -> Result<Read<'a>, Reason> {
     {
         return Err(Reason::Route);
     }
+    if read.paginate && pages_differently(route) {
+        return Err(Reason::flag("--paginate"));
+    }
     let conditional = read
         .headers
         .iter()
@@ -126,6 +140,40 @@ fn parse_read<'a>(args: &[&'a str]) -> Result<Read<'a>, Reason> {
         return Err(Reason::Other);
     }
     Ok(read)
+}
+
+/// The path and the `per_page` of the query of a route.
+fn split_per_page(route: &str) -> (&str, Option<&str>) {
+    let (path, query) = route.split_once('?').unwrap_or((route, ""));
+    let per_page = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("per_page="))
+        .filter(|value| !value.is_empty());
+    (path, per_page)
+}
+
+/// A commit and a comparison have one page of up to 300 files or 250 commits,
+/// but several with the `per_page=100` that `gh --paginate` adds to a route
+/// without one.
+fn pages_differently(route: &str) -> bool {
+    let (path, per_page) = split_per_page(route);
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    per_page.is_none()
+        && matches!(
+            parts.as_slice(),
+            ["repos", _, _, "commits", _] | ["repos", _, _, "compare", ..]
+        )
+}
+
+/// Whether a body is a list as long as its page: a further page may follow it
+/// later while the first one, and so its `ETag`, stays the same.
+fn is_full_page(route: &str, body: &[u8]) -> bool {
+    let per_page = split_per_page(route)
+        .1
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|per_page| *per_page > 0)
+        .map_or(30, |per_page| per_page.min(100));
+    serde_json::from_slice::<Vec<IgnoredAny>>(body).is_ok_and(|list| list.len() >= per_page)
 }
 
 /// The answer to a call from a revalidated or a new response, else why the
@@ -146,6 +194,7 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
     let answer = fetch(gh, &read)?;
     let mut stdout = match jq {
         Some((jq, filter)) => apply_jq(&jq, filter, &answer.stdout).ok_or(Reason::Jq)?,
+        None if read.slurp => [b"[", answer.stdout.as_slice(), b"]"].concat(),
         None => answer.stdout,
     };
     if read.silent {
@@ -154,8 +203,8 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
     Ok(Answer { stdout, ..answer })
 }
 
-/// The body of a revalidated or a new response, before `--jq` and `--silent`.
-/// An error answer of GitHub has its status as the reason, an error of `gh`
+/// The body of a revalidated or a new response, before `--slurp`, `--jq` and
+/// `--silent`. With `--paginate` an answer with a further page is none. An error answer of GitHub has its status as the reason, an error of `gh`
 /// none.
 pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
     let host = match read.host {
@@ -168,7 +217,18 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
     let token = token(gh, &host).ok_or(Reason::Other)?;
     let directory = state_home().ok_or(Reason::Other)?.join("gh-cache");
     let id = entry_id(&host, &token, read);
-    let entry = read_entry(&directory, &id);
+    let entry = match read_entry(&directory, &id) {
+        Some(entry) if read.paginate && entry.paged == Some(true) => return Err(Reason::Paged),
+        // A `304` does not tell whether a further page follows: asked anew when
+        // the entry does not know it, or one may have come since.
+        Some(entry)
+            if read.paginate
+                && (entry.paged.is_none() || is_full_page(read.route, &entry.body)) =>
+        {
+            None
+        }
+        entry => entry,
+    };
 
     let mut request = gh.command();
     request.args(["api", read.route]);
@@ -199,7 +259,10 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
             if response.status == 200
                 && let Some(etag) = response.etag
             {
-                store_entry(&directory, &id, etag, response.body, gh.environment);
+                store_entry(&directory, &id, etag, &response, gh.environment);
+            }
+            if read.paginate && response.paged {
+                return Err(Reason::Paged);
             }
             (response.body.to_vec(), false)
         }
@@ -267,6 +330,8 @@ fn entry_id(host: &str, token: &str, read: &Read<'_>) -> String {
 
 struct Entry {
     etag: String,
+    /// Whether the answer had a further page; an older pinax did not store it.
+    paged: Option<bool>,
     body: Vec<u8>,
     file: PathBuf,
 }
@@ -287,12 +352,25 @@ fn read_entry(directory: &Path, id: &str) -> Option<Entry> {
     if header.get("id")?.as_str()? != id || !is_etag(&etag) || !whole {
         return None;
     }
+    let paged = header.get("paged").and_then(Value::as_bool);
     let body = bytes.split_off(end + 1);
-    Some(Entry { etag, body, file })
+    Some(Entry {
+        etag,
+        paged,
+        body,
+        file,
+    })
 }
 
 /// A cache that cannot be written only costs the next `304`.
-fn store_entry(directory: &Path, id: &str, etag: &str, body: &[u8], environment: &dyn Environment) {
+fn store_entry(
+    directory: &Path,
+    id: &str,
+    etag: &str,
+    response: &Response<'_>,
+    environment: &dyn Environment,
+) {
+    let body = response.body;
     if body.len() > MAX_ENTRY_BYTES || !is_etag(etag) {
         return;
     }
@@ -315,7 +393,12 @@ fn store_entry(directory: &Path, id: &str, etag: &str, body: &[u8], environment:
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let header = json!({ "id": id, "etag": etag, "length": body.len() });
+    let header = json!({
+        "id": id,
+        "etag": etag,
+        "length": body.len(),
+        "paged": response.paged,
+    });
     let written = options.open(&temporary).and_then(|mut file| {
         writeln!(file, "{header}")?;
         file.write_all(body)
@@ -416,6 +499,8 @@ fn prune(directory: &Path, now: SystemTime, max_total: u64) {
 struct Response<'a> {
     status: u16,
     etag: Option<&'a str>,
+    /// Whether its `Link` header names a further page.
+    paged: bool,
     body: &'a [u8],
 }
 
@@ -436,14 +521,18 @@ fn parse_include(output: &[u8]) -> Option<Response<'_>> {
         .split(|byte| *byte == b'\n')
         .map(|line| std::str::from_utf8(line).map_or("", str::trim_end));
     let status = status_of_line(lines.next()?.as_bytes())?;
-    let etag = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
-        .map(|(_, value)| value.trim())
-        .filter(|etag| !etag.is_empty());
+    let (mut etag, mut paged) = (None, false);
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        if name.eq_ignore_ascii_case("etag") {
+            etag = etag.or(Some(value.trim()).filter(|etag| !etag.is_empty()));
+        } else if name.eq_ignore_ascii_case("link") {
+            paged |= value.contains("rel=\"next\"");
+        }
+    }
     Some(Response {
         status,
         etag,
+        paged,
         body: output.get(end + 4..)?,
     })
 }
@@ -600,12 +689,47 @@ mod tests {
                 headers: vec!["Accept: a"],
                 jq: Some(".x"),
                 silent: true,
+                paginate: false,
+                slurp: false,
             })
         );
+        for (args, paginate, slurp) in [
+            (&["api", "r", "--paginate"][..], true, false),
+            (&["api", "r", "--slurp", "--paginate"], true, true),
+            (&["api", "repos/o/r/commits", "--paginate"], true, false),
+            (
+                &["api", "repos/o/r/commits/a/pulls", "--paginate"],
+                true,
+                false,
+            ),
+            (
+                &["api", "repos/o/r/commits/a?per_page=100", "--paginate"],
+                true,
+                false,
+            ),
+            (&["api", "repos/o/r/commits/a"], false, false),
+        ] {
+            let read = parse_read(args).map(|read| (read.paginate, read.slurp));
+            assert_eq!(read.ok(), Some((paginate, slurp)), "{args:?}");
+        }
         for (args, reason) in [
             (&["pr", "list"][..], "other"),
             (&["api"], "route"),
-            (&["api", "r", "--paginate", "--slurp"], "flag:--paginate"),
+            (&["api", "r", "--slurp"], "flag:--slurp"),
+            (
+                &["api", "r", "--paginate", "--slurp", "--jq", "."],
+                "flag:--slurp",
+            ),
+            (&["api", "r", "--paginate=true"], "flag:--paginate"),
+            (
+                &["api", "repos/o/r/commits/a", "--paginate"],
+                "flag:--paginate",
+            ),
+            (
+                &["api", "/repos/o/r/compare/a...b", "--paginate"],
+                "flag:--paginate",
+            ),
+            (&["api", "r", "--paginate", "-f", "a=b"], "flag:-f"),
             (&["api", "r", "--template", "{{.}}"], "flag:--template"),
             (&["api", "r", "-t", "{{.}}"], "flag:-t"),
             (&["api", "r", "-i"], "flag:-i"),
@@ -617,7 +741,7 @@ mod tests {
             (&["api", "r", "--input", "-"], "flag:--input"),
             (&["api", "r", "--x_y=1"], "flag"),
             (&["api", "r", "-"], "flag"),
-            (&["api", "{owner}", "--paginate"], "flag:--paginate"),
+            (&["api", "{owner}", "--paginate"], "route"),
             (&["api", "-X", "POST", "r"], "other"),
             (&["api", "-XPOST", "r"], "flag:-X"),
             (&["api", "--method=PATCH", "r"], "flag:--method"),
@@ -633,6 +757,36 @@ mod tests {
         ] {
             let found = parse_read(args).map_err(|reason| reason.to_string());
             assert_eq!(found, Err(reason.to_owned()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_as_long_as_its_page_is_full() {
+        let list = |length| serde_json::to_vec(&vec![0; length]).unwrap_or_default();
+        for (route, length, full) in [
+            ("r", 29, false),
+            ("r", 30, true),
+            ("r?per_page=2", 1, false),
+            ("r?state=all&per_page=2", 2, true),
+            ("r?per_page=500", 100, true),
+            ("r?per_page=0", 30, true),
+        ] {
+            assert_eq!(is_full_page(route, &list(length)), full, "{route} {length}");
+        }
+        assert!(!is_full_page("r?per_page=1", b"{\"a\":1}"), "no list");
+    }
+
+    #[test]
+    fn a_next_page_is_named_by_the_link_header() {
+        for (link, paged) in [
+            ("", false),
+            ("Link: <u>; rel=\"prev\", <u>; rel=\"first\"\r\n", false),
+            ("Link: <u>; rel=\"next\", <u>; rel=\"last\"\r\n", true),
+            ("link: <u>; rel=\"next\"\r\n", true),
+        ] {
+            let output = format!("HTTP/2.0 200 OK\nEtag: \"a\"\r\n{link}\r\n[]");
+            let response = parse_include(output.as_bytes());
+            assert_eq!(response.map(|found| found.paged), Some(paged), "{link}");
         }
     }
 
