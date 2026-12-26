@@ -131,7 +131,9 @@ The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 
-A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq`, `--silent`, `--paginate` and `--slurp`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and an error answer of GitHub or of the filter, runs the real `gh`; the [log](#log) says why.
+A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq`, `--silent`, `--paginate` and `--slurp`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and an error of the filter, runs the real `gh`; the [log](#log) says why.
+
+An error answer of GitHub (`4xx` or `5xx`) is passed on from the one request, so GitHub is not asked a second time: the body on stdout, the lines of `gh` on stderr as they came, and the exit code of `gh`. It is the output of `gh api <route>` byte for byte, and nothing of it is stored. As with `gh`, `--jq` does not filter the body of an error, `--slurp` puts it inside one more array and `--silent` prints nothing on stdout. The log line has the cache result `miss` and the reason `status:<code>`. An answer without a status line (no connection, no token) runs the real `gh`. So does an error of a live read ([issue](#an-old-copy-one-read-of-the-issue), [comments](#issue-comments-read-live), [pull request](#pull-request-read-live)), which prints the message of its own command.
 
 `--paginate` is answered when the answer has one page, that is no `Link` header with `rel="next"`. The output is that of `gh` byte for byte, with `--slurp` the body inside one more array. A call with and a call without `--paginate` share the entry of their route.
 
@@ -180,9 +182,9 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 
 A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged, of a search only the names of its qualifiers (see [Searches](#searches)). Every other call but the following has 10 columns.
 
-A `gh api` call with the method `GET` that reaches `gh` has one reason in the 11th column too:
+A `gh api` call with the method `GET` that reaches `gh`, or that is answered with an error of GitHub, has one reason in the 11th column too:
 
-| Reason | The call reached `gh` because |
+| Reason | The cache did not answer because |
 |---|---|
 | `off` | `GITHUB_QUOTA_CACHE=off` |
 | `tty` | the output goes to a terminal |
@@ -190,7 +192,7 @@ A `gh api` call with the method `GET` that reaches `gh` has one reason in the 11
 | `route` | the route has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
 | `jq` | there is no `jq` on `PATH`, or the filter failed |
 | `paged` | `--paginate` of an answer with a [further page](#cache) |
-| `status:<code>` | GitHub answered the read with an error |
+| `status:<code>` | GitHub answered the read with this status; a `4xx` or `5xx` is [passed on](#cache) and logged as `miss`, any other such answer runs `gh` |
 | `other` | anything else, such as an `If-*` header without `-i` |
 
 The first that applies, from the top: with `off` or a terminal the call is not looked at, and a flag comes before the route. The flag name is logged under the same rule, without its value, else the reason is `flag`. `gh api graphql`, a call with another method and a [conditional read](#conditional-reads-of-the-caller) have 10 columns.

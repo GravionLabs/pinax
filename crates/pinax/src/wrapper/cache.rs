@@ -1,9 +1,10 @@
 //! The `ETag` cache: a plain REST read (`gh api <route>`, GET, no field) is
 //! revalidated with `If-None-Match`, so an unchanged answer (`304`) costs no
 //! quota. With `--paginate` it answers only for an answer without a further
-//! page. Anything else, an HTTP error or a `jq` error gives no answer here but
-//! the reason for the log, and the caller runs the real `gh` with the call
-//! unchanged. A broken cache is a miss.
+//! page. A `4xx` or `5xx` answer of GitHub to such a read is passed on as the
+//! one run of `gh` gave it, and never stored. Anything else or a `jq` error
+//! gives no answer here but the reason for the log, and the caller runs the
+//! real `gh` with the call unchanged. A broken cache is a miss.
 //!
 //! Entries live in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`, one file per
 //! host, token (hashed, never stored), route and headers, mode 0600. They are
@@ -22,7 +23,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use super::mirror::{Reason, split_flag};
-use super::{Gh, sha256, state_home};
+use super::{Gh, sha256, stale, state_home};
 use crate::sync::{Environment, configured_cache_size};
 
 const MAX_AGE: Duration = Duration::from_hours(7 * 24);
@@ -77,6 +78,15 @@ pub(super) struct Answer {
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) hit: bool,
+    /// Set for an error answer of GitHub.
+    pub(super) refused: Option<Refused>,
+}
+
+/// The status and the exit code of `gh` for a `4xx` or `5xx` answer.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Refused {
+    pub(super) status: u16,
+    pub(super) code: i32,
 }
 
 /// The read of a `gh api` call on the allow-list: `-X GET`, `-H`, `--jq`,
@@ -195,8 +205,9 @@ fn is_full_page(route: &str, body: &[u8]) -> bool {
     serde_json::from_slice::<Vec<IgnoredAny>>(body).is_ok_and(|list| list.len() >= per_page)
 }
 
-/// The answer to a call from a revalidated or a new response, else why the
-/// call is not answered. Nothing is printed here.
+/// The answer to a call from a revalidated, a new or an error response, else
+/// why the call is not answered. Nothing is printed here. The body of an error
+/// is not filtered by `--jq`, as with `gh`.
 pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
     may_answer()?;
     let args: Vec<&str> = args
@@ -210,7 +221,8 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
         Some(filter) => Some((find_jq().ok_or(Reason::Jq)?, filter)),
         None => None,
     };
-    let answer = fetch(gh, &read)?;
+    let answer = request(gh, &read)?;
+    let jq = jq.filter(|_| answer.refused.is_none());
     let mut stdout = match jq {
         Some((jq, filter)) => apply_jq(&jq, filter, &answer.stdout).ok_or(Reason::Jq)?,
         None if read.slurp => [b"[", answer.stdout.as_slice(), b"]"].concat(),
@@ -223,9 +235,20 @@ pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
 }
 
 /// The body of a revalidated or a new response, before `--slurp`, `--jq` and
-/// `--silent`. With `--paginate` an answer with a further page is none. An error answer of GitHub has its status as the reason, an error of `gh`
-/// none.
+/// `--silent`. With `--paginate` an answer with a further page is none. An
+/// error answer of GitHub is none either, with its status as the reason: for a
+/// live read the real `gh` prints the message of its own command.
 pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
+    let answer = request(gh, read)?;
+    match answer.refused {
+        Some(refused) => Err(Reason::Status(refused.status)),
+        None => Ok(answer),
+    }
+}
+
+/// Like [`fetch`], but a `4xx` or `5xx` answer is one too, with what `gh`
+/// printed for it.
+fn request(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
     let host = match read.host {
         Some(host) => host.to_owned(),
         None => env::var("GH_HOST")
@@ -286,12 +309,24 @@ pub(super) fn fetch(gh: &Gh, read: &Read<'_>) -> Result<Answer, Reason> {
             (response.body.to_vec(), false)
         }
         _ if (200..300).contains(&response.status) => return Err(Reason::Other),
+        _ if (400..600).contains(&response.status) => {
+            return Ok(Answer {
+                stdout: response.body.to_vec(),
+                refused: Some(Refused {
+                    status: response.status,
+                    code: stale::exit_code(output.status),
+                }),
+                stderr: output.stderr,
+                hit: false,
+            });
+        }
         _ => return Err(Reason::Status(response.status)),
     };
     Ok(Answer {
         stdout: body,
         stderr: if hit { Vec::new() } else { output.stderr },
         hit,
+        refused: None,
     })
 }
 
