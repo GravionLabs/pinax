@@ -221,11 +221,15 @@ fn is_uncached_get(args: &[OsString]) -> bool {
 }
 
 /// A `gh api` GET with `-i` and an `If-None-Match` or `If-Modified-Since`
-/// header: the caller has its own cache and may get a free `304`.
+/// header: the caller has its own cache and may get a free `304`. A read of
+/// `rate_limit` is none: it gets no `304`.
 fn is_conditional_read(args: &[OsString]) -> bool {
     let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let Some((_, rest)) = args.split_first().filter(|_| is_api_get(&args)) else {
+    let Some((_, rest)) = args
+        .split_first()
+        .filter(|_| is_api_get(&args) && !cache::reads_rate_limit(&args))
+    else {
         return false;
     };
     let (mut include, mut conditional) = (false, false);
@@ -451,6 +455,7 @@ mod tests {
             &["api", "r", "-i"],
             &["api", "r", "-H", etag],
             &["api", "r", "-i", "-H", "Accept: If-None-Match"],
+            &["api", "rate_limit", "-i", "-H", etag],
             &["api", "r", "--jq", "-i", "-H", etag],
             &["api", "r", "-i", "-H", etag, "-f", "a=b"],
             &["api", "-X", "HEAD", "r", "-i", "-H", etag],

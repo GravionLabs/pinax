@@ -632,6 +632,53 @@ fn a_failed_jq_filter_logs_jq() -> Outcome {
 }
 
 #[test]
+fn a_read_of_the_rate_limit_runs_gh_without_the_cache() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let condition = "If-None-Match: W/\"r1\"";
+    for route in ["rate_limit", "/rate_limit"] {
+        sandbox.upstream(route, "W/\"r1\"", "{\"rate\":1}");
+    }
+    let token = ("GH_TOKEN", "ghp_rate");
+    for (args, variable) in [
+        (&["api", "rate_limit"][..], token),
+        (&["api", "/rate_limit"], token),
+        (&["api", "--silent", "rate_limit"], token),
+        (&["api", "rate_limit", "--jq", ".rate"], token),
+        (&["api", "rate_limit", "--paginate", "--slurp"], token),
+        (&["api", "rate_limit", "--template", "x"], token),
+        (&["api", "rate_limit", "-i", "-H", condition], token),
+        (&["api", "rate_limit"], ("GITHUB_QUOTA_CACHE", "off")),
+        (&["api", "rate_limit"], ("GH_FORCE_TTY", "1")),
+    ] {
+        let before = sandbox.calls().len();
+        sandbox.gh(args, &[variable])?;
+        // One call, as written: no token is asked for and no `-i` added.
+        let calls: Vec<_> = sandbox.calls().split_off(before);
+        assert_eq!(calls, [args], "{args:?}");
+        let line = sandbox.log().pop().ok_or("no log line")?;
+        assert_eq!(line[9..], ["pass", "route"], "{args:?} {variable:?}");
+        assert!(sandbox.cache_files().is_empty(), "{args:?}");
+    }
+    let output = sandbox.gh(&["api", "rate_limit"], &[token])?;
+    assert_eq!(printed(&output), ok("{\"rate\":1}"));
+    Ok(())
+}
+
+#[test]
+fn an_unused_entry_of_the_rate_limit_is_pruned() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.upstream("rate_limit", "W/\"r1\"", "{}");
+    // What an older pinax stored: a read does not use it any more.
+    let old = sandbox.cached("rate-limit.cache", 1, 8 * DAY)?;
+    let used = fs::metadata(&old)?.modified()?;
+    sandbox.gh(&["api", "rate_limit"], &[])?;
+    assert_eq!(fs::metadata(&old)?.modified()?, used);
+    sandbox.store_again("W/\"e1\"")?;
+    assert!(!old.exists());
+    Ok(())
+}
+
+#[test]
 fn graphql_another_method_and_a_conditional_read_log_no_reason() -> Outcome {
     let sandbox = Sandbox::new()?;
     let route = "repos/o/r/milestones";
