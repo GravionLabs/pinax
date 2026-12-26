@@ -589,7 +589,6 @@ fn a_gh_api_get_that_reaches_gh_logs_why() -> Outcome {
         (&["api", route, "--hidden_3"], token, "flag"),
         // The fake `gh` is alone on `PATH`.
         (&["api", route, "--jq", ".hidden4"], token, "jq"),
-        (&["api", "repos/o/r/hidden5"], token, "status:404"),
         (
             &["api", "-XGET", "repos/{owner}/{repo}/labels"],
             token,
@@ -700,25 +699,96 @@ fn a_graphql_call_is_logged_with_its_operation_name_and_no_argument() -> Outcome
 }
 
 #[test]
-fn the_cache_can_be_turned_off_and_an_http_error_is_that_of_gh() -> Outcome {
+fn the_cache_can_be_turned_off() -> Outcome {
     let sandbox = Sandbox::new()?;
     let args = ["api", "repos/o/r/milestones"];
     sandbox.gh(&args, &[("GITHUB_QUOTA_CACHE", "off")])?;
     assert_eq!(sandbox.calls(), [args]);
     assert_eq!(sandbox.outcome(), "pass");
 
-    let missing = sandbox.gh(&["api", "repos/o/r/missing"], &[])?;
+    Ok(())
+}
+
+/// The lines of the log end in `miss` and `status:<code>`.
+fn refused(sandbox: &Sandbox, code: &str) -> Outcome {
+    let line = sandbox.log().pop().ok_or("no log line")?;
+    assert_eq!(line[9..], ["miss", &format!("status:{code}")]);
+    Ok(())
+}
+
+#[test]
+fn an_error_of_a_read_is_that_of_gh_from_one_request() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let route = "repos/o/r/issues/1/parent";
+    for (status, code) in [
+        ("404 Not Found", "404"),
+        ("403 Forbidden", "403"),
+        ("502 Bad Gateway", "502"),
+    ] {
+        sandbox.upstream(route, &format!("!{status}"), "{\"message\":\"No\"}");
+        // What `gh api <route>` itself prints.
+        let gh = sandbox
+            .command(sandbox.root.join("fake").join(GH))
+            .args(["api", route])
+            .output()?;
+        assert_eq!(gh.status.code(), Some(1));
+
+        let before = sandbox.calls().len();
+        let output = sandbox.gh(&["api", route], &[("GH_TOKEN", "ghp_error")])?;
+
+        assert_eq!(output.stdout, gh.stdout, "{status}");
+        assert_eq!(output.stderr, gh.stderr, "{status}");
+        assert_eq!(output.status.code(), gh.status.code(), "{status}");
+        assert_eq!(sandbox.api_calls(before), [["api", route, "-i"]]);
+        assert_eq!(sandbox.calls().len(), before + 1, "{status}");
+        assert_eq!(sandbox.cache_files(), Vec::<PathBuf>::new(), "{status}");
+        refused(&sandbox, code)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_error_is_not_filtered_and_silent_prints_nothing_of_it() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    // Never run for an error: a `jq` that would fail is enough to be found.
+    let jq = if cfg!(windows) { "jq.exe" } else { "jq" };
+    link(
+        &sandbox.root.join("fake").join(GH),
+        &sandbox.root.join("fake").join(jq),
+    )?;
+    let route = "repos/o/r/missing";
+    let body = "{\"message\":\"Not Found\"}";
+    for (flags, stdout) in [
+        (&["--jq", ".message"][..], body.to_owned()),
+        (&["--silent"], String::new()),
+        (&["--jq", ".message", "--silent"], String::new()),
+        (&["--paginate"], body.to_owned()),
+        (&["--paginate", "--slurp"], format!("[{body}]")),
+    ] {
+        let before = sandbox.calls().len();
+        let args = [&["api", route][..], flags].concat();
+        let output = sandbox.gh(&args, &[("GH_TOKEN", "ghp_error")])?;
+        let stderr = "gh: Not Found (HTTP 404)\n".to_owned();
+        assert_eq!(printed(&output), (stdout, stderr, Some(1)), "{flags:?}");
+        assert_eq!(sandbox.calls().len(), before + 1, "{flags:?}");
+        refused(&sandbox, "404")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_without_a_status_line_runs_gh() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let args = ["api", "repos/o/r/milestones"];
+    // No connection: the request fails, and so does the call of `gh`.
+    let output = sandbox.gh(
+        &args,
+        &[("GH_TOKEN", "ghp_off"), ("FAKE_GH_SERVER", "127.0.0.1:0")],
+    )?;
+    assert_ne!(output.status.code(), Some(0));
     assert_eq!(
-        printed(&missing),
-        (
-            "{\"message\":\"Not Found\"}".to_owned(),
-            "gh: Not Found (HTTP 404)\n".to_owned(),
-            Some(1)
-        )
-    );
-    assert_eq!(
-        sandbox.calls().pop().unwrap_or_default(),
-        ["api", "repos/o/r/missing"]
+        sandbox.api_calls(0),
+        [&["api", args[1], "-i"][..], &args[..]]
     );
     assert_eq!(sandbox.outcome(), "pass");
     Ok(())

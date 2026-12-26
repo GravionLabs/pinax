@@ -99,7 +99,7 @@ fn read(route: &str, rest: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::FAILURE);
     }
     write!(stdout, "{body}")?;
-    if status.starts_with('4') {
+    if status.starts_with(['4', '5']) {
         let (code, text) = status.split_once(' ').unwrap_or((status, ""));
         eprintln!("gh: {text} (HTTP {code})");
         return Ok(ExitCode::FAILURE);

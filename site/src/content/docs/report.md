@@ -42,7 +42,7 @@ The reasons are those of the [call log](/gh-wrapper#log), ordered by number of c
 
 ## Reads not answered from the cache
 
-In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache):
+In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache), including the [errors of GitHub](/gh-wrapper#cache) the wrapper passed on (`status:<code>`):
 
 ```text
 not from the cache: 1012 calls: paged 954, status:404 31, jq 20, off 7
