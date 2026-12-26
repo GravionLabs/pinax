@@ -2313,8 +2313,23 @@ fn status_over_an_owner_names_what_it_cannot_read_and_changes_nothing() -> TestR
         fs::create_dir_all(owner.join(name))?;
         fs::write(owner.join(name).join("store.db"), content.repeat(10))?;
     }
-    // GitHub answers nothing but errors, so a request would show.
+    // A refresh that fails answers from the copy with exit 0, so only the
+    // count of requests and the state of the copies show one.
     fs::write(fixture.root.join("broken"), "r 500\nr2 500\n")?;
+    let state = || -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        ["o/r", "o/r2"]
+            .iter()
+            .map(|repo| {
+                let mut status: Value =
+                    serde_json::from_str(&fixture.text(&["status", "--repo", repo, "--json"])?)?;
+                // The age grows by itself.
+                status["age_seconds"] = Value::Null;
+                Ok(status)
+            })
+            .collect()
+    };
+    let before = state()?;
+    let requests = fixture.requests();
 
     let out = fixture.pinax(&["status", "--owner", "o", "--json"])?;
     assert_eq!(out.status.code(), Some(0));
@@ -2338,6 +2353,8 @@ fn status_over_an_owner_names_what_it_cannot_read_and_changes_nothing() -> TestR
     assert!(said.contains("pinax: o/newer: "), "{said}");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("repository: github.com/o/r2\n"), "{text}");
+    assert_eq!(fixture.requests(), requests);
+    assert_eq!(state()?, before);
     assert!(owner.join("empty/store.db").is_file(), "not removed");
     assert_eq!(fs::read(&newer)?, header);
     Ok(())
