@@ -890,6 +890,48 @@ fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> 
 }
 
 #[test]
+fn status_takes_an_owner_and_answers_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    filled(&fixture, "o/r2")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == "status"))
+        .ok_or("no tool")?;
+    assert_eq!(tool["inputSchema"]["properties"]["owner"]["type"], "string");
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+
+    let result = server.call("status", &json!({ "owner": "o" }))?;
+    assert_eq!(result["isError"], Value::Null, "{result}");
+    let mut answer = result["structuredContent"].clone();
+    check(&answer, &tool["outputSchema"])?;
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["status", "--owner", "o", "--json"])
+        .output()?;
+    let command: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(answer["copies"].as_array().map(Vec::len), Some(2));
+    for (index, copy) in command["copies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        answer["copies"][index]["age_seconds"] = copy["age_seconds"].clone();
+    }
+    assert_eq!(answer, command);
+
+    let none = server.call("status", &json!({ "owner": "nobody" }))?;
+    assert_eq!(none["structuredContent"]["copies"], json!([]), "{none}");
+    check(&none["structuredContent"], &tool["outputSchema"])?;
+    let both = server.call("status", &json!({ "owner": "o", "repo": "o/r" }))?;
+    assert_eq!(both["isError"], true, "{both}");
+    Ok(())
+}
+
+#[test]
 fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;

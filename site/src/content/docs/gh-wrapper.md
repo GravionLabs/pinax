@@ -14,7 +14,7 @@ description: An optional gh wrapper that answers issue, pull request and reposit
 | `gh pr view` | [From the mirror](#pull-requests-from-the-mirror) with `--json` and fields of the copy; with `headRefOid` or `body` it is [read live](#pull-request-read-live) | `statusCheckRollup`, `mergeable`, `reviews`, `files`, `--comments`, no `--json` |
 | `gh pr list` | [From the mirror](#pull-requests-from-the-mirror) with `--json`, `--state`, `--head`, `--base`, `--label`, `--author`, `--draft`, `--limit` | `--search`, `@me`, fields the copy does not hold, no `--json` |
 | `gh repo view` | [From the mirror](#repository-view-from-the-mirror) with `--json` and `id`, `name`, `nameWithOwner`, `url`, `owner`, `defaultBranchRef` | Other fields, `--web`, `--branch`, `--template`, no `--json` |
-| `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate`, fields, `{placeholder}`; a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
+| `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate` of [several pages](#cache), fields, `{placeholder}`, [`rate_limit`](#the-rate-limit-is-not-cached); a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
 
 - **From the mirror**: the local copy answers, refreshed first when it is older than `max-age`. The log says `mirror`. For [`issue view` of an old copy](#an-old-copy-one-read-of-the-issue) one read of the issue takes the place of the refresh, and the log says `hit` or `miss`.
 - **Read live** and **from the cache**: GitHub is asked with an `ETag`, and an unchanged answer (`304`) costs no quota. The log says `hit` or `miss`.
@@ -131,9 +131,24 @@ The log line of an answered call has the cache result `mirror`.
 
 ## Cache
 
-A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq` and `--silent`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `--jq` needs `jq` on `PATH`. Anything else, and an error answer of GitHub or of the filter, runs the real `gh`; the [log](#log) says why.
+A call is cached when it is `gh api <route>` with `GET`, with at most the flags `-X GET`, `-H`, `--jq`, `--silent`, `--paginate` and `--slurp`, no `If-*` header of its own, no `{placeholder}` and no full URL, and when stdout is not a terminal. `gh api rate_limit` (also `/rate_limit`) is [not cached](#the-rate-limit-is-not-cached). `--jq` needs `jq` on `PATH`. Anything else, and an error of the filter, runs the real `gh`; the [log](#log) says why.
+
+An error answer of GitHub (`4xx` or `5xx`) is passed on from the one request, so GitHub is not asked a second time: the body on stdout, the lines of `gh` on stderr as they came, and the exit code of `gh`. It is the output of `gh api <route>` byte for byte, and nothing of it is stored. As with `gh`, `--jq` does not filter the body of an error, `--slurp` puts it inside one more array and `--silent` prints nothing on stdout. The log line has the cache result `miss` and the reason `status:<code>`. An answer without a status line (no connection, no token) runs the real `gh`. So does an error of a live read ([issue](#an-old-copy-one-read-of-the-issue), [comments](#issue-comments-read-live), [pull request](#pull-request-read-live)), which prints the message of its own command.
+
+`--paginate` is answered when the answer has one page, that is no `Link` header with `rel="next"`. The output is that of `gh` byte for byte, with `--slurp` the body inside one more array. A call with and a call without `--paginate` share the entry of their route.
+
+- The route is asked as written, so without `per_page` GitHub gives 30 items a page, where `gh --paginate` asks for 100: a list of more than 30 items runs `gh`.
+- An answer with a further page runs `gh`, with the reason `paged`. The entry records it, and a later `--paginate` call of the route runs `gh` at once, without a request of the wrapper. A list that shrank to one page is noticed after a read without `--paginate` stored the entry anew.
+- A `304` does not say whether a further page follows. So two entries are asked once more without `If-None-Match` for `--paginate`, which costs a request: one that an older pinax stored, and one whose list is as long as its page, after which a further page may have come.
+- A commit (`repos/<owner>/<repo>/commits/<ref>`) and a comparison (`…/compare/…`) without `per_page` run `gh`: they have fewer pages without the `per_page=100` that `gh` adds.
+- A route with `page` and without `per_page` runs `gh`: with the `per_page=100` that `gh` adds, the page starts at another item.
+- `--slurp` without `--paginate` or with `--jq` runs `gh`, which refuses it.
 
 `GITHUB_QUOTA_CACHE=off` turns the cache off.
+
+### The rate limit is not cached
+
+The answer of `rate_limit` holds the remaining quota and changes with every other request, so it would never give a `304`. `gh api rate_limit` and `gh api /rate_limit`, with any flags, also those of a [conditional read](#conditional-reads-of-the-caller), run the real `gh` unchanged; on macOS and Linux it replaces the process. The wrapper reads no entry for the call and stores none; an entry an older pinax stored goes as any unused one. The log line has the cache result `pass` and the reason `route`, also with `GITHUB_QUOTA_CACHE=off` and on a terminal. GitHub does not charge the call, and [`pinax report`](/report) counts it as free.
 
 The entries are in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`: mode 0600, never the token. A later store removes an entry that was unused for 7 days, and the least recently used ones while the cache is larger than 256 MiB. The setting [`cache-size`](/configuration#configuration-file) changes that limit:
 
@@ -145,7 +160,7 @@ A store prunes at most once a minute per cache directory (the file `.pruned` in 
 
 ## Conditional reads of the caller
 
-A caller with its own `ETag` cache sends `gh api <route> -i -H 'If-None-Match: …'` (or `If-Modified-Since`). The wrapper does not cache such a GET: it runs the real `gh` as a child, passes its output on as it comes and reads the status line. The log line, written after the call, has the cache result `revalidated` for a `304` and `pass` otherwise; the exit code is that of `gh`. On a terminal the call runs unchanged and is logged as `pass`.
+A caller with its own `ETag` cache of another route than [`rate_limit`](#the-rate-limit-is-not-cached) sends `gh api <route> -i -H 'If-None-Match: …'` (or `If-Modified-Since`). The wrapper does not cache such a GET: it runs the real `gh` as a child, passes its output on as it comes and reads the status line. The log line, written after the call, has the cache result `revalidated` for a `304` and `pass` otherwise; the exit code is that of `gh`. On a terminal the call runs unchanged and is logged as `pass`.
 
 ## Log
 
@@ -171,19 +186,20 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 
 A field or flag name is logged only when it consists of letters, digits and `-`, else the reason is `field` or `flag`. A repository that failed to refresh is logged only when its names consist of letters, digits, `-`, `_` and `.`, else the reason is `refresh`, which is also what an older pinax wrote for every failed refresh. No value of a flag is logged, of a search only the names of its qualifiers (see [Searches](#searches)). Every other call but the following has 10 columns.
 
-A `gh api` call with the method `GET` that reaches `gh` has one reason in the 11th column too:
+A `gh api` call with the method `GET` that reaches `gh`, or that is answered with an error of GitHub, has one reason in the 11th column too:
 
-| Reason | The call reached `gh` because |
+| Reason | The cache did not answer because |
 |---|---|
 | `off` | `GITHUB_QUOTA_CACHE=off` |
 | `tty` | the output goes to a terminal |
-| `flag:<name>` | the first flag off the list of the [cache](#cache), such as `flag:--paginate` |
-| `route` | the route has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
+| `flag:<name>` | the first flag off the list of the [cache](#cache), such as `flag:--template` |
+| `route` | the route is [`rate_limit`](#the-rate-limit-is-not-cached), has a `{placeholder}`, is a full URL or is another one the cache does not take (none, or more than one) |
 | `jq` | there is no `jq` on `PATH`, or the filter failed |
-| `status:<code>` | GitHub answered the read with an error |
+| `paged` | `--paginate` of an answer with a [further page](#cache) |
+| `status:<code>` | GitHub answered the read with this status; a `4xx` or `5xx` is [passed on](#cache) and logged as `miss`, any other such answer runs `gh` |
 | `other` | anything else, such as an `If-*` header without `-i` |
 
-The first that applies, from the top: with `off` or a terminal the call is not looked at, and a flag comes before the route. The flag name is logged under the same rule, without its value, else the reason is `flag`. `gh api graphql`, a call with another method and a [conditional read](#conditional-reads-of-the-caller) have 10 columns.
+Except for [`rate_limit`](#the-rate-limit-is-not-cached), whose reason is always `route`, it is the first that applies, from the top: with `off` or a terminal the call is not looked at, and a flag comes before the route. The flag name is logged under the same rule, without its value, else the reason is `flag`. `gh api graphql`, a call with another method and a [conditional read](#conditional-reads-of-the-caller) have 10 columns.
 
 A pinax before this column, and the report of the former `github-quota` wrapper, skip the lines with 11 columns. The report of pinax 0.22 and older counts a `gh api` line with a reason among the [reads the mirror did not answer](/report#reads-not-answered-from-the-mirror).
 

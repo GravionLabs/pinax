@@ -2,7 +2,8 @@
 //! `gh issue view --json` from the mirror when it can do so exactly, revalidates
 //! plain REST reads, `gh pr view --json` and the comments of `gh issue view`
 //! with an `ETag` cache (a `304` costs no quota) and runs every other call of
-//! the real `gh` unchanged. Of a read the caller revalidates itself (`-i` with
+//! the real `gh` unchanged. An error answer to a plain REST read is passed on
+//! from that one request. Of a read the caller revalidates itself (`-i` with
 //! an `If-*` header) it reads the status on the way through.
 //!
 //! It never chooses an account and never sends a token itself: `gh` does both,
@@ -156,15 +157,22 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     }
 }
 
-/// Logs and prints an answer of the cache.
+/// Logs and prints an answer of the cache and returns the exit code.
 fn answered(line: Option<&str>, answer: &cache::Answer) -> i32 {
     if let Some(line) = line {
-        log::append(line, if answer.hit { "hit" } else { "miss" }, None);
+        let reason = answer
+            .refused
+            .map(|refused| mirror::Reason::Status(refused.status).to_string());
+        log::append(
+            line,
+            if answer.hit { "hit" } else { "miss" },
+            reason.as_deref(),
+        );
     }
     // Like `gh`, a closed pipe is not worth a message.
     let _ = std::io::stderr().write_all(&answer.stderr);
     print(&answer.stdout);
-    0
+    answer.refused.map_or(0, |refused| refused.code)
 }
 
 fn print(bytes: &[u8]) {
@@ -213,11 +221,15 @@ fn is_uncached_get(args: &[OsString]) -> bool {
 }
 
 /// A `gh api` GET with `-i` and an `If-None-Match` or `If-Modified-Since`
-/// header: the caller has its own cache and may get a free `304`.
+/// header: the caller has its own cache and may get a free `304`. A read of
+/// `rate_limit` is none: it gets no `304`.
 fn is_conditional_read(args: &[OsString]) -> bool {
     let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let Some((_, rest)) = args.split_first().filter(|_| is_api_get(&args)) else {
+    let Some((_, rest)) = args
+        .split_first()
+        .filter(|_| is_api_get(&args) && !cache::reads_rate_limit(&args))
+    else {
         return false;
     };
     let (mut include, mut conditional) = (false, false);
@@ -443,6 +455,7 @@ mod tests {
             &["api", "r", "-i"],
             &["api", "r", "-H", etag],
             &["api", "r", "-i", "-H", "Accept: If-None-Match"],
+            &["api", "rate_limit", "-i", "-H", etag],
             &["api", "r", "--jq", "-i", "-H", etag],
             &["api", "r", "-i", "-H", etag, "-f", "a=b"],
             &["api", "-X", "HEAD", "r", "-i", "-H", etag],

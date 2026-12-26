@@ -42,10 +42,10 @@ The reasons are those of the [call log](/gh-wrapper#log), ordered by number of c
 
 ## Reads not answered from the cache
 
-In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache):
+In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache), including the [errors of GitHub](/gh-wrapper#cache) the wrapper passed on (`status:<code>`):
 
 ```text
-not from the cache: 1012 calls: flag:--paginate 954, status:404 31, jq 20, off 7
+not from the cache: 1012 calls: paged 954, status:404 31, jq 20, off 7
 ```
 
 The reasons are those of the [call log](/gh-wrapper#log), the most frequent first, then by name. A reason on an `api` line counts here, any other for the mirror. A `gh api` GET an older pinax logged without a reason counts for neither. A day without such reasons has no such line. `--json` has the same as `not_cached`: `calls` and `reasons` (`reason`, `calls`), with an empty list on such a day.

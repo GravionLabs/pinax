@@ -287,7 +287,7 @@ pub struct NotMirrored {
 }
 
 /// The `gh api` GETs of the day that the call log gives a reason for: why the
-/// `ETag` cache did not answer them.
+/// `ETag` cache did not answer them, an error answer of GitHub included.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct NotCached {
     pub calls: u64,
@@ -959,7 +959,7 @@ impl fmt::Display for NotMirrored {
 }
 
 /// `GET /rate_limit`, which GitHub does not charge.
-fn is_rate_limit(call: &str) -> bool {
+pub(crate) fn is_rate_limit(call: &str) -> bool {
     matches!(call, "api rate_limit" | "api /rate_limit")
 }
 
