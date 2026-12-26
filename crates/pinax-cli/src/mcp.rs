@@ -445,25 +445,27 @@ impl Server {
                 })
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(repo, full)),
-            "status" => arguments_of(arguments).and_then(|OwnerArguments { owner }| {
-                if let Some(owner) = owner {
-                    return value(&status_across(
-                        &self.owner(&owner)?,
-                        self.account.as_deref(),
-                    )?);
-                }
-                let repository = match repo {
-                    // Says so when there is none, and creates nothing.
-                    Some(repo) => copy_of(repo).map(|_| repo)?,
-                    None => self.own()?,
-                };
-                let (status, _) = status_of(Some(repository), self.account.as_deref())?;
-                let mut answer = value(&status)?;
-                answer["as_of"] = json!(status.last_refresh);
-                Ok(answer)
-            }),
+            "status" => arguments_of(arguments)
+                .and_then(|OwnerArguments { owner }| self.status(repo, owner.as_deref())),
             _ => return None,
         })
+    }
+
+    /// The state of one copy, or with `owner` of every copy of the owner.
+    fn status(&self, repo: Option<&Repository>, owner: Option<&str>) -> Result<Value, Failure> {
+        let account = self.account.as_deref();
+        if let Some(owner) = owner {
+            return value(&status_across(&self.owner(owner)?, account)?);
+        }
+        let repository = match repo {
+            // Says so when there is none, and creates nothing.
+            Some(repo) => copy_of(repo).map(|_| repo)?,
+            None => self.own()?,
+        };
+        let (status, _) = status_of(Some(repository), account)?;
+        let mut answer = value(&status)?;
+        answer["as_of"] = json!(status.last_refresh);
+        Ok(answer)
     }
 
     fn search(

@@ -2024,7 +2024,7 @@ fn status_command(target: &Target) -> Result<String, Failure> {
 
 /// The state of every copy of an owner, as `status --owner --json` prints it.
 #[derive(Debug, Serialize)]
-pub(crate) struct Copies {
+pub(crate) struct Statuses {
     /// `host/owner`.
     owner: String,
     /// By repository name.
@@ -2035,7 +2035,7 @@ pub(crate) struct Copies {
 
 /// The state of every copy of `owner`. Asks GitHub nothing. A store that was
 /// never refreshed is no copy, and is left where it is.
-pub(crate) fn status_across(owner: &Owner, account: Option<&str>) -> Result<Copies, Failure> {
+pub(crate) fn status_across(owner: &Owner, account: Option<&str>) -> Result<Statuses, Failure> {
     let (mut copies, mut failed) = (Vec::new(), Vec::new());
     for (repo, opened) in Mirror::each_of(&owner.host, &owner.owner)? {
         let read = opened.and_then(|mirror| {
@@ -2057,7 +2057,7 @@ pub(crate) fn status_across(owner: &Owner, account: Option<&str>) -> Result<Copi
             }),
         }
     }
-    Ok(Copies {
+    Ok(Statuses {
         // As the copies name it.
         owner: owner.to_string().to_ascii_lowercase(),
         copies,
