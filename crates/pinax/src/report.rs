@@ -959,7 +959,7 @@ impl fmt::Display for NotMirrored {
 }
 
 /// `GET /rate_limit`, which GitHub does not charge.
-fn is_rate_limit(call: &str) -> bool {
+pub(crate) fn is_rate_limit(call: &str) -> bool {
     matches!(call, "api rate_limit" | "api /rate_limit")
 }
 

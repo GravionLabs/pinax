@@ -5,6 +5,8 @@
 //! one run of `gh` gave it, and never stored. Anything else or a `jq` error
 //! gives no answer here but the reason for the log, and the caller runs the
 //! real `gh` with the call unchanged. A broken cache is a miss.
+//! `rate_limit` is never cached: its answer changes with every other request,
+//! so no revalidation would give a `304`.
 //!
 //! Entries live in `${XDG_STATE_HOME:-~/.local/state}/gh-cache`, one file per
 //! host, token (hashed, never stored), route and headers, mode 0600. They are
@@ -23,7 +25,8 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use super::mirror::{Reason, split_flag};
-use super::{Gh, sha256, stale, state_home};
+use super::{Gh, log, sha256, stale, state_home};
+use crate::report::is_rate_limit;
 use crate::sync::{Environment, configured_cache_size};
 
 const MAX_AGE: Duration = Duration::from_hours(7 * 24);
@@ -205,16 +208,23 @@ fn is_full_page(route: &str, body: &[u8]) -> bool {
     serde_json::from_slice::<Vec<IgnoredAny>>(body).is_ok_and(|list| list.len() >= per_page)
 }
 
+/// Whether a `gh api` call asks for `rate_limit`, whatever its flags.
+pub(super) fn reads_rate_limit(args: &[&str]) -> bool {
+    is_rate_limit(&log::method_and_call(args).1)
+}
+
 /// The answer to a call from a revalidated, a new or an error response, else
 /// why the call is not answered. Nothing is printed here. The body of an error
 /// is not filtered by `--jq`, as with `gh`.
 pub(super) fn answer(gh: &Gh, args: &[OsString]) -> Result<Answer, Reason> {
+    let words: Option<Vec<&str>> = args.iter().map(|arg| arg.to_str()).collect();
+    // Before anything else: the reason is `route` whatever the flags, the
+    // terminal and `GITHUB_QUOTA_CACHE`.
+    if words.as_deref().is_some_and(reads_rate_limit) {
+        return Err(Reason::Route);
+    }
     may_answer()?;
-    let args: Vec<&str> = args
-        .iter()
-        .map(|arg| arg.to_str())
-        .collect::<Option<_>>()
-        .ok_or(Reason::Other)?;
+    let args = words.ok_or(Reason::Other)?;
     let read = parse_read(&args)?;
     // Asked before the request, so a missing `jq` does not cost quota twice.
     let jq = match read.jq {
