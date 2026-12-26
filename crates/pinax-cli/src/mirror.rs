@@ -144,7 +144,18 @@ enum Verb {
         account: Account,
     },
     /// Store path, age, last full resync, last quota cost and rate-limit wait
-    Status(Target),
+    Status {
+        #[command(flatten)]
+        target: Target,
+        /// Every copy of this owner instead of one, without a request to GitHub
+        #[arg(
+            long,
+            value_name = "[HOST/]OWNER",
+            value_parser = Owner::parse,
+            conflicts_with = "repo"
+        )]
+        owner: Option<Owner>,
+    },
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
         /// Default: the git remote `origin` of the current directory; without
@@ -1641,7 +1652,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
             account,
             ..
         } => refresh_command(full, day.as_deref(), &target, account),
-        Verb::Status(target) => status_command(&target),
+        Verb::Status { target, owner } => match owner {
+            Some(owner) => status_of_owner(&owner, target.json),
+            None => status_command(&target),
+        },
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
@@ -2005,6 +2019,60 @@ fn status_command(target: &Target) -> Result<String, Failure> {
             line(&mut text, SCOPE_NOTICE);
         }
         text
+    })
+}
+
+/// The state of every copy of an owner, as `status --owner --json` prints it.
+#[derive(Debug, Serialize)]
+pub(crate) struct Statuses {
+    /// `host/owner`.
+    owner: String,
+    /// By repository name.
+    copies: Vec<Status>,
+    /// The repositories whose store cannot be read, by name.
+    failed: Vec<Failed>,
+}
+
+/// The state of every copy of `owner`. Asks GitHub nothing. A store that was
+/// never refreshed is no copy, and is left where it is.
+pub(crate) fn status_across(owner: &Owner, account: Option<&str>) -> Result<Statuses, Failure> {
+    let (mut copies, mut failed) = (Vec::new(), Vec::new());
+    for (repo, opened) in Mirror::each_of(&owner.host, &owner.owner)? {
+        let read = opened.and_then(|mirror| {
+            if mirror.is_refreshed()? {
+                mirror.status().map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        match read {
+            Ok(Some(mut status)) => {
+                status.read_rate_limit_in(&Process, account);
+                copies.push(status);
+            }
+            Ok(None) => {}
+            Err(error) => failed.push(Failed {
+                repo,
+                error: error.to_string(),
+            }),
+        }
+    }
+    Ok(Statuses {
+        // As the copies name it.
+        owner: owner.to_string().to_ascii_lowercase(),
+        copies,
+        failed,
+    })
+}
+
+/// `status --owner`: the block of each copy, an empty line between two. The
+/// notice of a missing scope is left out: saying it once is a write to the copy.
+fn status_of_owner(owner: &Owner, json: bool) -> Result<String, Failure> {
+    let answer = status_across(owner, None)?;
+    report_failed(&answer.failed);
+    render(json, &answer, || {
+        let blocks: Vec<String> = answer.copies.iter().map(status_table).collect();
+        blocks.join("\n")
     })
 }
 

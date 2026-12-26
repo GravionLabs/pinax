@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
     copy_of, current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
-    ready_filter, refresh, search, status_of,
+    ready_filter, refresh, search, status_across, status_of,
 };
 use crate::since;
 
@@ -40,6 +40,8 @@ struct Tool {
     schema: &'static str,
     /// The schema of its other form, when its `result` may also be that.
     other: Option<&'static str>,
+    /// The schema of the answer with `owner`, when that is another object.
+    across: Option<&'static str>,
 }
 
 const TOOLS: [Tool; 10] = [
@@ -57,6 +59,7 @@ const TOOLS: [Tool; 10] = [
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "blocked",
@@ -65,6 +68,7 @@ const TOOLS: [Tool; 10] = [
         arguments: &[("owner", "string", false)],
         schema: include_str!("../../../schema/blocked.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "show",
@@ -72,6 +76,7 @@ const TOOLS: [Tool; 10] = [
         arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/show.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "tree",
@@ -80,6 +85,7 @@ const TOOLS: [Tool; 10] = [
         arguments: &[("nr", "integer", true)],
         schema: include_str!("../../../schema/tree.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "milestone",
@@ -89,6 +95,7 @@ const TOOLS: [Tool; 10] = [
         arguments: &[("title", "string", false), ("owner", "string", false)],
         schema: include_str!("../../../schema/milestone.schema.json"),
         other: Some(include_str!("../../../schema/milestones.schema.json")),
+        across: None,
     },
     Tool {
         name: "refresh",
@@ -97,14 +104,16 @@ const TOOLS: [Tool; 10] = [
         arguments: &[("full", "boolean", false)],
         schema: include_str!("../../../schema/refresh.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "status",
         description: "Store path, age, last full resync, last quota cost and rate-limit wait; \
-                      replaces `gh api rate_limit`",
-        arguments: &[],
+                      with owner those of every copy of the owner; replaces `gh api rate_limit`",
+        arguments: &[("owner", "string", false)],
         schema: include_str!("../../../schema/status.schema.json"),
         other: None,
+        across: Some(include_str!("../../../schema/statuses.schema.json")),
     },
     Tool {
         name: "list",
@@ -124,6 +133,7 @@ const TOOLS: [Tool; 10] = [
         ],
         schema: include_str!("../../../schema/list.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "search",
@@ -139,6 +149,7 @@ const TOOLS: [Tool; 10] = [
         ],
         schema: include_str!("../../../schema/search.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "prs",
@@ -147,6 +158,7 @@ const TOOLS: [Tool; 10] = [
         arguments: &[("state", "string", false), ("limit", "integer", false)],
         schema: include_str!("../../../schema/prs.schema.json"),
         other: None,
+        across: None,
     },
 ];
 
@@ -207,6 +219,9 @@ impl Tool {
                 required.push("as_of".into());
             }
         }
+        if let Some(across) = self.across {
+            output = either(output, serde_json::from_str(across)?);
+        }
         Ok(json!({
             "name": self.name,
             "description": self.description,
@@ -222,9 +237,21 @@ impl Tool {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoArguments {}
+/// The schema of an answer that follows `one` or `other`. Their references
+/// stay valid: the `$defs` of both move to the root.
+fn either(mut one: Value, mut other: Value) -> Value {
+    let mut definitions = serde_json::Map::new();
+    for schema in [&mut one, &mut other] {
+        if let Some(schema) = schema.as_object_mut() {
+            schema.remove("$schema");
+            schema.remove("$id");
+            if let Some(Value::Object(more)) = schema.remove("$defs") {
+                definitions.extend(more);
+            }
+        }
+    }
+    json!({ "type": "object", "anyOf": [one, other], "$defs": definitions })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,19 +445,27 @@ impl Server {
                 })
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(repo, full)),
-            "status" => arguments_of(arguments).and_then(|NoArguments {}| {
-                let repository = match repo {
-                    // Says so when there is none, and creates nothing.
-                    Some(repo) => copy_of(repo).map(|_| repo)?,
-                    None => self.own()?,
-                };
-                let (status, _) = status_of(Some(repository), self.account.as_deref())?;
-                let mut answer = value(&status)?;
-                answer["as_of"] = json!(status.last_refresh);
-                Ok(answer)
-            }),
+            "status" => arguments_of(arguments)
+                .and_then(|OwnerArguments { owner }| self.status(repo, owner.as_deref())),
             _ => return None,
         })
+    }
+
+    /// The state of one copy, or with `owner` of every copy of the owner.
+    fn status(&self, repo: Option<&Repository>, owner: Option<&str>) -> Result<Value, Failure> {
+        let account = self.account.as_deref();
+        if let Some(owner) = owner {
+            return value(&status_across(&self.owner(owner)?, account)?);
+        }
+        let repository = match repo {
+            // Says so when there is none, and creates nothing.
+            Some(repo) => copy_of(repo).map(|_| repo)?,
+            None => self.own()?,
+        };
+        let (status, _) = status_of(Some(repository), account)?;
+        let mut answer = value(&status)?;
+        answer["as_of"] = json!(status.last_refresh);
+        Ok(answer)
     }
 
     fn search(

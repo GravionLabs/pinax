@@ -807,6 +807,26 @@ impl Mirror {
             .collect()
     }
 
+    /// Like [`Mirror::all_of`], but each store is opened on its own: one that
+    /// cannot be opened is its error instead of that of the whole call. Each
+    /// comes with its [`Mirror::full_name`].
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, without a state directory and when the
+    /// directory of the owner cannot be read.
+    pub fn each_of(host: &str, owner: &str) -> Result<Vec<(String, Result<Self>)>> {
+        let root = state_directory()?;
+        let owner_segment = path_segment(owner)?;
+        Ok(store_names(&root, host, owner)?
+            .into_iter()
+            .filter_map(|name| {
+                let opened = Self::existing_in(&root, host, owner, &name).transpose()?;
+                Some((format!("{owner_segment}/{name}"), opened))
+            })
+            .collect())
+    }
+
     /// Whether a refresh ever filled the store. One that was never refreshed
     /// is no copy of its repository.
     ///

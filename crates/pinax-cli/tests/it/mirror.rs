@@ -2257,3 +2257,122 @@ fn during_the_wait_of_a_rate_limit_nothing_asks_github() -> TestResult {
     assert_eq!(fixture.requests(), requests);
     Ok(())
 }
+
+#[test]
+fn status_over_an_owner_lists_every_copy_by_name() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/a"])?;
+
+    let answer = owner_json(&fixture, "statuses", &["status", "--owner", "O"])?;
+    assert_eq!(answer["owner"], "github.com/o");
+    assert_eq!(answer["failed"], json!([]));
+    let copies = answer["copies"].as_array().ok_or("no copies")?;
+    let names: Vec<&str> = copies
+        .iter()
+        .filter_map(|copy| copy["repository"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["github.com/o/a", "github.com/o/r", "github.com/o/r2"]
+    );
+    for copy in copies {
+        let repo = copy["repository"].as_str().ok_or("no name")?;
+        let mut one: Value =
+            serde_json::from_str(&fixture.text(&["status", "--repo", repo, "--json"])?)?;
+        // The age may have grown by a second in between.
+        one["age_seconds"] = copy["age_seconds"].clone();
+        assert_eq!(copy, &one);
+    }
+
+    let text = fixture.text(&["status", "--owner", "o"])?;
+    let blocks: Vec<&str> = text.split("\n\n").collect();
+    assert_eq!(blocks.len(), 3, "{text}");
+    for (block, name) in blocks.iter().zip(&names) {
+        assert!(
+            block.starts_with(&format!("repository: {name}\nstore: ")),
+            "{text}"
+        );
+        for field in ["\nage: ", "\nlast full resync: ", "\nlast quota cost: "] {
+            assert!(block.contains(field), "{field}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn status_over_an_owner_names_what_it_cannot_read_and_changes_nothing() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/newer"])?;
+    let owner = fixture.root.join("pinax/github.com/o");
+    // `user_version`, the schema of a store, is at byte 60 of its header.
+    let newer = owner.join("newer/store.db");
+    let mut header = fs::read(&newer)?;
+    header[60..64].copy_from_slice(&10_000_u32.to_be_bytes());
+    fs::write(&newer, &header)?;
+    for (name, content) in [("broken", "not a database, only some text"), ("empty", "")] {
+        fs::create_dir_all(owner.join(name))?;
+        fs::write(owner.join(name).join("store.db"), content.repeat(10))?;
+    }
+    // A refresh that fails answers from the copy with exit 0, so only the
+    // count of requests and the state of the copies show one.
+    fs::write(fixture.root.join("broken"), "r 500\nr2 500\n")?;
+    let state = || -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        ["o/r", "o/r2"]
+            .iter()
+            .map(|repo| {
+                let mut status: Value =
+                    serde_json::from_str(&fixture.text(&["status", "--repo", repo, "--json"])?)?;
+                // The age grows by itself.
+                status["age_seconds"] = Value::Null;
+                Ok(status)
+            })
+            .collect()
+    };
+    let before = state()?;
+    let requests = fixture.requests();
+
+    let out = fixture.pinax(&["status", "--owner", "o", "--json"])?;
+    assert_eq!(out.status.code(), Some(0));
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        answer["copies"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    let failed = answer["failed"].as_array().ok_or("no failed")?;
+    let repos: Vec<&str> = failed
+        .iter()
+        .filter_map(|one| one["repo"].as_str())
+        .collect();
+    assert_eq!(repos, ["o/broken", "o/newer"], "{answer}");
+
+    let out = fixture.pinax(&["status", "--owner", "o"])?;
+    assert_eq!(out.status.code(), Some(0));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("pinax: o/broken: "), "{said}");
+    assert!(said.contains("pinax: o/newer: "), "{said}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("repository: github.com/o/r2\n"), "{text}");
+    assert_eq!(fixture.requests(), requests);
+    assert_eq!(state()?, before);
+    assert!(owner.join("empty/store.db").is_file(), "not removed");
+    assert_eq!(fs::read(&newer)?, header);
+    Ok(())
+}
+
+#[test]
+fn status_over_an_owner_without_a_copy_is_empty_and_with_a_repository_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let answer = owner_json(&fixture, "statuses", &["status", "--owner", "nobody"])?;
+    assert_eq!(
+        answer,
+        json!({ "owner": "github.com/nobody", "copies": [], "failed": [] })
+    );
+    assert_eq!(fixture.text(&["status", "--owner", "nobody"])?, "");
+    assert!(!fixture.root.join("pinax/github.com/nobody").exists());
+
+    let out = fixture.pinax(&["status", "--owner", "o", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    Ok(())
+}
