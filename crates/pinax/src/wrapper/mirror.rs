@@ -164,8 +164,13 @@ pub(super) enum Reason {
     Flag(Option<String>),
     /// The `--search` of a list: what [`qualifiers`] names of it.
     Search(String),
-    /// The issue or pull request is not in the copy.
+    /// The issue of an `issue view` is not in the copy.
     Missing,
+    /// The pull request of a `pr view` is not in the copy, by what the call
+    /// names; the number or branch itself is not kept.
+    MissingNumber,
+    MissingBranch,
+    MissingCurrent,
     /// The copy lacks a detail `gh` prints.
     Detail,
     /// The refresh of the copy of `<owner>/<repo>` failed.
@@ -355,6 +360,9 @@ impl fmt::Display for Reason {
             Self::Flag(name) => ("flag", name.as_ref()),
             Self::Search(names) => ("search", Some(names)),
             Self::Missing => ("missing", None),
+            Self::MissingNumber => ("missing:number", None),
+            Self::MissingBranch => ("missing:branch", None),
+            Self::MissingCurrent => ("missing:current", None),
             Self::Detail => ("detail", None),
             Self::Refresh(repository) => ("refresh", repository.as_ref()),
             Self::Changed => ("changed", None),
@@ -811,13 +819,20 @@ pub(super) fn answer(
             render_repository(&repository, &call.fields).ok_or(Reason::Other)? + "\n"
         }
         Target::PullView(selector) => {
+            // By the call: below, the current branch becomes a named one.
+            let missing = match selector {
+                Selector::Number(_) => Reason::MissingNumber,
+                Selector::Branch(_) => Reason::MissingBranch,
+                Selector::Current => Reason::MissingCurrent,
+            };
             let mirror = refreshed(gh, environment, repository)?;
             let pulls = stored_pull_requests(&mirror).ok_or(Reason::Other)?;
             let selector = match (&selector, &current) {
                 (Selector::Current, Some(branch)) => Selector::Branch(branch),
                 _ => selector,
             };
-            let pull = find_pull(&pulls, &selector).ok_or_else(|| unfound(&pulls, &selector))?;
+            let pull =
+                find_pull(&pulls, &selector).ok_or_else(|| unfound(&pulls, &selector, missing))?;
             render_pull(pull, &call.fields).ok_or(Reason::Detail)? + "\n"
         }
         Target::PullList(list) => {
@@ -952,8 +967,9 @@ fn members_of<'a>(
     render_members(issue, fields, url.as_deref()).ok_or(Reason::Detail)
 }
 
-/// Why [`find_pull`] found none: there is none, or `gh` has to choose.
-fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>) -> Reason {
+/// Why [`find_pull`] found none: there is none (`missing`), or `gh` has to
+/// choose.
+fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>, missing: Reason) -> Reason {
     let present = match selector {
         Selector::Number(number) => pulls.contains_key(number),
         Selector::Branch(name) => pulls
@@ -961,11 +977,7 @@ fn unfound(pulls: &BTreeMap<u64, PullRequest>, selector: &Selector<'_>) -> Reaso
             .any(|pull| pull.head_ref_name.eq_ignore_ascii_case(name)),
         Selector::Current => true,
     };
-    if present {
-        Reason::Other
-    } else {
-        Reason::Missing
-    }
+    if present { Reason::Other } else { missing }
 }
 
 /// The number of the one pull request of the copy, refreshed by `max-age`, that

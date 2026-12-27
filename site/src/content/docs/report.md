@@ -7,7 +7,7 @@ description: Who uses the GitHub quota on one day.
 pinax report [--day <YYYY-MM-DD>] [--json]   # default: today, UTC
 ```
 
-The report reads three logs: the call log of the [gh wrapper](/gh-wrapper#log), the cost log of the [refreshes](/refresh#cost) of the mirror and the [query log](#what-the-mirror-answered). It asks GitHub nothing.
+The report reads three logs: the call log of the [gh wrapper](/gh-wrapper#log), the cost log of the [refreshes](/refresh#cost) of the mirror and the [query log](#what-the-mirror-answered), and the [`errors.log`](#writes-not-marked-stale) of the wrapper. It asks GitHub nothing.
 
 Per UTC hour it shows:
 
@@ -49,6 +49,18 @@ not from the cache: 1012 calls: paged 954, status:404 31, jq 20, off 7
 ```
 
 The reasons are those of the [call log](/gh-wrapper#log), the most frequent first, then by name. A reason on an `api` line counts here, any other for the mirror. A `gh api` GET an older pinax logged without a reason counts for neither. A day without such reasons has no such line. `--json` has the same as `not_cached`: `calls` and `reasons` (`reason`, `calls`), with an empty list on such a day.
+
+## Writes not marked stale
+
+After a write through the wrapper, the written issues are [marked stale](/gh-wrapper#writes-mark-the-mirror-stale) so that the next refresh reads them again. When that fails, the copy answers with the state before the write until it is older than `max-age`. The wrapper notes each failure in `gh-calls/errors.log`, and under those lines of the day the report counts them by repository and reason, the most frequent first:
+
+```text
+not marked stale: 43 writes
+    42  github.com/GravionLabs/pinax: the store has schema version 10, this pinax supports up to version 7; update pinax
+     1  no repository for a gh call
+```
+
+A `gh` call that writes to several repositories counts once for each that failed. A failure without a named repository has its reason only. A day without such a failure has no such lines. `--json` has the same as `not_marked`: `writes` and `groups` (`repo`, `null` without a named repository, `reason`, `writes`), with an empty list on such a day.
 
 ## Estimated quota
 
@@ -97,4 +109,4 @@ The refreshes of the mirror, with their REST calls and GraphQL points, are a row
 
 `--json` follows [`schema/report.schema.json`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json).
 
-Each run removes the files of the three logs that are older than 14 days.
+Each run removes the files of the three logs that are older than 14 days. `errors.log` stays one file; each run removes its lines that are older than 14 days, by the time at their start.

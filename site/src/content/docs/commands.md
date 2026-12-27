@@ -18,6 +18,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
 | [`pinax refresh`](#refresh-and-status) | Bring the copy up to date now |
 | [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
+| [`pinax refresh --owner <[host/]owner>`](#refresh-every-copy-of-an-owner) | Bring every copy of an owner up to date |
 | [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost and what was left, rate-limit wait, last failed refresh |
 | [`pinax init`](#init) | First sync, then gh wrapper and MCP server |
 | [`pinax mcp`](/mcp) | Serve the queries over MCP on stdio |
@@ -50,7 +51,9 @@ description: Every command and option of pinax, its output and its exit codes.
 
 The queries are `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. When GitHub cannot be reached or the quota is spent, it answers from the copy, marked as [`stale`](/refresh#when-github-cannot-be-reached); when the refresh fails for another reason, it answers nothing and exits 1.
 
-In the text output, control characters in text from GitHub are replaced by spaces.
+In the text output, control characters in text from GitHub are replaced by spaces. An issue of the queried repository is named `#<nr>`, one of another repository `owner/repo#<nr>`; with [`--owner`](#across-repositories) every issue is named with its repository.
+
+In the text output of `list`, `ready`, `blocked`, `search`, `prs`, `milestone` without a title and `graph`, a query without a result prints nothing on stdout, says so in one sentence on stderr and exits 0. With `--json` an empty result is the usual object and nothing is said on stderr.
 
 ### list
 
@@ -71,10 +74,10 @@ pinax list --state all --limit 20
 | `--parent <nr>` | Only the direct sub-issues of issue `<nr>` of this repository; an unknown number exits 1. |
 | `--updated-since <time>` | Only issues last updated at that time or later: `<n>m`, `<n>h` or `<n>d` before now, a date `YYYY-MM-DD` (UTC) or an RFC 3339 time; anything else exits 2. |
 
-- The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an empty list and exit 0.
+- The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an [empty result](#queries) and exit 0.
 - In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
 - `project_items` lists the Projects of the issue with `owner`, `number` and `status` (`null`: none set), empty in no Project. The text line ends with them, as `(owner/17: Todo)`, `-` for no Status; an issue in no Project has nothing there.
-- `--status` with an unknown name gives an empty list. `ready` and `blocked` ignore the Status, so they can disagree with `list --status`.
+- `--status` with an unknown name gives an empty result. `ready` and `blocked` ignore the Status, so they can disagree with `list --status`.
 
 ### ready
 
@@ -150,7 +153,7 @@ pinax graph --milestone M3
 - A blocker of unknown state counts as open, as in [`blocked`](#blocked).
 - An issue that [`ready`](#ready) lists has the class `ready` and is green.
 - Titles stay text: what Mermaid would read in them is written as entity codes.
-- Without a dependency it prints nothing, says so on stderr and exits 0.
+- Without a dependency it prints nothing, says so on stderr and exits 0, see [Queries](#queries).
 - There is no `--json`; the MCP tool [`graph`](/mcp#tools) answers the nodes and edges as JSON.
 
 ### milestone
@@ -184,7 +187,7 @@ pinax search --fts '"release PR" NOT draft' --state all
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
 | `--limit <n>` | At most this many, the best matches (default: 20). |
 
-- Each issue has its number, title, state, labels and a snippet of the match with the matched words between `**`.
+- Each issue has its number, title, state, labels and a snippet of the match. In JSON the matched words of the snippet are between `**`; the text has no mark.
 - The terms are plain words, split at white space. Each one is searched as it stands, and all must occur in an issue: `gh-wrapper` finds the words `gh` and `wrapper` next to each other. `OR`, `NOT`, `AND`, `NEAR`, quotes, `*`, `:` and brackets have no special meaning. Case and diacritics are ignored.
 - A term without a letter or digit is left out. When none is left, the command exits 2 with `no word to search for`.
 - With `--fts` the terms are joined with spaces and passed on in FTS5 query syntax: words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Quote the query for the shell. A query that is no valid FTS5 syntax exits 2 with the reason.
@@ -215,7 +218,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
 - A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.
 - `as_of` is that of the oldest copy. Without `--owner` the output has neither `repo` nor `failed`.
-- Branches and the other queries do not take `--owner`. [`status --owner`](#refresh-and-status) lists the copies without refreshing them.
+- Branches and the other queries do not take `--owner`. [`status --owner`](#refresh-and-status) lists the copies without refreshing them, and [`refresh --owner`](#refresh-every-copy-of-an-owner) refreshes all of them.
 
 ### Links to other repositories
 
@@ -223,7 +226,7 @@ A sub-issue in another repository of the same owner is looked up in the local co
 
 ## Copies
 
-A repository has a copy once a refresh of it succeeded. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
+A repository has a copy once a refresh of it succeeded. The first one reads the whole repository, so a query, `refresh` (also with `--missing`), `init` or an MCP tool that finds no finished one writes one line to stderr before it asks GitHub, `pinax: owner/name: first sync, this can take a while`; stdout and the JSON output are the same as without it. A refresh of a copy writes no such line, its daily [full resync](/refresh#full-resync) included, and [`pinax gh`](/gh-wrapper) never does. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
 
 ## Refresh and status
 
@@ -240,6 +243,26 @@ After a rate-limit answer `status` also shows the time before which [no refresh 
 `status --owner <[host/]owner>` prints the same block for every copy of the owner, ordered by repository name, with an empty line between two; together with `--repo` it exits 2. It asks GitHub nothing and changes no copy (a store of an older schema is upgraded when it is opened, as by every command), so it leaves out the once-only text notice about the scope `read:project` (`project_scope_missing` in JSON still says it). A store that was never refreshed is no copy and is left out. One that cannot be read (a newer schema, a broken file) is named with its error on stderr while the others are printed, and the exit code stays 0. An owner without a copy prints nothing and exits 0. `--json` prints `{"owner", "copies", "failed"}`: `owner` as `host/owner`, each of `copies` as `status --json` prints one repository, and `failed` with `repo` (`owner/name`) and `error`; its schema is [`statuses`](https://github.com/GravionLabs/pinax/blob/main/schema/statuses.schema.json).
 
 When the last refresh of a copy failed, `status` shows when and why, as the line `last failed refresh: <time>: <reason>` and in JSON as `last_failure_at` and `last_failure_reason`, both `null` otherwise. So a copy that is old because every refresh fails (a token without access, a renamed repository) can be told from one nobody asked for. See [What a failed refresh leaves](/refresh#what-a-failed-refresh-leaves).
+
+### Refresh every copy of an owner
+
+`refresh --owner <[host/]owner>` refreshes every [copy](#copies) of the owner, one after the other by repository name, each as `refresh --repo` does it: it always asks GitHub.
+
+```sh
+pinax refresh --owner gravionlabs
+```
+
+```text
+gravionlabs/ci: incremental: REST calls 4, GraphQL points 0
+gravionlabs/pinax: full: REST calls 24, GraphQL points 71
+```
+
+- Each repository has its line with the outcome (`incremental` or `full`) and the cost as soon as it is done. This can take minutes for many or large repositories.
+- A repository that fails, also one whose store cannot be read, is named with its reason on stderr and the others are still refreshed. Its copy stays as [a failed refresh leaves it](/refresh#what-a-failed-refresh-leaves). The exit code is then 1, else 0.
+- A store that was never refreshed is no copy and is left out. An owner without a copy is nothing to do, which one line says, with exit 0. No copy is created: that is [`--missing`](#create-the-missing-copies) or `--repo`.
+- `--owner` with `--repo`, `--missing` or `--full` exits 2: a full resync stays a call per repository.
+- `--account` applies as for one repository.
+- `--json` prints `{"owner", "refreshed", "failed"}`: `owner` as `host/owner`, each of `refreshed` with `repo` (`owner/name`), `outcome`, `rest_calls` and `graphql_points`, and `failed` with `repo` and `error`; its schema is [`refresh-owner`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-owner.schema.json).
 
 ### Create the missing copies
 
@@ -325,6 +348,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `prs` | [`prs`](https://github.com/GravionLabs/pinax/blob/main/schema/prs.schema.json) | `{"as_of", "result": [{"number", "title", "state", "is_draft", "head_ref_name", "closes", …}, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `refresh --missing` | [`refresh-missing`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-missing.schema.json) | `{"created": [{"repo", "calls", "rest_calls", "graphql_points"}, …], "skipped": [{"repo", "calls"}, …], "failed": [{"repo", "calls", "error"}, …]}` |
+| `refresh --owner` | [`refresh-owner`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-owner.schema.json) | `{"owner", "refreshed": [{"repo", "outcome", "rest_calls", "graphql_points"}, …], "failed": [{"repo", "error"}, …]}` |
 | `status --owner` | [`statuses`](https://github.com/GravionLabs/pinax/blob/main/schema/statuses.schema.json) | `{"owner", "copies", "failed"}` |
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost", "project_scope_missing", "rate_limited_until", "last_failure_at", "last_failure_reason"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
@@ -342,7 +366,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | Code | Meaning |
 | --- | --- |
 | 0 | ok; also a query answered from the copy because GitHub [cannot be reached](/refresh#when-github-cannot-be-reached), see `stale`. |
-| 1 | Error, with a message on stderr (`refresh --missing --json` names it in `failed`); also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
+| 1 | Error, with a message on stderr (`refresh --missing --json` and `refresh --owner --json` name it in `failed`); also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
 | 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).
