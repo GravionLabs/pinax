@@ -9,7 +9,7 @@ use std::process::Output;
 
 #[cfg(unix)]
 use crate::common::executable;
-use crate::fixture::{Fixture, check};
+use crate::fixture::{Fixture, check, without_first_sync};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -157,7 +157,7 @@ impl Machine {
     /// The output of a command that has to succeed.
     fn text(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
         let out = self.pinax(args)?;
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+        assert_eq!(without_first_sync(&out.stderr), "", "{args:?}");
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         Ok(String::from_utf8(out.stdout)?)
     }

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use crate::fixture::{Fixture, TOKEN, check};
+use crate::fixture::{FIRST_SYNC, Fixture, TOKEN, check, without_first_sync};
 use pinax::Mirror;
 use serde_json::{Value, json};
 
@@ -32,10 +32,11 @@ impl Cli for Fixture {
         Ok(())
     }
 
-    /// The output of a command that has to succeed.
+    /// The output of a command that has to succeed and may only have said
+    /// that it started a first sync.
     fn text(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
         let out = self.pinax(args)?;
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+        assert_eq!(without_first_sync(&out.stderr), "", "{args:?}");
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         Ok(String::from_utf8(out.stdout)?)
     }
@@ -142,7 +143,7 @@ fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        without_first_sync(&out.stderr),
         "pinax: no milestone \"M9\"\n"
     );
     Ok(())
@@ -708,7 +709,7 @@ fn what_the_store_does_not_have_exits_1() -> TestResult {
         let out = fixture.pinax(&[args, &["--repo", "o/r", "--json"]].concat())?;
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+        assert_eq!(without_first_sync(&out.stderr), message);
     }
     Ok(())
 }
@@ -1261,7 +1262,7 @@ fn list_with_an_unknown_milestone_or_parent_exits_1_and_a_wrong_time_2() -> Test
         let out = fixture.pinax(&[&["list", "--repo", "o/r"][..], args].concat())?;
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+        assert_eq!(without_first_sync(&out.stderr), message);
     }
     for args in [
         &["--updated-since", "yesterday"][..],
@@ -1464,7 +1465,7 @@ fn search_without_a_word_exits_2() -> TestResult {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        without_first_sync(&out.stderr),
         "pinax: no word to search for\n"
     );
     Ok(())
@@ -1477,7 +1478,7 @@ fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
     let out = fixture.pinax(&["search", "--fts", "\"body", "--repo", "o/r", "--json"])?;
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stdout, Vec::<u8>::new());
-    let message = String::from_utf8_lossy(&out.stderr);
+    let message = without_first_sync(&out.stderr);
     assert!(
         message.starts_with("pinax: invalid search query: "),
         "{message}"
@@ -1591,7 +1592,7 @@ fn show_and_tree_of_a_pull_request_say_so() -> TestResult {
             let out = fixture.pinax(&[command, number, "--repo", "o/r", "--json"])?;
             assert_eq!(out.status.code(), Some(1), "{command} {number}");
             assert!(out.stdout.is_empty(), "{command} {number}");
-            assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+            assert_eq!(without_first_sync(&out.stderr), message);
         }
     }
     Ok(())
@@ -2042,7 +2043,7 @@ fn assert_empty_graph(fixture: &Fixture, args: &[&str]) -> TestResult {
     assert_eq!(out.status.code(), Some(0), "{args:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        without_first_sync(&out.stderr),
         "pinax: no dependencies between open issues\n",
         "{args:?}"
     );
@@ -2210,6 +2211,45 @@ fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
 }
 
 #[test]
+fn only_a_first_sync_says_on_stderr_that_it_starts() -> TestResult {
+    let line = format!("pinax: o/r{FIRST_SYNC}\n");
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    for args in [&["list", "--json"][..], &["refresh", "--json"], &["graph"]] {
+        let fixture = Fixture::new()?;
+        let args = [args, &["--repo", "o/r"]].concat();
+
+        let first = fixture.pinax(&args)?;
+        assert_eq!(first.status.code(), Some(0), "{args:?}");
+        assert_eq!(said(&first), line, "{args:?}");
+        if args.contains(&"--json") {
+            serde_json::from_slice::<Value>(&first.stdout)?;
+        } else {
+            assert!(!String::from_utf8_lossy(&first.stdout).contains("first sync"));
+        }
+
+        // A filled copy whose daily full resync is due.
+        let long_ago = "2026-11-01T00:00:00Z";
+        let mut mirror = Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r")?;
+        let mut state = mirror.sync_state()?;
+        state.last_full_resync = Some(long_ago.to_owned());
+        mirror.write_sync_state(&state)?;
+        let daily = fixture.pinax(&["list", "--max-age", "0", "--repo", "o/r"])?;
+        assert_eq!(daily.status.code(), Some(0), "{args:?}");
+        assert_eq!(said(&daily), "", "{args:?}");
+        let resynced = mirror.sync_state()?.last_full_resync;
+        assert_ne!(resynced.as_deref(), Some(long_ago), "{args:?}");
+
+        // And every other refresh of it.
+        for again in [&["refresh"][..], &["refresh", "--full"]] {
+            let out = fixture.pinax(&[again, &["--repo", "o/r"]].concat())?;
+            assert_eq!(out.status.code(), Some(0), "{again:?}");
+            assert_eq!(said(&out), "", "{args:?} {again:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_first_refresh_that_fails_leaves_no_store() -> TestResult {
     let fixture = Fixture::new()?;
     let commands: [&[&str]; 3] = [&["list"], &["refresh"], &["graph"]];
@@ -2223,7 +2263,10 @@ fn a_first_refresh_that_fails_leaves_no_store() -> TestResult {
                 .output()?;
             let error = failure(&out);
             assert!(error.contains(reason), "{args:?} {error}");
-            assert_eq!(error.lines().count(), 1, "{error}");
+            // The line of the first sync, then the reason.
+            let (first, rest) = error.split_once('\n').unwrap_or_default();
+            assert_eq!(first, format!("pinax: o/r{FIRST_SYNC}"), "{error}");
+            assert_eq!(rest.lines().count(), 1, "{error}");
             assert!(
                 !fixture.root.join("pinax/github.com/o/r").exists(),
                 "{args:?} {reason:?} {error} {:?}",

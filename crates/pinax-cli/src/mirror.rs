@@ -677,11 +677,25 @@ pub(crate) fn copy_of(repository: &Repository) -> Result<Mirror, Failure> {
     }
 }
 
+/// Says on standard error that the refresh of a store no refresh ever filled
+/// is about to start: it reads the whole repository, with no other output.
+fn announce_first_sync(mirror: &Mirror) {
+    if matches!(mirror.is_refreshed(), Ok(false)) {
+        // The MCP server goes on when nobody reads its stderr.
+        let _ = writeln!(
+            std::io::stderr(),
+            "pinax: {}: first sync, this can take a while",
+            mirror.full_name()
+        );
+    }
+}
+
 /// Refreshes the store. A first refresh that fails leaves none behind.
 pub(crate) fn refresh(
     mut mirror: Mirror,
     options: &RefreshOptions,
 ) -> Result<(Mirror, pinax::Refresh), Failure> {
+    announce_first_sync(&mirror);
     match mirror.refresh_in(&Process, options) {
         Ok(done) => Ok((mirror, done)),
         Err(error) => {
@@ -759,6 +773,7 @@ pub(crate) fn current(
     max_age: Option<u64>,
     repo: Option<&str>,
 ) -> Result<Current, Failure> {
+    announce_first_sync(&mirror);
     let Err(error) = mirror.refresh_by_age_in(&Process, account, max_age) else {
         return Ok(Current {
             mirror,

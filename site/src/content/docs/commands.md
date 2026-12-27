@@ -226,7 +226,7 @@ A sub-issue in another repository of the same owner is looked up in the local co
 
 ## Copies
 
-A repository has a copy once a refresh of it succeeded. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
+A repository has a copy once a refresh of it succeeded. The first one reads the whole repository, so a query, `refresh` (also with `--missing`), `init` or an MCP tool that finds no finished one writes one line to stderr before it asks GitHub, `pinax: owner/name: first sync, this can take a while`; stdout and the JSON output are the same as without it. A refresh of a copy writes no such line, its daily [full resync](/refresh#full-resync) included, and [`pinax gh`](/gh-wrapper) never does. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
 
 ## Refresh and status
 
