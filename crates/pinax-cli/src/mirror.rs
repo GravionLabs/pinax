@@ -1340,17 +1340,13 @@ fn print_milestones(owner: &Owner, query: &Query) -> Result<String, Failure> {
     })
 }
 
-/// `graph`; without a dependency it says so on standard error and prints
-/// nothing. An unknown milestone or parent is an error.
-fn graph(options: GraphOptions) -> Result<String, Failure> {
-    let GraphOptions {
-        milestone,
-        parent,
-        repo,
-        account,
-        max_age,
-    } = options;
-    let mirror = current(open(repo.as_ref())?, account.account, max_age, None)?.mirror;
+/// The answer of `graph` and of the MCP tool; an unknown milestone or parent
+/// is an error.
+pub(crate) fn dependencies(
+    mirror: &Mirror,
+    milestone: Option<String>,
+    parent: Option<u64>,
+) -> Result<Answer<Graph>, Failure> {
     if let Some(title) = &milestone {
         found(mirror.milestone(title)?, || {
             format!("no milestone {title:?}")
@@ -1366,7 +1362,21 @@ fn graph(options: GraphOptions) -> Result<String, Failure> {
         parent,
         ready: ready_filter(false, None, ReadySort::Number)?,
     };
-    let graph = mirror.graph(&filter)?.result;
+    Ok(mirror.graph(&filter)?)
+}
+
+/// `graph`; without a dependency it says so on standard error and prints
+/// nothing. An unknown milestone or parent is an error.
+fn graph(options: GraphOptions) -> Result<String, Failure> {
+    let GraphOptions {
+        milestone,
+        parent,
+        repo,
+        account,
+        max_age,
+    } = options;
+    let mirror = current(open(repo.as_ref())?, account.account, max_age, None)?.mirror;
+    let graph = dependencies(&mirror, milestone, parent)?.result;
     mirror.log_query(Interface::Cli, "graph");
     if graph.edges.is_empty() {
         eprintln!("pinax: no dependencies between open issues");
