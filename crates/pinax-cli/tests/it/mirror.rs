@@ -1126,7 +1126,7 @@ fn a_query_over_an_owner_without_a_result_says_so_on_stderr() -> TestResult {
     fs::write(fixture.root.join("broken"), "r2 404\n")?;
     let out = fixture.pinax(&["blocked", "--owner", "o", "--max-age", "0"])?;
     assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.starts_with("pinax: o/r2: "), "{said}");
     assert!(
