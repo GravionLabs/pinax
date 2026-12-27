@@ -515,6 +515,8 @@ impl Mirror {
             }
             Ok((outcome, update))
         });
+        // Before the waits and the cost are read: it may ask GitHub once more.
+        let fetched = fetched.map_err(|error| client.name_move(error));
         // A record that cannot be written changes nothing else.
         let waits = client.waits();
         let answered = environment.now();

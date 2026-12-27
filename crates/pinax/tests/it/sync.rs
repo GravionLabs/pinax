@@ -160,6 +160,11 @@ struct Data {
     poll_intervals: BTreeMap<&'static str, u64>,
     /// Replaces the `Link` header of the list with this route.
     next_link: Option<(&'static str, String)>,
+    /// The server the lists redirect to with `301`, as after a rename.
+    moved_to: Option<String>,
+    /// What GraphQL names the repository when asked for its name alone; `None`
+    /// when it does not know the old one.
+    new_name: Option<&'static str>,
     /// The lists that answer `500`, by their route.
     broken: Vec<&'static str>,
     /// Holds back some of the answers.
@@ -511,6 +516,10 @@ fn route(
     let (status, answer) = if let Some(refused) = refusal(data, path, body) {
         extra = refused.0;
         (refused.1, refused.2)
+    } else if method == "POST" && body.contains("{ nameWithOwner }") {
+        let repository = data.new_name.map(|name| json!({ "nameWithOwner": name }));
+        let answer = json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } });
+        (200, answer.to_string())
     } else if method == "POST" {
         (200, graphql(data, access, body.as_bytes()).to_string())
     } else if !access {
@@ -520,6 +529,9 @@ fn route(
             Some(answer) => (200, answer.to_string()),
             None => (404, json!({ "message": "Not Found" }).to_string()),
         }
+    } else if let (Some(_), Some(target)) = (list, &data.moved_to) {
+        extra = format!("Location: {target}/repositories/1/moved\r\n");
+        (301, json!({ "message": "Moved Permanently" }).to_string())
     } else if list.is_some_and(|list| data.broken.contains(&list)) {
         (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
@@ -5701,4 +5713,51 @@ fn a_pause_that_cannot_be_recorded_does_not_change_the_error() -> TestResult {
     fixture.environment.wait(31);
     fail_once(&fixture, 502)?;
     paused_for(&fixture, 30)
+}
+
+#[test]
+fn a_moved_repository_fails_the_refresh_and_names_the_new_one() -> TestResult {
+    // GraphQL may answer with the new name, with none or with the old one.
+    for (new_name, hint) in [
+        (Some("new-owner/new-repo"), " to new-owner/new-repo"),
+        (None, ""),
+        (Some("O/R"), ""),
+    ] {
+        for full in [false, true] {
+            let fixture = Fixture::synced()?;
+            let target = FakeGitHub::start("secret-token")?;
+            {
+                let mut data = fixture.server.data();
+                data.moved_to = Some(target.url.clone());
+                data.new_name = new_name;
+            }
+            let before = fixture.mirror()?.sync_state()?;
+            fixture.environment.wait(31);
+            let options = RefreshOptions {
+                full,
+                ..RefreshOptions::default()
+            };
+
+            let error = fixture
+                .mirror()?
+                .refresh_in(&fixture.environment, &options)
+                .err()
+                .ok_or("the refresh succeeded")?;
+
+            assert!(!error.is_outage(), "{error}");
+            let reason = error.to_string();
+            let said = format!("answered 301 the repository was renamed or transferred{hint}");
+            assert!(reason.ends_with(&said), "{reason}");
+            let status = fixture.mirror()?.status()?;
+            // The record leaves out the parameters of the URL.
+            let recorded = status.last_failure_reason.ok_or("no reason")?;
+            assert!(recorded.ends_with(&said), "{recorded}");
+            assert_eq!(fixture.mirror()?.sync_state()?, before);
+            let requests = fixture.server.take_requests();
+            let asked = requests.iter().filter(|request| request.method == "POST");
+            assert_eq!(asked.count(), 1, "{requests:?}");
+            assert!(target.take_requests().is_empty());
+        }
+    }
+    Ok(())
 }

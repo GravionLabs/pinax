@@ -43,7 +43,19 @@ pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
 
 The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so a later query tries again: after a rate-limit answer once [the wait](#after-a-rate-limit-answer) is over, after a failed connection or a server error once [the pause](#after-a-failed-connection) is. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
 
-Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, [a renamed or transferred repository](#a-renamed-or-transferred-repository), a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+
+## A renamed or transferred repository
+
+GitHub answers the REST requests for the old name of a repository that was renamed or transferred with a redirect (HTTP 301). pinax does not follow it, so that the token goes to the API of its host only. The refresh fails, and so does a query that needs it:
+
+```text
+<url> answered 301 the repository was renamed or transferred to <new owner>/<new repo>
+```
+
+Query the repository under its new name, for example with `--repo <new owner>/<new repo>`; in a clone, point the remote at it with `git remote set-url origin <URL>`. The copy under the new name is read in full by its first refresh. The copy under the old name stays as it is, and [`pinax status`](/commands#refresh-and-status) shows the reason for it.
+
+The new name is asked of GraphQL, which follows a rename, with one query of the host's own API. When it gives none, the message ends after `transferred`.
 
 ## After a failed connection
 
