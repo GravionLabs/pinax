@@ -117,6 +117,13 @@ enum Verb {
         #[command(flatten)]
         query: Query,
     },
+    /// One pull request with the issues it closes
+    Pr {
+        /// The number of the pull request
+        nr: u64,
+        #[command(flatten)]
+        query: Query,
+    },
     /// Pull requests, the most recently updated first
     Prs {
         #[arg(long, value_enum, default_value_t)]
@@ -943,18 +950,71 @@ pub(crate) fn prs(
     Ok(mirror.pull_requests(&filter)?)
 }
 
+/// `pr`: one pull request with all its fields.
+fn pr_command(query: &Query, nr: u64) -> Result<String, Failure> {
+    let answer = asked(query, "pr", |mirror| {
+        found_pull_request(mirror, nr, mirror.pull_request(nr)?)
+    })?;
+    render(query.target.json, &answer, || {
+        pull_request_detail(&answer.result)
+    })
+}
+
+/// The state of a pull request in a text; an open draft is `draft`.
+fn pull_request_state(pull_request: &PullRequest) -> &'static str {
+    match pull_request.state {
+        PullRequestState::Open if pull_request.is_draft => "draft",
+        PullRequestState::Open => "open",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Merged => "merged",
+    }
+}
+
+fn pull_request_detail(pull_request: &PullRequest) -> String {
+    let or_none = |value: Option<&str>| value.unwrap_or("-").to_owned();
+    let list = |values: Vec<String>| {
+        if values.is_empty() {
+            "-".to_owned()
+        } else {
+            values.join(", ")
+        }
+    };
+    let labels = pull_request.labels.iter().map(|label| label.name.clone());
+    let closes = pull_request
+        .closes
+        .iter()
+        .map(|link| format!("{}#{}", link.repo, link.number));
+    let mut text = String::new();
+    for row in [
+        format!("#{}  {}", pull_request.number, pull_request.title),
+        format!("state: {}", pull_request_state(pull_request)),
+        format!("head: {}", pull_request.head_ref_name),
+        format!("base: {}", pull_request.base_ref_name),
+        format!("author: {}", or_none(pull_request.author.as_deref())),
+        format!("labels: {}", list(labels.collect())),
+        format!(
+            "review decision: {}",
+            or_none(pull_request.review_decision.as_deref())
+        ),
+        format!("url: {}", pull_request.url),
+        format!("created: {}", pull_request.created_at),
+        format!("updated: {}", pull_request.updated_at),
+        format!("closed: {}", or_none(pull_request.closed_at.as_deref())),
+        format!("merged: {}", or_none(pull_request.merged_at.as_deref())),
+        format!("closes: {}", list(closes.collect())),
+    ] {
+        line(&mut text, &row);
+    }
+    text
+}
+
 /// `prs`: one line per pull request.
 fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<String, Failure> {
     let answer = asked(query, "prs", |mirror| prs(mirror, state, limit))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for pull_request in &answer.result {
-            let name = match pull_request.state {
-                PullRequestState::Open if pull_request.is_draft => "draft",
-                PullRequestState::Open => "open",
-                PullRequestState::Closed => "closed",
-                PullRequestState::Merged => "merged",
-            };
+            let name = pull_request_state(pull_request);
             line(
                 &mut text,
                 &format!(
@@ -1506,6 +1566,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             limit,
             query,
         } => search_command(&query, &terms, fts, state, limit),
+        Verb::Pr { nr, query } => pr_command(&query, nr),
         Verb::Prs {
             state,
             limit,
@@ -1684,6 +1745,21 @@ pub(crate) fn found_issue<T>(
         )));
     }
     found(answer, || format!("no issue #{nr}"))
+}
+
+/// [`found`] for `pr` of `nr`: the number of an issue of the copy is named as
+/// one, with the command that shows it.
+pub(crate) fn found_pull_request(
+    mirror: &Mirror,
+    nr: u64,
+    answer: Answer<Option<PullRequest>>,
+) -> Result<Answer<PullRequest>, Failure> {
+    if answer.result.is_none() && mirror.show(nr)?.result.is_some() {
+        return Err(Failure::Error(format!(
+            "#{nr} is an issue, not a pull request: see `pinax show {nr}`"
+        )));
+    }
+    found(answer, || format!("no pull request #{nr}"))
 }
 
 pub(crate) fn render(

@@ -15,6 +15,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax graph`](#graph) | Which open issue blocks which, as a Mermaid flowchart |
 | [`pinax milestone [<title>]`](#milestone) | One milestone with its issues, or all milestones |
 | [`pinax search <terms>...`](#search) | Issues whose title, body or comments match, the best first |
+| [`pinax pr <nr>`](#pr) | One pull request with the issues it closes |
 | [`pinax prs`](#prs) | Pull requests, the most recently updated first |
 | [`pinax refresh`](#refresh-and-status) | Bring the copy up to date now |
 | [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
@@ -48,7 +49,7 @@ description: Every command and option of pinax, its output and its exit codes.
 
 ## Queries
 
-The queries are `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. When GitHub cannot be reached or the quota is spent, it answers from the copy, marked as [`stale`](/refresh#when-github-cannot-be-reached); when the refresh fails for another reason, it answers nothing and exits 1.
+The queries are `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search`, `pr` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. When GitHub cannot be reached or the quota is spent, it answers from the copy, marked as [`stale`](/refresh#when-github-cannot-be-reached); when the refresh fails for another reason, it answers nothing and exits 1.
 
 In the text output, control characters in text from GitHub are replaced by spaces.
 
@@ -190,6 +191,18 @@ pinax search --fts '"release PR" NOT draft' --state all
 - With `--fts` the terms are joined with spaces and passed on in FTS5 query syntax: words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Quote the query for the shell. A query that is no valid FTS5 syntax exits 2 with the reason.
 - Pull requests and the syntax of GitHub search are not supported.
 
+### pr
+
+One pull request of the repository: number, title, state (`draft`, `open`, `closed` without a merge, or `merged`), head and base branch, author, labels, review decision, URL, the times it was created, updated, closed and merged, and the issues it closes. A `-` stands for what it does not have.
+
+```sh
+pinax pr 34 --json
+```
+
+- In JSON, `result` is the pull request as an item of [`prs`](#prs) has it: `state` is `open` for a draft, and `is_draft` says so.
+- A number the copy has no pull request for exits 1 with a message that names it, also the number of an issue, which names `pinax show <nr>`.
+- Comments, reviews, checks and files are not mirrored.
+
 ### prs
 
 The pull requests of the repository, the most recently updated first; of two updated at the same time, the higher number first.
@@ -322,6 +335,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `milestone <title>` | [`milestone`](https://github.com/GravionLabs/pinax/blob/main/schema/milestone.schema.json) | `{"as_of", "result": {"title", "number", "description", "state", "due_on", "html_url", "open_issues", "closed_issues", "issues"}}` |
 | `milestone` | [`milestones`](https://github.com/GravionLabs/pinax/blob/main/schema/milestones.schema.json) | `{"as_of", "result": [milestone without issues, …]}` |
 | `search` | [`search`](https://github.com/GravionLabs/pinax/blob/main/schema/search.schema.json) | `{"as_of", "result": [{"number", "title", "state", "labels", "snippet"}, …]}` |
+| `pr` | [`pr`](https://github.com/GravionLabs/pinax/blob/main/schema/pr.schema.json) | `{"as_of", "result": {"number", "title", "state", "is_draft", "head_ref_name", "closes", …}}` |
 | `prs` | [`prs`](https://github.com/GravionLabs/pinax/blob/main/schema/prs.schema.json) | `{"as_of", "result": [{"number", "title", "state", "is_draft", "head_ref_name", "closes", …}, …]}` |
 | `refresh` | [`refresh`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh.schema.json) | `{"outcome", "rest_calls", "graphql_points"}` |
 | `refresh --missing` | [`refresh-missing`](https://github.com/GravionLabs/pinax/blob/main/schema/refresh-missing.schema.json) | `{"created": [{"repo", "calls", "rest_calls", "graphql_points"}, …], "skipped": [{"repo", "calls"}, …], "failed": [{"repo", "calls", "error"}, …]}` |
@@ -342,7 +356,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | Code | Meaning |
 | --- | --- |
 | 0 | ok; also a query answered from the copy because GitHub [cannot be reached](/refresh#when-github-cannot-be-reached), see `stale`. |
-| 1 | Error, with a message on stderr (`refresh --missing --json` names it in `failed`); also an unknown issue or milestone, an unknown or unset key, an invalid value and an unknown account. |
+| 1 | Error, with a message on stderr (`refresh --missing --json` names it in `failed`); also an unknown issue, pull request or milestone, an unknown or unset key, an invalid value and an unknown account. |
 | 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

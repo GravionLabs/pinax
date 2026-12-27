@@ -22,6 +22,7 @@ const HELP: &[&str] = &[
     "graph",
     "milestone",
     "search",
+    "pr",
     "prs",
     "refresh",
     "status",

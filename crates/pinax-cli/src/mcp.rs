@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository,
-    blocked_of_owner, copy_of, current, found, found_issue, issues, milestone_of_owner,
-    milestones_of_owner, open, prs, ready_filter, ready_of_owner, refresh, search, status_across,
-    status_of,
+    blocked_of_owner, copy_of, current, found, found_issue, found_pull_request, issues,
+    milestone_of_owner, milestones_of_owner, open, prs, ready_filter, ready_of_owner, refresh,
+    search, status_across, status_of,
 };
 use crate::since;
 
@@ -45,7 +45,7 @@ struct Tool {
     across: Option<&'static str>,
 }
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
@@ -158,6 +158,15 @@ const TOOLS: [Tool; 10] = [
                       first; state is open unless named; replaces `gh pr list`",
         arguments: &[("state", "string", false), ("limit", "integer", false)],
         schema: include_str!("../../../schema/prs.schema.json"),
+        other: None,
+        across: None,
+    },
+    Tool {
+        name: "pr",
+        description: "One pull request with the issues it closes; replaces `gh pr view`, \
+                      but without comments, reviews, checks and files",
+        arguments: &[("nr", "integer", true)],
+        schema: include_str!("../../../schema/pr.schema.json"),
         other: None,
         across: None,
     },
@@ -376,6 +385,11 @@ impl Server {
                 }),
             "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
                 self.asked(name, repo, |mirror| value(&prs(mirror, state, limit)?))
+            }),
+            "pr" => arguments_of(arguments).and_then(|Number { nr }| {
+                self.asked(name, repo, |mirror| {
+                    value(&found_pull_request(mirror, nr, mirror.pull_request(nr)?)?)
+                })
             }),
             "search" => arguments_of(arguments).and_then(|asked| self.search(repo, &asked)),
             "ready" => arguments_of(arguments).and_then(

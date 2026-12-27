@@ -13,6 +13,7 @@ Commands:
   graph           Which open issue blocks which, as a Mermaid flowchart
   milestone       One milestone with its issues, or all milestones without a title
   search          Issues whose title, body or comments match the words, the best first
+  pr              One pull request with the issues it closes
   prs             Pull requests, the most recently updated first
   refresh         Bring the copy up to date now
   status          Store path, age, last full resync, last quota cost and rate-limit wait
@@ -153,6 +154,21 @@ Options:
       --fts                       Read the terms as FTS5 query syntax: "phrases", OR, NOT, prefixes word*
       --state <STATE>             [default: open] [possible values: open, closed, all]
       --limit <N>                 At most this many, the best [default: 20]
+      --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
+      --json                      Print one JSON object
+      --account <NAME>            The `gh` account to use
+      --max-age <S>               Refresh first when the copy is older, in seconds [default: `max-age` of the configuration file, else 30]
+  -h, --help                      Print help
+
+$ pinax pr --help
+One pull request with the issues it closes
+
+Usage: pinax pr [OPTIONS] <NR>
+
+Arguments:
+  <NR>  The number of the pull request
+
+Options:
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use

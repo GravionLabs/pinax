@@ -177,7 +177,8 @@ fn added_pull_requests(root: &Path) -> serde_json::Map<String, Value> {
 /// issue 2 and 4 of another repository, 12 is merged and closes issue 3, 13 was
 /// closed without a merge and closes issue 4. The higher the number, the older
 /// the update. With the file `no-closes` in the fixture root none of them closes
-/// an issue. Those of [`added_pull_requests`] follow.
+/// an issue. Those of [`added_pull_requests`] follow. Only 12 has a review
+/// decision: it is approved.
 fn pull_requests(root: &Path) -> Value {
     let node = |number: u64, state: &str, draft: bool, closes: Value, updated: &str| {
         json!({
@@ -188,7 +189,7 @@ fn pull_requests(root: &Path) -> Value {
             "isDraft": draft,
             "headRefName": format!("feat/{number}-x"),
             "baseRefName": "main",
-            "reviewDecision": null,
+            "reviewDecision": (number == 12).then_some("APPROVED"),
             "url": format!("https://github.com/o/r/pull/{number}"),
             "createdAt": TIME,
             "updatedAt": updated,
