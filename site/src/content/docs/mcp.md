@@ -59,15 +59,16 @@ Started outside a clone and without `--repo`, the server has no repository of it
 
 ## Tools
 
-Besides these arguments each tool takes [`repo`](#repositories). Its description in `tools/list` names the `gh` command it replaces.
+Besides these arguments each tool takes [`repo`](#repositories). Each argument has a `description` in its `inputSchema`, and the tool's description in `tools/list` names the `gh` command it replaces.
 
 | Tool | Arguments | Answer |
 | --- | --- | --- |
-| `list` | `state` (`open`, `closed` or `all`; default `open`), `limit`, `labels` (array), `milestone`, `assignee`, `parent`, `updated_since`, `owner` (all optional; `parent` not with `owner`) | as the command with `--json` and the same options; `labels` is `--label` once per name |
+| `list` | `state` (`open`, `closed` or `all`; default `open`), `status`, `limit`, `labels` (array), `milestone`, `assignee`, `parent`, `updated_since`, `owner` (all optional; `parent` not with `owner`) | as the command with `--json` and the same options; `labels` is `--label` once per name |
 | `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional), `sort` (`number` or `unblocks`, optional) | as the command with `--json` and the same options |
 | `blocked` | `owner` (optional) | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
 | `milestone` | `title` (optional), `state` (`open`, `closed` or `all`; default `all`), `owner` (optional) | as the command with `--json` and the same options; all milestones by title without `title`; `state` with `title` fails |
+| `graph` | `milestone`, `parent` (both optional) | [`graph`](https://github.com/GravionLabs/pinax/blob/main/schema/graph.schema.json): the dependencies that [`pinax graph`](/commands#graph) draws, as `{"as_of", "result": {"nodes", "edges"}}`, not as Mermaid text |
 | `search` | `query` (plain words), `fts` (boolean, default `false`: `query` is FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20), `owner` (optional) | as `pinax search <query>` with `--json` and the same options |
 | `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional), `owner` (optional) | as `pinax prs` with `--json` and the same options |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
@@ -75,4 +76,4 @@ Besides these arguments each tool takes [`repo`](#repositories). Its description
 
 With `owner` (a name on the [host of the server](#repositories)), `list`, `ready`, `blocked`, `milestone`, `search` and `prs` answer over every mirrored repository of the owner [as `--owner` does](/commands#across-repositories): `repo` per item and `failed`. `list` refuses `parent` together with `owner`. `status` with `owner` answers over every copy of the owner as [`status --owner`](/commands#refresh-and-status) does: `{"owner", "copies", "failed"}`, without a request to GitHub, and an owner without a copy is an empty list, not an error.
 
-The [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. When GitHub [cannot be reached](/refresh#when-github-cannot-be-reached) or the quota is spent, they answer from the copy with `"stale": true`, which is no error; `refresh` fails then. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.
+Apart from `graph`, the [JSON shapes](/commands#json-output) are those of the command line. The queries refresh first when the copy is older than [`max-age`](/configuration#configuration-file), else 30 seconds. When GitHub [cannot be reached](/refresh#when-github-cannot-be-reached) or the quota is spent, they answer from the copy with `"stale": true`, which is no error; `refresh` fails then. A tool that fails says why in its result, marked as an error. No tool writes to GitHub.
