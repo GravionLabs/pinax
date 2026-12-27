@@ -1584,12 +1584,9 @@ fn pr_prints_every_field_of_the_pull_request() -> TestResult {
             .collect();
         let closes = items("closes")
             .iter()
-            .map(|link| {
-                format!(
-                    "{}#{}",
-                    link["repo"].as_str().unwrap_or_default(),
-                    link["number"]
-                )
+            .map(|link| match link["repo"].as_str().unwrap_or_default() {
+                "r" => format!("#{}", link["number"]),
+                other => format!("o/{other}#{}", link["number"]),
             })
             .collect();
         let expected = format!(

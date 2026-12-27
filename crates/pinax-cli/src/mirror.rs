@@ -987,11 +987,13 @@ pub(crate) fn prs(
 
 /// `pr`: one pull request with all its fields.
 fn pr_command(query: &Query, nr: u64) -> Result<String, Failure> {
+    let mut own = String::new();
     let answer = asked(query, "pr", |mirror| {
+        own = mirror.full_name();
         found_pull_request(mirror, nr, mirror.pull_request(nr)?)
     })?;
     render(query.target.json, &answer, || {
-        pull_request_detail(&answer.result)
+        pull_request_detail(&own, &answer.result)
     })
 }
 
@@ -1005,7 +1007,8 @@ fn pull_request_state(pull_request: &PullRequest) -> &'static str {
     }
 }
 
-fn pull_request_detail(pull_request: &PullRequest) -> String {
+/// The text of `pr`; `own` is the `owner/repo` of the pull request.
+fn pull_request_detail(own: &str, pull_request: &PullRequest) -> String {
     let or_none = |value: Option<&str>| value.unwrap_or("-").to_owned();
     let list = |values: Vec<String>| {
         if values.is_empty() {
@@ -1015,10 +1018,7 @@ fn pull_request_detail(pull_request: &PullRequest) -> String {
         }
     };
     let labels = pull_request.labels.iter().map(|label| label.name.clone());
-    let closes = pull_request
-        .closes
-        .iter()
-        .map(|link| format!("{}#{}", link.repo, link.number));
+    let closes = pull_request.closes.iter().map(|link| linked(own, link));
     let mut text = String::new();
     for row in [
         format!("#{}  {}", pull_request.number, pull_request.title),
