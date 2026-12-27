@@ -12,7 +12,7 @@ Commands:
   tree            An issue and its sub-issues
   graph           Which open issue blocks which, as a Mermaid flowchart
   milestone       One milestone with its issues, or all milestones without a title
-  search          Issues whose title, body or comments match the words, the best first
+  search          Issues whose title, body or comments match the words, the best first; with --owner the most recently updated first
   prs             Pull requests, the most recently updated first
   refresh         Bring the copy up to date now
   status          Store path, age, last full resync, last quota cost and rate-limit wait
@@ -45,6 +45,7 @@ Options:
       --assignee <LOGIN>          Only issues assigned to this login, in any case
       --parent <NR>               Only the direct sub-issues of this issue
       --updated-since <TIME>      Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use
@@ -60,7 +61,7 @@ Options:
       --labeled-ready             Only issues with the label `ready`
       --milestone <TITLE>         Only issues of this milestone, found as by `milestone`
       --sort <SORT>               The order: by number, or what most open issues wait for first [default: number] [possible values: number, unblocks]
-      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use
@@ -75,7 +76,7 @@ Open issues with an open or unknown blocker
 Usage: pinax blocked [OPTIONS]
 
 Options:
-      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use
@@ -135,7 +136,7 @@ Arguments:
 
 Options:
       --state <STATE>             Which milestones the list without a title holds, by their state [default: all] [possible values: open, closed, all]
-      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each issue carries its `repo`
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use
@@ -143,7 +144,7 @@ Options:
   -h, --help                      Print help
 
 $ pinax search --help
-Issues whose title, body or comments match the words, the best first
+Issues whose title, body or comments match the words, the best first; with --owner the most recently updated first
 
 Usage: pinax search [OPTIONS] <TERMS>...
 
@@ -153,7 +154,8 @@ Arguments:
 Options:
       --fts                       Read the terms as FTS5 query syntax: "phrases", OR, NOT, prefixes word*
       --state <STATE>             [default: open] [possible values: open, closed, all]
-      --limit <N>                 At most this many, the best [default: 20]
+      --limit <N>                 At most this many, the best; with --owner the most recently updated of the best of each repository [default: 20]
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use
@@ -168,6 +170,7 @@ Usage: pinax prs [OPTIONS]
 Options:
       --state <STATE>             [default: open] [possible values: open, closed, merged, all]
       --limit <N>                 At most this many, the most recently updated [default: all]
+      --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --account <NAME>            The `gh` account to use

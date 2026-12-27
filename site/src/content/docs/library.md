@@ -77,7 +77,7 @@ The queries answer from the copy alone: unlike the CLI, they do not refresh firs
 
 ## The copies of an owner
 
-`ready_across`, `blocked_across`, `milestone_across` and `milestones_across` answer `ready`, `blocked`, one milestone and all milestones over several copies, as the `--owner` option of the CLI does. They take the mirrors, usually those of `Mirror::all_of`, and like the other queries they refresh none: refresh each first, as you need it.
+`ready_across`, `blocked_across`, `milestone_across`, `milestones_across`, `issues_across`, `search_across` and `pull_requests_across` answer `ready`, `blocked`, one milestone, all milestones, `list`, `search` and `prs` over several copies, as the `--owner` option of the CLI does. They take the mirrors, usually those of `Mirror::all_of`, and like the other queries they refresh none: refresh each first, as you need it.
 
 ```rust
 use pinax::{Mirror, ReadyFilter, ready_across};
@@ -104,10 +104,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Each returns an `Across`:
 
-- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number, those of `milestones_across` then by title as `milestones`; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it.
+- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number, those of `milestones_across` then by title as `milestones`; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it. `issues_across`, `pull_requests_across` and `search_across` order their items by update time over all copies, the most recently updated first, then the higher number, and the limit of the filter counts over all. `search_across_unmarked` is `search_across` without the `**` around the matched words of a snippet. `search_across` takes the best hits of each copy up to the limit first, since the ranks of two indexes do not compare, and returns `Error::InvalidQuery` for a query that is not valid FTS5 syntax. Leave `IssuesFilter::parent` `None` for `issues_across`: a number names an issue of one repository.
 - `as_of`: that of the oldest copy in `answered`.
 - `failed`: the copies that could not be read, each a `Failed` with `repo` and `error`. The others still answer.
-- `answered`: the repositories whose answer is in `result`. With a milestone, `ready_across` leaves out the copies without it.
+- `answered`: the repositories whose answer is in `result`. With a milestone, `ready_across` and `issues_across` leave out the copies without it.
 
 A store that was never refreshed is no copy and is left out. A refresh that fails is not part of the answer: `failed` holds only what could not answer. `Mirror::all_of` fails as a whole for a store that cannot be opened; `Mirror::each_of` opens each on its own.
 
