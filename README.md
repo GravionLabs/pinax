@@ -22,7 +22,13 @@ With [Homebrew](https://brew.sh), on macOS and Linux:
 brew install gravionlabs/tap/pinax
 ```
 
-Or download an archive from the [latest release](https://github.com/GravionLabs/pinax/releases/latest), or build from source:
+Or download an archive from the [latest release](https://github.com/GravionLabs/pinax/releases/latest), let [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) do that:
+
+```sh
+cargo binstall --git https://github.com/GravionLabs/pinax pinax-cli
+```
+
+Or build from source:
 
 ```sh
 cargo install --git https://github.com/GravionLabs/pinax --locked pinax-cli

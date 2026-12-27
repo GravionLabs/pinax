@@ -63,7 +63,8 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// "assignees": ["<login>"], "updatedAt": "<time>", "blockedBy": [<n>],
 /// "subIssues": [<n>]}}`, has other titles, labels, assignees, times of the
 /// last change, blockers and sub-issues. A link is a number in `r`, or
-/// `"<repo>#<n>"` in another repository of `o`.
+/// `"<repo>#<n>"` in another repository of `o`, or `"<owner>/<repo>#<n>"` in
+/// one of another owner.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -119,7 +120,8 @@ fn link(link: &Value) -> Value {
             || ("r", link.clone()),
             |(name, number)| (name, json!(number.parse::<u64>().ok())),
         );
-    json!({ "number": number, "repository": { "name": name, "owner": { "login": "o" } } })
+    let (owner, name) = name.split_once('/').unwrap_or(("o", name));
+    json!({ "number": number, "repository": { "name": name, "owner": { "login": owner } } })
 }
 
 fn original_issues() -> Value {
@@ -449,7 +451,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
             "errors": errors,
         })
     } else if let Some(number) = request
-        .strip_prefix("GET /repos/o/")
+        .strip_prefix("GET /repos/")
         .and_then(|path| path.split_once("/issues/"))
         .and_then(|(_, number)| number.parse::<u64>().ok())
     {
@@ -465,7 +467,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
     } else if request.contains("/issues/comments") {
         // Newest first, as GitHub answers.
         json!([comment(root, 12, 2), comment(root, 11, 1)])
-    } else if request.contains("/milestones?") {
+    } else if request.contains("/milestones?") && !root.join("no-milestones").exists() {
         milestones(root)
     } else {
         json!([])
@@ -604,4 +606,16 @@ pub fn unordered_milestones(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
     ]);
     fs::write(fixture.root.join("milestones.json"), all.to_string())?;
     Ok(())
+}
+
+/// What follows the repository in the line of a first sync.
+pub(crate) const FIRST_SYNC: &str = ": first sync, this can take a while";
+
+/// The standard error of a command without the lines of a first sync, for the
+/// tests of what else it says.
+pub(crate) fn without_first_sync(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_end().ends_with(FIRST_SYNC))
+        .collect()
 }

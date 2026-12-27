@@ -66,7 +66,7 @@ During the pause:
 - a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr says until when no attempt is made (`outage: no attempt before <time>`), also for a repository that did not fail itself,
 - a first query without a copy fails and names the time,
 - the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
-- `pinax refresh` (also `--full` and `--missing`), [`pinax init`](/commands) and the MCP tool `refresh` ignore the pause and ask GitHub.
+- `pinax refresh` (also `--full`, `--missing` and `--owner`), [`pinax init`](/commands) and the MCP tool `refresh` ignore the pause and ask GitHub.
 
 No other failure starts a pause: no token, HTTP 401 or 404, a missing permission, or a [rate-limit answer](#after-a-rate-limit-answer), which names its own time. The pause is per host, whatever the token; another host is not held back. Where the record is: [Where the data is](/configuration#where-the-data-is).
 
@@ -83,7 +83,7 @@ The time is that of `retry-after`, else that of `x-ratelimit-reset` when `x-rate
 Until then:
 
 - a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr names the time,
-- `pinax refresh` (also `--full` and `--missing`) and a first query without a copy fail and name the time,
+- `pinax refresh` (also `--full`, `--missing` and `--owner`) and a first query without a copy fail and name the time,
 - the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
 - [`pinax status`](/commands#refresh-and-status) shows the time.
 

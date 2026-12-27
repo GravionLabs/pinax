@@ -9,6 +9,8 @@ The CLI is a thin shell over the library `pinax`, which other tools embed.
 cargo add pinax --git https://github.com/GravionLabs/pinax
 ```
 
+pinax needs Rust 1.100.1 or newer. Cargo refuses to build it with an older compiler and names that version.
+
 ## What pinax is and is not
 
 pinax is a read copy of the issues of GitHub repositories, with a [`gh` wrapper](/gh-wrapper), for one machine. It is no service: nothing runs while nobody asks. It is no dispatcher: it hands out no work and starts no agent.
@@ -196,7 +198,7 @@ Comments, reviews, checks and files are not mirrored. See [Pull requests](/refre
 
 ## Search the text
 
-`Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
+`Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`; `Mirror::search_unmarked` gives the same hits with a snippet without a mark. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
 
 `query_of_words(words)` turns plain words into such a query, as `pinax search` does: each term between white space is searched as it stands, all must occur, and a term without a letter or digit is left out. It returns `None` when no term is left.
 

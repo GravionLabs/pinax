@@ -1397,6 +1397,23 @@ fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
     let errors = fs::read_to_string(sandbox.root.join("state/gh-calls/errors.log"))?;
     assert_eq!(errors.lines().count(), 5, "{errors}");
     assert!(errors.contains("github.com/o/r"), "{errors}");
+    // The report reads what the wrapper wrote; a call may end after midnight.
+    let mut writes = 0;
+    let mut repositories = Vec::new();
+    let days: std::collections::BTreeSet<&str> =
+        errors.lines().filter_map(|line| line.get(..10)).collect();
+    for day in days {
+        let output = sandbox
+            .command(PINAX)
+            .args(["report", "--json", "--day", day])
+            .output()?;
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        writes += report["not_marked"]["writes"].as_u64().ok_or("writes")?;
+        let groups = report["not_marked"]["groups"].as_array().ok_or("groups")?;
+        repositories.extend(groups.iter().map(|group| group["repo"].clone()));
+    }
+    assert_eq!(writes, 5);
+    assert!(repositories.contains(&"github.com/o/r".into()), "{errors}");
     Ok(())
 }
 
@@ -1727,11 +1744,11 @@ mod issue_view {
             ),
             (
                 &["pr", "view", "99", "--json", "title", "-R", "o/r"],
-                "missing",
+                "missing:number",
             ),
             (
                 &["pr", "view", "feat/99-x", "--json", "title", "-R", "o/r"],
-                "missing",
+                "missing:branch",
             ),
             (
                 &["issue", "list", "--json", "author", "-R", "o/r"],
@@ -1758,6 +1775,44 @@ mod issue_view {
         fs::write(mirrored.fixture.root.join("broken"), "r 404\n")?;
         let list = ["issue", "list", "--json", "title", "-R", "o/r"];
         mirrored.passes_for(&list, &[], "refresh:o/r")
+    }
+
+    #[test]
+    fn a_pr_view_the_copy_lacks_logs_the_kind_of_its_selector_only() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        mirrored.run_git(&["init", "-q", "-b", "feat/424242-x"])?;
+        let repo = [("GH_REPO", "o/r")];
+        for (args, reason) in [
+            (
+                &["pr", "view", "424242", "--json", "title"][..],
+                "missing:number",
+            ),
+            (
+                &["pr", "view", "#424242", "--json", "title"],
+                "missing:number",
+            ),
+            (
+                &["pr", "view", "feat/424242-x", "--json", "title"],
+                "missing:branch",
+            ),
+            (&["pr", "view", "--json", "title"], "missing:current"),
+            (&["issue", "view", "424242", "--json", "title"], "missing"),
+        ] {
+            mirrored.passes_for(args, &repo, reason)?;
+        }
+        assert!(!mirrored.log().contains("424242"), "{}", mirrored.log());
+
+        let report = mirrored.report()?;
+        assert_eq!(
+            report["not_mirrored"]["reasons"],
+            serde_json::json!([
+                {"reason": "missing:number", "calls": 2},
+                {"reason": "missing", "calls": 1},
+                {"reason": "missing:branch", "calls": 1},
+                {"reason": "missing:current", "calls": 1}
+            ])
+        );
+        Ok(())
     }
 
     #[test]

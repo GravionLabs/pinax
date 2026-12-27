@@ -511,7 +511,7 @@ impl Server {
             limit,
         } = arguments;
         self.asked("search", repo, |mirror| {
-            value(&search(mirror, query, fts, state, limit)?)
+            value(&search(mirror, query, fts, state, limit, true)?)
         })
     }
 
