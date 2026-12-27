@@ -581,3 +581,15 @@ pub fn check(value: &Value, schema: &Value) -> Result<(), Box<dyn Error>> {
     validate(value, schema, schema, "$")?;
     Ok(())
 }
+
+/// What follows the repository in the line of a first sync.
+pub(crate) const FIRST_SYNC: &str = ": first sync, this can take a while";
+
+/// The standard error of a command without the lines of a first sync, for the
+/// tests of what else it says.
+pub(crate) fn without_first_sync(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_end().ends_with(FIRST_SYNC))
+        .collect()
+}

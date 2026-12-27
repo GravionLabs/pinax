@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use crate::common::isolate;
 use pinax::Mirror;
 
-use crate::fixture::{Fixture, check};
+use crate::fixture::{FIRST_SYNC, Fixture, check, without_first_sync};
 use serde_json::{Value, json};
 
 /// The general help and the help of each command, as `tests/help.txt` keeps
@@ -294,7 +294,10 @@ fn missing_creates_those_with_5_calls_the_most_asked_first() -> TestResult {
     let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
 
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("pinax: o/c{FIRST_SYNC}\npinax: o/a{FIRST_SYNC}\n")
+    );
     assert_eq!(named(&out), ["o/c", "o/a"]);
     let text = String::from_utf8(out.stdout)?;
     assert!(
@@ -357,7 +360,7 @@ fn missing_names_a_failed_repository_leaves_no_store_and_goes_on() -> TestResult
     let out = run(&fixture, &["refresh", "--missing", "--day", DAY])?;
 
     assert_eq!(out.status.code(), Some(1));
-    let error = String::from_utf8_lossy(&out.stderr);
+    let error = without_first_sync(&out.stderr);
     assert!(
         error.starts_with("pinax: o/gone: 7 calls, failed: "),
         "{error}"
@@ -448,7 +451,7 @@ fn missing_as_json_follows_its_schema() -> TestResult {
     let out = run(&fixture, &["refresh", "--missing", "--day", DAY, "--json"])?;
 
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(without_first_sync(&out.stderr), "");
     let answer: Value = serde_json::from_slice(&out.stdout)?;
     let schema: Value = serde_json::from_str(include_str!(
         "../../../../schema/refresh-missing.schema.json"
