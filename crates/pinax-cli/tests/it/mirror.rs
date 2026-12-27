@@ -67,7 +67,7 @@ fn show_returns_body_links_and_all_comments_of_an_issue() -> TestResult {
     assert!(
         fixture
             .text(&["show", "3", "--repo", "o/r"])?
-            .contains("\nparent: r#1\n")
+            .contains("\nparent: #1\n")
     );
     let root = fixture.json("show", &["show", "1"])?;
     assert_eq!(root["result"]["parent"], Value::Null);
@@ -657,11 +657,11 @@ fn without_json_a_short_table_without_control_characters() -> TestResult {
     );
     assert_eq!(
         fixture.text(&["blocked", "--repo", "o/r"])?,
-        "#3  [PBI] three  <- o/r#2 (open)\n"
+        "#3  [PBI] three  <- #2 (open)\n"
     );
     assert_eq!(
         fixture.text(&["tree", "1", "--repo", "o/r"])?,
-        "o/r#1  open  [Feature] one\n  o/r#2  open  [PBI] two\n  o/r#3  open  [PBI] three\n"
+        "#1  open  [Feature] one\n  #2  open  [PBI] two\n  #3  open  [PBI] three\n"
     );
     let shown = fixture.text(&["show", "2", "--repo", "o/r"])?;
     assert!(shown.starts_with("#2  [PBI] two\nstate: open\n"), "{shown}");
@@ -1014,6 +1014,128 @@ fn milestone_answers_one_with_its_fields_or_lists_all() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn the_text_names_an_issue_of_another_repository_with_owner_and_name() -> TestResult {
+    let fixture = with_blockers(&json!({
+        "1": { "subIssues": [2, "r2#7"] },
+        "3": { "blockedBy": [2, "r2#9", "p/x#8"] },
+    }))?;
+    // The case of `--repo` does not make the own repository another one.
+    let text = |args: &[&str]| fixture.text(&[args, &["--repo", "O/R"]].concat());
+
+    let blocked = text(&["blocked"])?;
+    for name in [" #2 (open)", " o/r2#9 (", " p/x#8 ("] {
+        assert!(blocked.contains(name), "{name}: {blocked}");
+    }
+    let tree = text(&["tree", "1"])?;
+    let names: Vec<&str> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(names, ["#1", "#2", "o/r2#7"], "{tree}");
+    let shown = text(&["show", "1"])?;
+    let line = |start: &str| shown.lines().find(|line| line.starts_with(start));
+    let children = line("sub-issues: ").unwrap_or_default();
+    for name in [" #2", "o/r2#7"] {
+        assert!(children.contains(name), "{name}: {shown}");
+    }
+    assert!(!children.contains("r#2"), "{shown}");
+    let shown = text(&["show", "3"])?;
+    assert!(shown.contains("\nparent: #1\n"), "{shown}");
+    for name in ["#2", "o/r2#9", "p/x#8"] {
+        let row = shown.lines().find(|line| line.starts_with("blocked by: "));
+        assert!(row.unwrap_or_default().contains(name), "{name}: {shown}");
+    }
+    Ok(())
+}
+
+#[test]
+fn search_keeps_the_stars_of_the_text_itself() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({ "3": "a **bold** pelican" }).to_string(),
+    )?;
+
+    assert_eq!(
+        fixture.text(&["search", "pelican", "--repo", "o/r"])?,
+        "#3  open  [PBI] three\n    a **bold** pelican\n"
+    );
+    Ok(())
+}
+
+/// The command succeeds, prints nothing and says `sentence` on stderr.
+fn assert_says(fixture: &Fixture, args: &[&str], sentence: &str) -> TestResult {
+    let out = fixture.pinax(args)?;
+    assert_eq!(out.status.code(), Some(0), "{args:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
+    let expected = format!("pinax: {sentence}\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected, "{args:?}");
+    Ok(())
+}
+
+#[test]
+fn a_query_without_a_result_says_so_on_stderr_and_not_with_json() -> TestResult {
+    // The only blocked issue is no longer blocked.
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": [] } }))?;
+    fs::write(fixture.root.join("no-milestones"), "")?;
+
+    let none_ready = &["ready", "--labeled-ready", "--milestone", "M2"][..];
+    for (args, sentence) in [
+        (none_ready, "no ready issues"),
+        (&["blocked"], "no blocked issues"),
+        (&["list", "--label", "nope"], "no issues to list"),
+        (&["search", "pelican"], "no issue matches"),
+        (&["prs", "--limit", "0"], "no pull requests to list"),
+        (&["milestone"], "no milestones"),
+        (&["graph"], "no dependencies between open issues"),
+    ] {
+        assert_says(&fixture, &[args, &["--repo", "o/r"]].concat(), sentence)?;
+        // `text` also asserts that nothing is said on stderr.
+        if args != ["graph"] {
+            let json = fixture.text(&[args, &["--repo", "o/r", "--json"]].concat())?;
+            let answer: Value = serde_json::from_str(&json)?;
+            assert_eq!(answer["result"], json!([]), "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_query_over_an_owner_without_a_result_says_so_on_stderr() -> TestResult {
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": [] } }))?;
+    fs::write(fixture.root.join("no-milestones"), "")?;
+    for repo in ["o/r", "o/r2"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+
+    let none_ready = &["ready", "--labeled-ready", "--milestone", "M2"][..];
+    for (args, sentence) in [
+        (none_ready, "no ready issues"),
+        (&["blocked"], "no blocked issues"),
+        (&["milestone"], "no milestones"),
+    ] {
+        let args = [args, &["--owner", "o"]].concat();
+        assert_says(&fixture, &args, sentence)?;
+        let answer: Value =
+            serde_json::from_str(&fixture.text(&[&args[..], &["--json"]].concat())?)?;
+        assert_eq!(answer["result"], json!([]), "{args:?}");
+    }
+
+    // A failed repository may hold what is missing: the sentence says so.
+    fs::write(fixture.root.join("broken"), "r2 404\n")?;
+    let out = fixture.pinax(&["blocked", "--owner", "o", "--max-age", "0"])?;
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.starts_with("pinax: o/r2: "), "{said}");
+    assert!(
+        said.ends_with("\npinax: no blocked issues in the repositories that answered\n"),
+        "{said}"
+    );
+    Ok(())
+}
+
 fn numbers(answer: &Value) -> Vec<u64> {
     answer["result"]
         .as_array()
@@ -1123,11 +1245,8 @@ fn list_without_a_match_is_empty_and_exits_0() -> TestResult {
             json!([]),
             "{args:?}"
         );
-        assert_eq!(
-            fixture.text(&[&args[..], &["--repo", "o/r"]].concat())?,
-            "",
-            "{args:?}"
-        );
+        let args = [&args[..], &["--repo", "o/r"]].concat();
+        assert_says(&fixture, &args, "no issues to list")?;
     }
     Ok(())
 }
@@ -1222,7 +1341,7 @@ fn search_finds_a_word_only_in_a_comment_and_an_edited_body_after_a_refresh() ->
     );
     assert_eq!(
         fixture.text(&["search", "comment", "--repo", "o/r"])?,
-        "#2  open  [PBI] two\n    **comment** 11 **comment** 12\n"
+        "#2  open  [PBI] two\n    comment 11 comment 12\n"
     );
 
     fs::write(
@@ -1881,10 +2000,11 @@ fn list_keeps_the_issues_with_the_status() -> TestResult {
         [4]
     );
     assert_eq!(listed(&["--status", "Blocked"])?, Vec::<u64>::new());
-    assert_eq!(
-        fixture.text(&["list", "--status", "Blocked", "--repo", "o/r"])?,
-        ""
-    );
+    assert_says(
+        &fixture,
+        &["list", "--status", "Blocked", "--repo", "o/r"],
+        "no issues to list",
+    )?;
     Ok(())
 }
 
