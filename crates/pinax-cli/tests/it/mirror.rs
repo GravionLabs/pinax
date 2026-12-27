@@ -704,6 +704,11 @@ fn what_the_store_does_not_have_exits_1() -> TestResult {
     for (args, message) in [
         (&["show", "99"][..], "pinax: no issue #99\n"),
         (&["tree", "99"], "pinax: no issue #99\n"),
+        (&["pr", "99"], "pinax: no pull request #99\n"),
+        (
+            &["pr", "2"],
+            "pinax: #2 is an issue, not a pull request: see `pinax show 2`\n",
+        ),
         (&["milestone", "M9"], "pinax: no milestone \"M9\"\n"),
     ] {
         let out = fixture.pinax(&[args, &["--repo", "o/r", "--json"]].concat())?;
@@ -855,6 +860,7 @@ fn during_an_outage_every_query_answers_with_json_of_its_schema() -> TestResult 
         ("milestones", &["milestone"]),
         ("search", &["search", "comment"]),
         ("prs", &["prs"]),
+        ("pr", &["pr", "10"]),
     ] {
         let out = aged(&fixture, &[args, &["--json"]].concat())?;
         stale_json(&out, name, NOWHERE)?;
@@ -1549,6 +1555,82 @@ fn prs_prints_a_short_table_and_rejects_a_wrong_state() -> TestResult {
 }
 
 #[test]
+fn pr_answers_one_as_prs_lists_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let all = fixture.json("prs", &["prs", "--state", "all"])?;
+    for (index, number) in ["10", "11", "12", "13"].into_iter().enumerate() {
+        let one = fixture.json("pr", &["pr", number])?;
+        assert!(one["as_of"].is_string(), "{one}");
+        assert_eq!(one["result"], all["result"][index], "#{number}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pr_prints_every_field_of_the_pull_request() -> TestResult {
+    let fixture = Fixture::new()?;
+    let all = fixture.json("prs", &["prs", "--state", "all"])?;
+    // So that the rows of the labels and the review decision are not all `-`.
+    assert_eq!(all["result"][0]["labels"].as_array().map(Vec::len), Some(2));
+    assert_eq!(all["result"][2]["review_decision"], "APPROVED");
+    for (index, number, state) in [
+        (0, 10, "open"),
+        (1, 11, "draft"),
+        (2, 12, "merged"),
+        (3, 13, "closed"),
+    ] {
+        let listed = &all["result"][index];
+        let text = |name: &str| listed[name].as_str().unwrap_or("-").to_owned();
+        let joined = |values: Vec<String>| match values.join(", ") {
+            joined if joined.is_empty() => "-".to_owned(),
+            joined => joined,
+        };
+        let items = |name: &str| listed[name].as_array().cloned().unwrap_or_default();
+        let labels = items("labels")
+            .iter()
+            .filter_map(|label| label["name"].as_str().map(str::to_owned))
+            .collect();
+        let closes = items("closes")
+            .iter()
+            .map(|link| match link["repo"].as_str().unwrap_or_default() {
+                "r" => format!("#{}", link["number"]),
+                other => format!("o/{other}#{}", link["number"]),
+            })
+            .collect();
+        let expected = format!(
+            "#{number}  feat: pull request {number}\n\
+             state: {state}\n\
+             head: feat/{number}-x\n\
+             base: {}\n\
+             author: {}\n\
+             labels: {}\n\
+             review decision: {}\n\
+             url: {}\n\
+             created: {}\n\
+             updated: {}\n\
+             closed: {}\n\
+             merged: {}\n\
+             closes: {}\n",
+            text("base_ref_name"),
+            text("author"),
+            joined(labels),
+            text("review_decision"),
+            text("url"),
+            text("created_at"),
+            text("updated_at"),
+            text("closed_at"),
+            text("merged_at"),
+            joined(closes),
+        );
+        assert_eq!(
+            fixture.text(&["pr", &number.to_string(), "--repo", "o/r"])?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn show_and_ready_list_the_open_pull_requests_that_close_an_issue() -> TestResult {
     let fixture = Fixture::new()?;
     let closing = json!([
@@ -2215,6 +2297,7 @@ fn each_query_appends_one_line_and_no_argument() -> TestResult {
         &["milestone", "M1"],
         &["search", "comment"],
         &["prs"],
+        &["pr", "10"],
     ] {
         fixture.text(&[args, &["--repo", "o/r"]].concat())?;
     }
@@ -2229,6 +2312,7 @@ fn each_query_appends_one_line_and_no_argument() -> TestResult {
         "milestone",
         "search",
         "prs",
+        "pr",
     ]
     .map(|name| format!("github.com/o/r\tcli\t{name}"));
     assert_eq!(query_log(&fixture)?, expected);

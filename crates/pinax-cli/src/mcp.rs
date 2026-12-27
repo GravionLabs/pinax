@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, Sought,
-    blocked_of_owner, copy_of, current, dependencies, found, found_issue, issues, issues_of_owner,
-    milestone_of_owner, milestones, milestones_of_owner, open, prs, prs_of_owner, ready_filter,
-    ready_of_owner, refresh, search, search_of_owner, status_across, status_of,
+    blocked_of_owner, copy_of, current, dependencies, found, found_issue, found_pull_request,
+    issues, issues_of_owner, milestone_of_owner, milestones, milestones_of_owner, open, prs,
+    prs_of_owner, ready_filter, ready_of_owner, refresh, search, search_of_owner, status_across,
+    status_of,
 };
 use crate::since;
 
@@ -84,7 +85,7 @@ struct Tool {
     across: Option<&'static str>,
 }
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
@@ -307,6 +308,15 @@ const TOOLS: [Tool; 11] = [
             OWNER,
         ],
         schema: include_str!("../../../schema/prs.schema.json"),
+        other: None,
+        across: None,
+    },
+    Tool {
+        name: "pr",
+        description: "One pull request with the issues it closes; replaces `gh pr view`, \
+                      but without comments, reviews, checks and files",
+        arguments: &[required("nr", "integer", "The number of the pull request")],
+        schema: include_str!("../../../schema/pr.schema.json"),
         other: None,
         across: None,
     },
@@ -538,6 +548,11 @@ impl Server {
         Some(match name {
             "list" => arguments_of(arguments).and_then(|asked| self.list(repo, asked)),
             "prs" => arguments_of(arguments).and_then(|asked| self.prs(repo, &asked)),
+            "pr" => arguments_of(arguments).and_then(|Number { nr }| {
+                self.asked(name, repo, |mirror| {
+                    value(&found_pull_request(mirror, nr, mirror.pull_request(nr)?)?)
+                })
+            }),
             "graph" => arguments_of(arguments).and_then(|GraphArguments { milestone, parent }| {
                 self.asked(name, repo, |mirror| {
                     value(&dependencies(mirror, milestone, parent)?)

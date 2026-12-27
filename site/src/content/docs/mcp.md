@@ -71,6 +71,7 @@ Besides these arguments each tool takes [`repo`](#repositories). Each argument h
 | `graph` | `milestone`, `parent` (both optional) | [`graph`](https://github.com/GravionLabs/pinax/blob/main/schema/graph.schema.json): the dependencies that [`pinax graph`](/commands#graph) draws, as `{"as_of", "result": {"nodes", "edges"}}`, not as Mermaid text |
 | `search` | `query` (plain words), `fts` (boolean, default `false`: `query` is FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20), `owner` (optional) | as `pinax search <query>` with `--json` and the same options |
 | `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional), `owner` (optional) | as `pinax prs` with `--json` and the same options |
+| `pr` | `nr` | as `pinax pr <nr>` with `--json` |
 | `refresh` | `full` (optional) | as the command with `--json`, plus `as_of` |
 | `status` | `owner` (optional) | as the command with `--json`, plus `as_of`; with `owner` as `status --owner --json`, without `as_of` |
 

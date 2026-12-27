@@ -132,7 +132,8 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "list",
             "graph",
             "search",
-            "prs"
+            "prs",
+            "pr"
         ]
     );
 
@@ -146,6 +147,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "milestone" => json!({ "title": "M1" }),
             "refresh" => json!({ "full": true }),
             "search" => json!({ "query": "comment" }),
+            "pr" => json!({ "nr": 10 }),
             _ => json!({}),
         };
         let result = server.call(name, &arguments)?;
@@ -175,6 +177,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[8]["result"]["nodes"][1]["number"], 3);
     assert_eq!(answers[9]["result"][0]["number"], 2);
     assert_eq!(answers[10]["result"][0]["number"], 10);
+    assert_eq!(answers[11]["result"]["number"], 10);
 
     assert_ne!(fixture.requests(), Vec::<String>::new());
     assert_eq!(fixture.writes(), Vec::<String>::new());
@@ -703,6 +706,38 @@ fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult
 }
 
 #[test]
+fn pr_answers_as_the_command_with_its_number() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let pr = tools
+        .iter()
+        .find(|tool| tool["name"] == "pr")
+        .ok_or("no pr")?;
+    assert_eq!(pr["inputSchema"]["properties"]["nr"]["type"], "integer");
+    assert_eq!(pr["inputSchema"]["required"], json!(["nr"]));
+    let schema: Value = serde_json::from_str(include_str!("../../../../schema/pr.schema.json"))?;
+
+    for number in [10, 12] {
+        let result = server.call("pr", &json!({ "nr": number }))?;
+        check(&result["structuredContent"], &pr["outputSchema"])?;
+        check(&result["structuredContent"], &schema)?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["pr", &number.to_string(), "--repo", "o/r", "--json"])
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "#{number}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn search_answers_as_the_command_with_its_query_state_and_limit_arguments() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
@@ -845,6 +880,13 @@ fn what_cannot_be_answered_is_an_error_and_the_server_goes_on() -> TestResult {
         ("tree", json!({ "nr": 12 }), PULL_REQUEST_12),
         ("milestone", json!({ "title": "M9" }), "no milestone \"M9\""),
         ("show", json!({}), "missing field `nr`"),
+        ("pr", json!({ "nr": 99 }), "no pull request #99"),
+        (
+            "pr",
+            json!({ "nr": 2 }),
+            "#2 is an issue, not a pull request: see `pinax show 2`",
+        ),
+        ("pr", json!({}), "missing field `nr`"),
         ("show", json!({ "nr": -1 }), "invalid value"),
         ("ready", json!({ "label": "x" }), "unknown field `label`"),
     ] {
@@ -1251,7 +1293,7 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
 }
 
 /// Each tool with arguments it answers.
-const EACH: [(&str, &str); 11] = [
+const EACH: [(&str, &str); 12] = [
     ("list", "{}"),
     ("graph", "{}"),
     ("ready", "{}"),
@@ -1261,6 +1303,7 @@ const EACH: [(&str, &str); 11] = [
     ("milestone", r#"{"title":"M1"}"#),
     ("search", r#"{"query":"comment"}"#),
     ("prs", "{}"),
+    ("pr", r#"{"nr":10}"#),
     ("refresh", "{}"),
     ("status", "{}"),
 ];
@@ -1448,6 +1491,7 @@ fn each_description_names_the_gh_command_it_replaces() -> TestResult {
         ("milestone", "`gh api repos/{owner}/{repo}/milestones`"),
         ("search", "`gh search issues`"),
         ("prs", "`gh pr list`"),
+        ("pr", "`gh pr view`"),
         ("refresh", "`gh issue list`"),
         ("status", "`gh api rate_limit`"),
     ];
