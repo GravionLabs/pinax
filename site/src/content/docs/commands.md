@@ -217,7 +217,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 `list`, `ready`, `blocked`, `milestone`, `search` and `prs` take `--owner <[host/]owner>` instead of `--repo` (together they exit 2) and answer over every mirrored repository of the owner, found by its `store.db` below the state directory.
 
 - A repository without a [copy](#copies) is not part of it, also not in `failed`, and none at all exits 1.
-- Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each item carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
+- Each is refreshed by `max-age` as for one repository, up to 4 at the same time (so up to 16 requests at once, see [What a refresh reads](/refresh#what-a-refresh-reads)), which can spend the quota of all of them, and the answers are merged: each item carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `list`, `search` and `prs` are ordered by update time over all repositories, the most recently updated first (of two updated at the same time, the higher number first), and `--limit` counts over all.
 - The filters of `list` work with `--owner`, except `--parent`: a number names an issue of one repository, so the two together exit 2. `--milestone` is found in each repository; one without it is left out, and none with it exits 1.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.

@@ -943,6 +943,36 @@ fn list_search_and_prs_take_an_owner_and_answer_as_the_command() -> TestResult {
 }
 
 #[test]
+fn the_tools_over_an_owner_refresh_its_copies_at_the_same_time() -> TestResult {
+    for (name, arguments) in [
+        ("ready", json!({ "owner": "o" })),
+        ("blocked", json!({ "owner": "o" })),
+        ("milestone", json!({ "owner": "o" })),
+        ("milestone", json!({ "owner": "o", "title": "M1" })),
+    ] {
+        let fixture = Fixture::new()?;
+        filled(&fixture, "o/r")?;
+        filled(&fixture, "o/r2")?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["config", "set", "max-age", "0"])
+            .output()?;
+        assert!(out.status.success());
+        // One after the other, the first refresh would wait in vain and fail.
+        fs::write(fixture.root.join("together"), "2")?;
+        let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+        let result = server.call(name, &arguments)?;
+
+        let answer = &result["structuredContent"];
+        assert_eq!(answer["failed"], json!([]), "{name}: {result}");
+        assert_eq!(answer.get("stale"), None, "{name}");
+        assert_eq!(fixture.together(), Some(2), "{name} {arguments}");
+    }
+    Ok(())
+}
+
+#[test]
 fn status_takes_an_owner_and_answers_as_the_command() -> TestResult {
     let fixture = Fixture::new()?;
     filled(&fixture, "o/r")?;

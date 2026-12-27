@@ -1080,6 +1080,8 @@ fn a_query_without_a_result_says_so_on_stderr_and_not_with_json() -> TestResult 
     // The only blocked issue is no longer blocked.
     let fixture = with_blockers(&json!({ "3": { "blockedBy": [] } }))?;
     fs::write(fixture.root.join("no-milestones"), "")?;
+    // A first sync says so on stderr, too.
+    fixture.text(&["refresh", "--repo", "o/r"])?;
 
     let none_ready = &["ready", "--labeled-ready", "--milestone", "M2"][..];
     for (args, sentence) in [
@@ -1735,6 +1737,73 @@ fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
     end_pause()?;
     let fresh = owner_json(&fixture, "ready", &["ready", "--owner", "o"])?;
     assert_eq!(fresh.get("stale"), None);
+    Ok(())
+}
+
+#[test]
+fn a_query_over_an_owner_refreshes_its_copies_at_the_same_time() -> TestResult {
+    for args in [
+        &["ready"][..],
+        &["blocked"],
+        &["milestone"],
+        &["milestone", "M1"],
+    ] {
+        let fixture = two_repositories()?;
+        // One after the other, the first refresh would wait in vain and fail.
+        fs::write(fixture.root.join("together"), "2")?;
+
+        let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        let answer: Value = serde_json::from_str(&fixture.text(&args)?)?;
+
+        assert_eq!(answer.get("stale"), None, "{args:?}");
+        assert_eq!(answer["failed"], json!([]), "{args:?}");
+        assert_eq!(fixture.together(), Some(2), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_query_over_an_owner_refreshes_at_most_four_copies_at_once() -> TestResult {
+    let fixture = two_repositories()?;
+    for repo in ["o/r3", "o/r4", "o/r5"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+    fs::write(fixture.root.join("together"), "4")?;
+
+    let args = ["ready", "--owner", "o", "--max-age", "0"];
+    let answer = owner_json(&fixture, "ready", &args)?;
+
+    assert_eq!(fixture.together(), Some(4));
+    assert_eq!(answer["failed"], json!([]));
+    let repos: Vec<String> = pairs(&answer).into_iter().map(|(repo, _)| repo).collect();
+    let expected: Vec<String> = ["o/r", "o/r2", "o/r3", "o/r4", "o/r5"]
+        .iter()
+        .flat_map(|repo| [(*repo).to_owned(), (*repo).to_owned()])
+        .collect();
+    assert_eq!(repos, expected, "the order of the repositories");
+    Ok(())
+}
+
+#[test]
+fn the_lines_of_an_outage_over_an_owner_are_whole_and_in_the_order_of_the_names() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::write(fixture.root.join("broken"), "r 502\nr2 502\n")?;
+    // The first by name fails last.
+    fs::write(fixture.root.join("slow"), "r")?;
+
+    let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0", "--json"])?;
+
+    assert_eq!(out.status.code(), Some(0));
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(answer["stale"], true);
+    assert_eq!(answer["failed"], json!([]));
+    let said = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    for (line, repo) in lines.iter().zip(["o/r", "o/r2"]) {
+        let start = format!("pinax: {repo}: answered from the copy of ");
+        assert!(line.starts_with(&start), "{said}");
+    }
     Ok(())
 }
 
