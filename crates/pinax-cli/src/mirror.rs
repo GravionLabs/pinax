@@ -1440,14 +1440,14 @@ fn label(text: &str) -> String {
 
 fn show(query: &Query, nr: u64) -> Result<String, Failure> {
     let answer = asked(query, "show", |mirror| {
-        found(mirror.show(nr)?, || format!("no issue #{nr}"))
+        found_issue(mirror, nr, mirror.show(nr)?)
     })?;
     render(query.target.json, &answer, || detail(&answer.result))
 }
 
 fn tree(query: &Query, nr: u64) -> Result<String, Failure> {
     let answer = asked(query, "tree", |mirror| {
-        found(mirror.tree(nr)?, || format!("no issue #{nr}"))
+        found_issue(mirror, nr, mirror.tree(nr)?)
     })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
@@ -1669,6 +1669,21 @@ pub(crate) fn found<T>(
         }),
         None => Err(Failure::Error(missing())),
     }
+}
+
+/// [`found`] for `show` and `tree` of `nr`: the number of a pull request of the
+/// copy is named as one, with the command that lists it in every state.
+pub(crate) fn found_issue<T>(
+    mirror: &Mirror,
+    nr: u64,
+    answer: Answer<Option<T>>,
+) -> Result<Answer<T>, Failure> {
+    if answer.result.is_none() && mirror.pull_request(nr)?.result.is_some() {
+        return Err(Failure::Error(format!(
+            "#{nr} is a pull request, not an issue: see `pinax prs --state all`"
+        )));
+    }
+    found(answer, || format!("no issue #{nr}"))
 }
 
 pub(crate) fn render(

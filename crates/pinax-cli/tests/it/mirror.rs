@@ -1460,6 +1460,24 @@ fn show_and_ready_list_the_open_pull_requests_that_close_an_issue() -> TestResul
     Ok(())
 }
 
+#[test]
+fn show_and_tree_of_a_pull_request_say_so() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Open, draft, merged and closed.
+    for number in ["10", "11", "12", "13"] {
+        let message = format!(
+            "pinax: #{number} is a pull request, not an issue: see `pinax prs --state all`\n"
+        );
+        for command in ["show", "tree"] {
+            let out = fixture.pinax(&[command, number, "--repo", "o/r", "--json"])?;
+            assert_eq!(out.status.code(), Some(1), "{command} {number}");
+            assert!(out.stdout.is_empty(), "{command} {number}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+        }
+    }
+    Ok(())
+}
+
 /// The JSON of a query over an owner, checked against the schema `name`.
 fn owner_json(fixture: &Fixture, name: &str, args: &[&str]) -> Result<Value, Box<dyn Error>> {
     let text = fixture.text(&[args, &["--json"]].concat())?;
