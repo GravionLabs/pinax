@@ -178,7 +178,8 @@ A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` h
 | `field:<name>` | the first field that neither the copy nor the live read of the command serves ([pull request](#pull-request-read-live), [comments](#issue-comments-read-live)); when each field is served by one of the two but no single read answers the call, the first field the copy does not hold. A `pr list` is never read live, so its reason is the first field the copy does not hold |
 | `flag:<name>` | this flag, or its value, is not supported, the first such one, and the call was not read live |
 | `search:<names>` | that first flag is `--search` or `-S` of an `issue list` or `pr list`; the names say what was [searched by](#searches) |
-| `missing` | the issue or pull request is not in the copy |
+| `missing` | the issue of an `issue view` is not in the copy |
+| `missing:number`, `missing:branch`, `missing:current` | the pull request of a `pr view` is not in the copy; the call named a number (or `#<n>`), a branch, or nothing (the branch that is checked out). Neither the number nor the branch is logged |
 | `detail` | the copy lacks a detail `gh` prints |
 | `refresh:<owner>/<repo>` | the refresh of the copy failed; [`pinax report`](/report#reads-not-answered-from-the-mirror) names these repositories |
 | `changed` | GitHub has other values of the issue than the copy ([old copy](#an-old-copy-one-read-of-the-issue)) |
