@@ -29,7 +29,7 @@ describe('the library page', () => {
     // Every Rust block, whatever its indent and attributes: one without an example file fails too.
     const blocks = [...text('../src/content/docs/library.md').matchAll(/^ *```(?:rust|rs)\b.*\n([^]*?)^ *```$/gm)];
     // The examples in the order of their blocks on the page.
-    const examples = ['ready', 'list'].map((name) => text(`../../crates/pinax/examples/${name}.rs`));
+    const examples = ['ready', 'owner', 'list'].map((name) => text(`../../crates/pinax/examples/${name}.rs`));
     expect(blocks.map((block) => block[1])).toEqual(examples);
   });
 });

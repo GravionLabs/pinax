@@ -98,6 +98,10 @@ fn ready_of_owner() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ready_of_owner()
+}
 ```
 
 Each returns an `Across`:
