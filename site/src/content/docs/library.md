@@ -109,6 +109,12 @@ fn list(mirror: &Mirror) -> pinax::Result<()> {
     }
     Ok(())
 }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mirror = Mirror::open("github.com", "GravionLabs", "pinax")?;
+    list(&mirror)?;
+    Ok(())
+}
 ```
 
 `IssuesFilter` holds the `state` (`StateFilter::Open`, the default, `Closed` or `All`), the `status` (only issues with a Project item of this [Status](/refresh#project-status), in any case and Project; default `None`) and the `limit`, the number of the newest issues to keep (default `None`: all).
