@@ -297,7 +297,7 @@ fn comment(root: &Path, id: u64, second: u64) -> Value {
     })
 }
 
-fn milestone(number: u64, title: &str, open: u64) -> Value {
+pub fn milestone(number: u64, title: &str, open: u64) -> Value {
     json!({
         "number": number,
         "title": title,
@@ -308,6 +308,15 @@ fn milestone(number: u64, title: &str, open: u64) -> Value {
         "open_issues": open,
         "closed_issues": 0,
     })
+}
+
+/// Those of the repository; the file `milestones.json` in the fixture root
+/// replaces them.
+fn milestones(root: &Path) -> Value {
+    fs::read_to_string(root.join("milestones.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)]))
 }
 
 #[derive(Default)]
@@ -533,7 +542,7 @@ fn serve(stream: TcpStream, shared: &Shared, root: &Path) -> std::io::Result<()>
         // Newest first, as GitHub answers.
         json!([comment(root, 12, 2), comment(root, 11, 1)])
     } else if request.contains("/milestones?") && !root.join("no-milestones").exists() {
-        json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)])
+        milestones(root)
     } else {
         json!([])
     };
@@ -672,6 +681,21 @@ impl Drop for Fixture {
 /// Checks `value` against `schema`, the root of its references.
 pub fn check(value: &Value, schema: &Value) -> Result<(), Box<dyn Error>> {
     validate(value, schema, schema, "$")?;
+    Ok(())
+}
+
+/// Milestones whose numbers run against the order of their titles, one of them
+/// closed.
+pub fn unordered_milestones(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
+    let mut inserted = milestone(8, "M001.1 inserted", 0);
+    inserted["state"] = json!("closed");
+    let all = json!([
+        milestone(1, "Backlog", 0),
+        milestone(3, "M002 second", 0),
+        inserted,
+        milestone(9, "M001 first", 3),
+    ]);
+    fs::write(fixture.root.join("milestones.json"), all.to_string())?;
     Ok(())
 }
 

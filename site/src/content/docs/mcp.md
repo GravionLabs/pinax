@@ -67,7 +67,7 @@ Besides these arguments each tool takes [`repo`](#repositories). Its description
 | `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional), `sort` (`number` or `unblocks`, optional) | as the command with `--json` and the same options |
 | `blocked` | `owner` (optional) | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
-| `milestone` | `title` (optional), `owner` (optional) | as the command with `--json`; all milestones without `title` |
+| `milestone` | `title` (optional), `state` (`open`, `closed` or `all`; default `all`), `owner` (optional) | as the command with `--json` and the same options; all milestones by title without `title`; `state` with `title` fails |
 | `search` | `query` (plain words), `fts` (boolean, default `false`: `query` is FTS5 query syntax), `state` (`open`, `closed` or `all`; default `open`), `limit` (default 20), `owner` (optional) | as `pinax search <query>` with `--json` and the same options |
 | `prs` | `state` (`open`, `closed`, `merged` or `all`; default `open`), `limit` (optional), `owner` (optional) | as `pinax prs` with `--json` and the same options |
 | `pr` | `nr` | as `pinax pr <nr>` with `--json` |
