@@ -368,6 +368,39 @@ impl<'a> Client<'a> {
         }
     }
 
+    /// `error`, and for a `301` of a list of the repository one that says the
+    /// repository moved. The redirect is not followed, and its `Location`
+    /// names an id only: the new name is asked of GraphQL at the API of the
+    /// host, which follows a rename. Without an answer the error has no name.
+    pub(super) fn name_move(&mut self, error: Error) -> Error {
+        let Error::Http {
+            status: 301, url, ..
+        } = error
+        else {
+            return error;
+        };
+        let query = "query($owner: String!, $repo: String!) {
+              rateLimit { cost }
+              repository(owner: $owner, name: $repo) { nameWithOwner }
+            }";
+        let variables = json!({ "owner": self.owner, "repo": self.repo });
+        let old = format!("{}/{}", self.owner, self.repo);
+        let new = self
+            .graphql(query, &variables)
+            .ok()
+            .and_then(|(data, _)| text(&data["repository"], "nameWithOwner"))
+            .filter(|new| !new.eq_ignore_ascii_case(&old));
+        let mut message = "the repository was renamed or transferred".to_owned();
+        if let Some(new) = new {
+            message = format!("{message} to {new}");
+        }
+        Error::Http {
+            status: 301,
+            url,
+            message,
+        }
+    }
+
     /// The state of the issue `blocker`, asked with the `ETag` of `previous`;
     /// `None` when the token cannot read it, or it is no longer there.
     pub(super) fn blocker_state(
