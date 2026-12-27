@@ -296,7 +296,7 @@ Running it again is safe: what is installed already stays as it is. A wrapper or
 
 `pinax completions <shell>` prints the completion script of `bash`, `zsh`, `fish`, `powershell` or `elvish` to stdout; another name exits 2 with these names. The script completes commands, options and the fixed values of options such as `--state` and `--harness`, not issue numbers or milestones.
 
-pinax writes no file and no shell profile: add the line of your shell yourself. It loads the script of the installed version each time the shell starts.
+[Homebrew](/install#homebrew) installs the scripts for bash, zsh and fish. Without it, add the line of your shell yourself: pinax writes no file and no shell profile. The line loads the script of the installed version each time the shell starts.
 
 | Shell | File | Line |
 | --- | --- | --- |

@@ -13,7 +13,7 @@ On macOS and Linux:
 brew install gravionlabs/tap/pinax
 ```
 
-This installs the binary of the latest release and nothing else: `pinax init` is not run, see [Set up](#set-up).
+This installs the binary of the latest release and its [completions](/commands#completions) for bash, zsh and fish. Your shell loads them when it is set up for [Homebrew's completions](https://docs.brew.sh/Shell-Completion). `pinax init` is not run, see [Set up](#set-up).
 
 ## Release archive
 
