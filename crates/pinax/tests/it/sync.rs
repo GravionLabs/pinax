@@ -15,7 +15,8 @@ use pinax::sync::{Api, Environment, Token};
 use pinax::{
     Actor, Comment, Cost, Count, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo,
     Mirror, Outcome, ProjectItem, PullRequest, PullRequestState, PullRequestStateFilter,
-    PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
+    PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, SearchFilter, State,
+    StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -148,6 +149,9 @@ struct Data {
     /// Numbers that the queries by number do not know, although the lists have
     /// them.
     unknown: BTreeSet<u64>,
+    /// The status of `GET /repos/o/r/issues/n` for a number GitHub no longer
+    /// has: `410` deleted, `301` transferred.
+    gone: BTreeMap<u64, u16>,
     /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
@@ -591,6 +595,15 @@ fn checksum(text: &str) -> u64 {
 fn single(data: &Data, path: &str) -> (u16, String) {
     if let Some((status, message)) = data.elsewhere_refusal {
         return (status, json!({ "message": message }).to_string());
+    }
+    if let Some(number) = path.strip_prefix("/repos/o/r/issues/") {
+        let number = number.parse().unwrap_or(0);
+        if let Some(&status) = data.gone.get(&number) {
+            return (status, json!({ "message": "gone" }).to_string());
+        }
+        if data.issues.contains_key(&number) || data.pull_requests.contains_key(&number) {
+            return (200, json!({ "number": number }).to_string());
+        }
     }
     match data.elsewhere.get(path.trim_start_matches("/repos/")) {
         Some((state, reason)) => {
@@ -5701,4 +5714,232 @@ fn a_pause_that_cannot_be_recorded_does_not_change_the_error() -> TestResult {
     fixture.environment.wait(31);
     fail_once(&fixture, 502)?;
     paused_for(&fixture, 30)
+}
+
+/// The requests that confirm over REST whether the repository still has `number`.
+fn confirmations(requests: &[Request], number: u64) -> usize {
+    let path = format!("/repos/o/r/issues/{number}");
+    requests
+        .iter()
+        .filter(|request| request.path == path)
+        .count()
+}
+
+/// The open issue 2 with a comment, a parent, a sub-issue and an issue it blocks.
+fn linked_issue() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        for (number, issue) in &mut data.issues {
+            issue.open = true;
+            issue.parent = None;
+            issue.sub_issues = Vec::new();
+            issue.blocked_by = Vec::new();
+            if *number == 1 {
+                issue.sub_issues = vec![("r".to_owned(), 2)];
+                issue.blocked_by = vec![("r".to_owned(), 2)];
+            } else if *number == 2 {
+                issue.parent = Some(("r".to_owned(), 1));
+                issue.sub_issues = vec![("r".to_owned(), 3)];
+            } else if *number == 3 {
+                issue.parent = Some(("r".to_owned(), 2));
+            }
+        }
+        data.comments.insert(20, fake_comment(2, 20));
+        let mut pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+        pull_request.closes = vec![("r".to_owned(), 2)];
+        data.pull_requests.insert(4, pull_request);
+    }
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+/// What GitHub makes of the repository when issue 2 leaves it.
+fn remove_issue_2(data: &mut Data, status: u16) {
+    data.issues.remove(&2);
+    data.comments.remove(&20);
+    data.gone.insert(2, status);
+    for (number, issue) in &mut data.issues {
+        issue.sub_issues.retain(|link| link.1 != 2);
+        issue.blocked_by.retain(|link| link.1 != 2);
+        if *number == 3 {
+            issue.parent = None;
+        }
+    }
+}
+
+fn assert_issue_2_is_gone(fixture: &Fixture) -> TestResult {
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(2)?.is_none());
+    assert_eq!(mirror.comments(2)?.len(), 0);
+    let first = mirror.issue(1)?.ok_or("no 1")?;
+    assert!(first.sub_issues.is_empty(), "{:?}", first.sub_issues);
+    assert!(first.blocked_by.is_empty(), "{:?}", first.blocked_by);
+    assert_eq!(mirror.issue(3)?.ok_or("no 3")?.parent, None);
+    let pulls = mirror.pull_requests(&all_pull_requests())?.result;
+    assert!(pulls.iter().all(|pull| pull.closes.is_empty()));
+    assert!(!ready(fixture)?.contains(&2));
+    for text in ["\"comment 20\"", "\"body 2\""] {
+        assert!(
+            mirror
+                .search(text, &SearchFilter::default())?
+                .result
+                .is_empty(),
+            "{text}"
+        );
+    }
+    assert!(mirror.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_marked_issue_that_was_deleted_or_transferred_leaves_the_copy() -> TestResult {
+    // `410` for a deleted issue, `301` for a transferred one.
+    for status in [410, 301] {
+        let fixture = linked_issue()?;
+        for text in ["\"comment 20\"", "\"body 2\""] {
+            let found = fixture
+                .mirror()?
+                .search(text, &SearchFilter::default())?
+                .result;
+            assert_eq!(found.len(), 1, "{status} {text}");
+        }
+        remove_issue_2(&mut fixture.server.data(), status);
+        fixture.mirror()?.mark_stale(&[2])?;
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+        assert_issue_2_is_gone(&fixture)?;
+        let requests = fixture.server.take_requests();
+        assert_eq!(confirmations(&requests, 2), 1, "{status}");
+        // The issues that linked to it are read again.
+        assert_eq!(asked(&requests, 1), (true, false), "{status}");
+        assert_eq!(asked(&requests, 3), (true, false), "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_removed_issue_that_an_event_names_leaves_the_copy() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        remove_issue_2(&mut data, 410);
+        data.events.push((900, 2));
+        // The list of the comments still has one, in the same refresh.
+        data.comments.insert(20, fake_comment(2, 20));
+    }
+
+    forced(&fixture, &fixture.environment, "r")?;
+
+    assert_issue_2_is_gone(&fixture)
+}
+
+#[test]
+fn links_to_a_removed_issue_go_although_the_reread_issues_still_name_them() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues.remove(&2);
+        data.gone.insert(2, 410);
+    }
+    fixture.mirror()?.mark_stale(&[2])?;
+
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    let first = mirror.issue(1)?.ok_or("no 1")?;
+    assert!(first.sub_issues.is_empty(), "{:?}", first.sub_issues);
+    assert!(first.blocked_by.is_empty(), "{:?}", first.blocked_by);
+    assert_eq!(mirror.issue(3)?.ok_or("no 3")?.parent, None);
+    Ok(())
+}
+
+#[test]
+fn a_stored_issue_stays_unless_github_says_it_is_gone() -> TestResult {
+    // GraphQL does not know it; REST still has it, or answers `404`.
+    for status in [200, 404] {
+        let fixture = linked_issue()?;
+        {
+            let mut data = fixture.server.data();
+            data.unknown.insert(2);
+            if status == 404 {
+                data.issues.remove(&2);
+            }
+        }
+        fixture.mirror()?.mark_stale(&[2])?;
+
+        fixture.refresh()?;
+
+        let mirror = fixture.mirror()?;
+        assert!(mirror.issue(2)?.is_some(), "{status}");
+        assert_eq!(mirror.comments(2)?.len(), 1, "{status}");
+        let requests = fixture.server.take_requests();
+        assert_eq!(confirmations(&requests, 2), 1, "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_confirmation_leaves_the_copy_and_the_mark() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        remove_issue_2(&mut data, 500);
+    }
+    fixture.mirror()?.mark_stale(&[2])?;
+
+    assert!(fixture.refresh().is_err());
+
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(2)?.is_some());
+    assert!(!mirror.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_new_number_that_graphql_does_not_know_is_not_confirmed_and_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues.insert(8, fake_issue(8));
+        update_issue(&mut data, 8, "2026-12-10T00:00:01Z");
+        data.unknown.insert(8);
+    }
+    fixture.refresh()?;
+    let requests = fixture.server.take_requests();
+    assert_eq!(confirmations(&requests, 8), 0);
+    fixture.server.data().unknown.clear();
+
+    fixture.refresh()?;
+
+    assert!(fixture.mirror()?.issue(8)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_stored_pull_request_github_no_longer_has_leaves_the_copy() -> TestResult {
+    let fixture = Fixture::new()?;
+    let pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+    fixture.server.data().pull_requests.insert(4, pull_request);
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests.remove(&4);
+        data.gone.insert(4, 410);
+    }
+    fixture.mirror()?.mark_stale(&[4])?;
+
+    fixture.refresh()?;
+
+    assert_eq!(pull_requests(&fixture)?, []);
+    assert!(fixture.mirror()?.stale()?.is_empty());
+    let requests = fixture.server.take_requests();
+    assert_eq!(confirmations(&requests, 4), 1);
+    Ok(())
 }
