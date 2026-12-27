@@ -1072,6 +1072,9 @@ struct FakeEnvironment {
     /// How far each look at the clock moves it.
     tick: Duration,
     refresh_wait: Duration,
+    /// What it is instead from the second time it is asked on.
+    later_wait: Option<Duration>,
+    waits_asked: Cell<usize>,
     /// Told when a refresh is about to ask GitHub.
     asking: Option<mpsc::Sender<()>>,
 }
@@ -1091,6 +1094,8 @@ impl FakeEnvironment {
             now: Cell::new(UNIX_EPOCH + Duration::from_hours(499_368)),
             tick: Duration::ZERO,
             refresh_wait: Duration::from_mins(1),
+            later_wait: None,
+            waits_asked: Cell::new(0),
             asking: None,
         }
     }
@@ -1152,7 +1157,10 @@ impl Environment for FakeEnvironment {
     }
 
     fn refresh_wait(&self) -> Duration {
-        self.refresh_wait
+        let before = self.waits_asked.replace(self.waits_asked.get() + 1);
+        self.later_wait
+            .filter(|_| before > 0)
+            .unwrap_or(self.refresh_wait)
     }
 }
 
@@ -2689,7 +2697,8 @@ fn a_connection_not_established_after_5_s_is_an_outage() -> TestResult {
     assert!(error.is_outage(), "{error}");
     let waited = started.elapsed();
     assert!(waited >= Duration::from_secs(4), "{waited:?}: {error}");
-    assert!(waited < Duration::from_secs(15), "{waited:?}: {error}");
+    // The limit of the connection ended it, not the longer one of the request.
+    assert!(error.to_string().contains("timeout: connect"), "{error}");
     Ok(())
 }
 
@@ -3369,6 +3378,30 @@ fn a_store_removed_during_a_refresh_is_not_reported_as_refreshed() -> TestResult
     Ok(())
 }
 
+/// A refresh while the caller holds the refresh lock, and how often it asked
+/// how long to wait for it. Every wait after the first one is allowed an hour,
+/// so a refresh that returns did not take that: one that does fails here.
+fn refresh_beside_the_lock(
+    fixture: &mut Fixture,
+) -> Result<(Refresh, usize), Box<dyn Error + Send + Sync>> {
+    fixture.environment.later_wait = Some(Duration::from_hours(1));
+    fixture.environment.wait(31);
+    fixture.environment.waits_asked.set(0);
+    let environment = fixture.environment.clone();
+    let mut mirror = fixture.mirror()?;
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let refresh = mirror.refresh_in(&environment, &RefreshOptions::default());
+        // Nobody listens any more once the test gave up.
+        let _ = done.send((refresh, environment.waits_asked.get()));
+    });
+    // Ends a hang; it says nothing about how fast a refresh is.
+    let (refresh, asked) = result
+        .recv_timeout(Duration::from_mins(1))
+        .map_err(|_| "the refresh still waits for the lock")?;
+    Ok((refresh?, asked))
+}
+
 #[test]
 fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let mut fixture = Fixture::synced()?;
@@ -3377,13 +3410,13 @@ fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     lock.try_lock()?;
     let started = Instant::now();
 
-    let refresh = fixture.refresh()?;
+    let (refresh, asked) = refresh_beside_the_lock(&mut fixture)?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
     // One wait, not a second one after the store is written.
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert_eq!(asked, 1);
     Ok(())
 }
 
@@ -3396,12 +3429,14 @@ fn a_first_refresh_waits_only_briefly_after_the_limit() -> TestResult {
     lock.try_lock()?;
     let started = Instant::now();
 
-    let refresh = fixture.refresh()?;
+    let (refresh, asked) = refresh_beside_the_lock(&mut fixture)?;
 
     assert_eq!(refresh.outcome, Outcome::Full);
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    // It asked again after the store was written, was allowed an hour and did
+    // not take it.
+    assert_eq!(asked, 2);
     Ok(())
 }
 
@@ -3411,14 +3446,15 @@ fn a_young_copy_is_answered_without_the_lock() -> TestResult {
     fixture.environment.refresh_wait = Duration::from_secs(5);
     let lock = fs::File::open(refresh_lock(&fixture))?;
     lock.try_lock()?;
-    let started = Instant::now();
+    let asked = fixture.environment.waits_asked.get();
 
     let refresh = fixture
         .mirror()?
         .refresh_in(&fixture.environment, &RefreshOptions::default())?;
 
     assert_eq!(refresh.outcome, Outcome::Skipped);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // It never asked how long to wait for the lock.
+    assert_eq!(fixture.environment.waits_asked.get(), asked);
     Ok(())
 }
 

@@ -12,6 +12,7 @@
     "answers",
     "not_mirrored",
     "not_cached",
+    "not_marked",
     "hours"
   ],
   "additionalProperties": false,
@@ -27,6 +28,7 @@
     "answers": { "$ref": "#/$defs/answers" },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "not_cached": { "$ref": "#/$defs/not_cached" },
+    "not_marked": { "$ref": "#/$defs/not_marked" },
     "hours": {
       "type": "array",
       "description": "The hours with a call, a mirror refresh or an answer of the mirror, in order.",
@@ -232,6 +234,32 @@
             "properties": {
               "reason": { "type": "string", "description": "As in the call log." },
               "calls": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
+      }
+    },
+    "not_marked": {
+      "type": "object",
+      "description": "The writes of the day through the gh wrapper after which the copy could not be marked stale, one for each repository of a gh call, from errors.log.",
+      "required": ["writes", "groups"],
+      "additionalProperties": false,
+      "properties": {
+        "writes": { "$ref": "#/$defs/count" },
+        "groups": {
+          "type": "array",
+          "description": "By repository and reason: the most frequent first, then by name.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "reason", "writes"],
+            "additionalProperties": false,
+            "properties": {
+              "repo": {
+                "type": ["string", "null"],
+                "description": "<host>/<owner>/<repo>, null when the wrapper could not name a repository."
+              },
+              "reason": { "type": "string", "description": "As in errors.log." },
+              "writes": { "$ref": "#/$defs/count" }
             }
           }
         }

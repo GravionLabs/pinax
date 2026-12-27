@@ -1397,6 +1397,23 @@ fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
     let errors = fs::read_to_string(sandbox.root.join("state/gh-calls/errors.log"))?;
     assert_eq!(errors.lines().count(), 5, "{errors}");
     assert!(errors.contains("github.com/o/r"), "{errors}");
+    // The report reads what the wrapper wrote; a call may end after midnight.
+    let mut writes = 0;
+    let mut repositories = Vec::new();
+    let days: std::collections::BTreeSet<&str> =
+        errors.lines().filter_map(|line| line.get(..10)).collect();
+    for day in days {
+        let output = sandbox
+            .command(PINAX)
+            .args(["report", "--json", "--day", day])
+            .output()?;
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        writes += report["not_marked"]["writes"].as_u64().ok_or("writes")?;
+        let groups = report["not_marked"]["groups"].as_array().ok_or("groups")?;
+        repositories.extend(groups.iter().map(|group| group["repo"].clone()));
+    }
+    assert_eq!(writes, 5);
+    assert!(repositories.contains(&"github.com/o/r".into()), "{errors}");
     Ok(())
 }
 
