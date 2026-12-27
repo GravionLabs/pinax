@@ -5773,7 +5773,7 @@ fn remove_issue_2(data: &mut Data, status: u16) {
 fn assert_issue_2_is_gone(fixture: &Fixture) -> TestResult {
     let mirror = fixture.mirror()?;
     assert!(mirror.issue(2)?.is_none());
-    assert!(mirror.comments(2)?.is_empty());
+    assert_eq!(mirror.comments(2)?.len(), 0);
     let first = mirror.issue(1)?.ok_or("no 1")?;
     assert!(first.sub_issues.is_empty(), "{:?}", first.sub_issues);
     assert!(first.blocked_by.is_empty(), "{:?}", first.blocked_by);
