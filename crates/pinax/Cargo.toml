@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://gravionlabs.github.io/pinax/library"
+keywords.workspace = true
+categories = ["development-tools", "caching"]
 
 [dependencies]
 ring.workspace = true
@@ -17,6 +23,7 @@ toml_edit.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 # `trace` lets a test count the statements a query runs.
 rusqlite = { workspace = true, features = ["trace"] }
 serde_json.workspace = true

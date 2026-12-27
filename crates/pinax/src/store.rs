@@ -958,13 +958,14 @@ impl Mirror {
     }
 
     /// The numbers of the issues whose title, body or comments match the FTS5
-    /// `query`, best first by `bm25`, each with a snippet of the match between
-    /// `**`; only those in `state` when there is one, at most `limit`.
+    /// `query`, best first by `bm25`, each with a snippet of the match with
+    /// `mark` around the matched words; only those in `state` when there is one, at most `limit`.
     pub(crate) fn search_index(
         &self,
         query: &str,
         state: Option<State>,
         limit: Option<usize>,
+        mark: &str,
     ) -> Result<Vec<(u64, String)>> {
         let limit = limit.map_or(Ok(-1), |limit| {
             i64::try_from(limit).map_err(|error| {
@@ -972,14 +973,14 @@ impl Mirror {
             })
         })?;
         let mut statement = self.connection.prepare(
-            "SELECT s.rowid, snippet(issue_search, -1, '**', '**', '…', 16)
+            "SELECT s.rowid, snippet(issue_search, -1, ?4, ?4, '…', 16)
              FROM issue_search s JOIN issue i ON i.number = s.rowid
              WHERE issue_search MATCH ?1 AND (?2 IS NULL OR i.state = ?2)
              ORDER BY bm25(issue_search), s.rowid
              LIMIT ?3",
         )?;
         let hits = statement
-            .query_map(params![query, state.map(state_name), limit], |row| {
+            .query_map(params![query, state.map(state_name), limit, mark], |row| {
                 Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
@@ -2577,5 +2578,847 @@ mod tests {
         drop(mirror);
         fs::remove_dir_all(&root)?;
         Ok(())
+    }
+
+    /// Generated sequences of updates, checked against a model of what
+    /// [`Mirror::apply`] promises.
+    ///
+    /// proptest records a failing case below
+    /// `crates/pinax/proptest-regressions/` and runs it again first: commit
+    /// that file.
+    mod properties {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use proptest::collection::{btree_map, btree_set, vec};
+        use proptest::option;
+        use proptest::prelude::*;
+        use proptest::sample::select;
+
+        use super::*;
+        use crate::query::{IssuesFilter, ReadyFilter, ReadyOrder, StateFilter};
+
+        /// Few, so that the test run stays about as long as without them.
+        const CASES: u32 = 32;
+        /// The repository of the mirror under test.
+        const REPO: &str = "r";
+
+        /// A state directory, removed when dropped, also by a failing case.
+        struct Root(PathBuf);
+
+        impl Root {
+            fn new() -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let next = NEXT.fetch_add(1, Ordering::Relaxed);
+                let name = format!("pinax-properties-{}-{next}", std::process::id());
+                Self(std::env::temp_dir().join(name))
+            }
+
+            fn open(&self, repo: &str) -> Result<Mirror> {
+                Mirror::open_in(&self.0, "github.com", "o", repo)
+            }
+        }
+
+        impl Drop for Root {
+            fn drop(&mut self) {
+                // Best effort: it is below the temporary directory.
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // Numbers and names come from small sets, so that updates meet what
+        // earlier ones stored.
+
+        fn number() -> impl Strategy<Value = u64> {
+            1..=6_u64
+        }
+
+        fn text() -> impl Strategy<Value = String> {
+            "[a-c \n'\"%*é]{0,6}"
+        }
+
+        fn word(words: &'static [&'static str]) -> impl Strategy<Value = String> {
+            select(words).prop_map(str::to_owned)
+        }
+
+        fn time() -> impl Strategy<Value = String> {
+            (1..=3_u32).prop_map(|day| format!("2026-12-0{day}T00:00:00Z"))
+        }
+
+        fn state() -> impl Strategy<Value = State> {
+            select(&[State::Open, State::Closed][..])
+        }
+
+        fn reason() -> impl Strategy<Value = Option<String>> {
+            option::of(word(&["completed", "not_planned", "duplicate"]))
+        }
+
+        fn title() -> impl Strategy<Value = String> {
+            let level = word(&["", "[PBI] ", "[Bug] ", "[Feature] ", "[] "]);
+            (level, text()).prop_map(|(level, text)| level + &text)
+        }
+
+        fn label_name() -> impl Strategy<Value = String> {
+            word(&[
+                "bug",
+                "pbi",
+                "ready",
+                "needs-decision",
+                "decision:x",
+                "Ready",
+            ])
+        }
+
+        fn login() -> impl Strategy<Value = String> {
+            word(&["ann", "bob", "Cem"])
+        }
+
+        fn milestone_title() -> impl Strategy<Value = String> {
+            word(&["M1", "M2 topic", "M003 (v3)"])
+        }
+
+        /// The own repository, one with a store, one without and one of another
+        /// owner, also in capitals.
+        fn issue_ref() -> impl Strategy<Value = IssueRef> {
+            let repo = word(&[REPO, "R", "other", "absent", "o2/x"]);
+            (repo, number()).prop_map(|(repo, number)| IssueRef { repo, number })
+        }
+
+        fn label() -> impl Strategy<Value = Label> {
+            (label_name(), text(), option::of(text())).prop_map(|(name, id, description)| Label {
+                id,
+                name,
+                color: "d73a4a".to_owned(),
+                description,
+            })
+        }
+
+        fn actor() -> impl Strategy<Value = Actor> {
+            (login(), text(), option::of(text()), any::<bool>()).prop_map(
+                |(login, id, name, is_bot)| Actor {
+                    id,
+                    login,
+                    name,
+                    is_bot,
+                },
+            )
+        }
+
+        fn project_item() -> impl Strategy<Value = ProjectItem> {
+            let status = option::of(word(&["Todo", "Done"]));
+            (login(), 1..=2_u64, status).prop_map(|(owner, number, status)| ProjectItem {
+                owner,
+                number,
+                status,
+            })
+        }
+
+        fn issue_milestone() -> impl Strategy<Value = IssueMilestone> {
+            let description = option::of(text());
+            (
+                1..=3_u64,
+                milestone_title(),
+                description,
+                option::of(time()),
+            )
+                .prop_map(|(number, title, description, due_on)| IssueMilestone {
+                    number,
+                    title,
+                    description,
+                    due_on,
+                })
+        }
+
+        fn issue() -> impl Strategy<Value = Issue> {
+            let content = (
+                number(),
+                title(),
+                text(),
+                option::of(login()),
+                state(),
+                reason(),
+                option::of(milestone_title()),
+                (time(), time(), option::of(time())),
+            );
+            let links = (
+                option::of(issue_ref()),
+                vec(issue_ref(), 0..3),
+                vec(issue_ref(), 0..3),
+            );
+            let lists = (
+                vec(label_name(), 0..3),
+                vec(login(), 0..3),
+                vec(label(), 0..3),
+                vec(actor(), 0..3),
+                vec(project_item(), 0..3),
+            );
+            let details = (
+                option::of(text()),
+                option::of(actor()),
+                option::of(issue_milestone()),
+            );
+            (content, links, lists, details).prop_map(|(content, links, lists, details)| {
+                let (number, title, body, author, state, state_reason, milestone, times) = content;
+                let (created_at, updated_at, closed_at) = times;
+                let (parent, sub_issues, blocked_by) = links;
+                let (labels, assignees, label_details, assignee_details, project_items) = lists;
+                let (node_id, author_details, milestone_details) = details;
+                Issue {
+                    number,
+                    title,
+                    body,
+                    author,
+                    state,
+                    state_reason,
+                    milestone,
+                    labels,
+                    assignees,
+                    created_at,
+                    updated_at,
+                    closed_at,
+                    parent,
+                    sub_issues,
+                    blocked_by,
+                    node_id,
+                    author_details,
+                    milestone_details,
+                    label_details,
+                    assignee_details,
+                    project_items,
+                }
+            })
+        }
+
+        /// A comment stays with its issue, as on GitHub: the id names it.
+        fn any_comment() -> impl Strategy<Value = Comment> {
+            let association = word(&["MEMBER", "NONE"]);
+            let author = option::of(login());
+            (
+                number(),
+                0..3_u64,
+                author,
+                association,
+                time(),
+                time(),
+                text(),
+            )
+                .prop_map(
+                    |(issue, nth, author, author_association, created_at, updated_at, body)| {
+                        Comment {
+                            id: issue * 10 + nth,
+                            issue,
+                            author,
+                            author_association,
+                            created_at,
+                            updated_at,
+                            body,
+                        }
+                    },
+                )
+        }
+
+        fn pull_request() -> impl Strategy<Value = PullRequest> {
+            let states = [
+                PullRequestState::Open,
+                PullRequestState::Closed,
+                PullRequestState::Merged,
+            ];
+            let content = (
+                number(),
+                text(),
+                title(),
+                select(states.to_vec()),
+                any::<bool>(),
+                (text(), text(), text()),
+            );
+            let people = (
+                option::of(login()),
+                option::of(actor()),
+                option::of(word(&["APPROVED", "REVIEW_REQUIRED"])),
+            );
+            let times = (time(), time(), option::of(time()), option::of(time()));
+            let lists = (vec(label(), 0..3), vec(issue_ref(), 0..3));
+            (content, people, times, lists).prop_map(|(content, people, times, lists)| {
+                let (number, node_id, title, state, is_draft, names) = content;
+                let (head_ref_name, base_ref_name, url) = names;
+                let (author, author_details, review_decision) = people;
+                let (created_at, updated_at, closed_at, merged_at) = times;
+                let (labels, closes) = lists;
+                PullRequest {
+                    number,
+                    node_id,
+                    title,
+                    state,
+                    is_draft,
+                    head_ref_name,
+                    base_ref_name,
+                    author,
+                    author_details,
+                    review_decision,
+                    url,
+                    created_at,
+                    updated_at,
+                    closed_at,
+                    merged_at,
+                    labels,
+                    closes,
+                }
+            })
+        }
+
+        fn milestone_info() -> impl Strategy<Value = MilestoneInfo> {
+            (issue_milestone(), state(), text(), 0..9_u64, 0..9_u64).prop_map(
+                |(milestone, state, html_url, open_issues, closed_issues)| MilestoneInfo {
+                    number: milestone.number,
+                    title: milestone.title,
+                    description: milestone.description,
+                    state,
+                    due_on: milestone.due_on,
+                    html_url,
+                    open_issues,
+                    closed_issues,
+                },
+            )
+        }
+
+        fn repository() -> impl Strategy<Value = RepositoryInfo> {
+            (text(), text(), option::of(text())).prop_map(|(id, name, default_branch)| {
+                RepositoryInfo {
+                    id,
+                    name_with_owner: format!("o/{name}"),
+                    url: name.clone(),
+                    name,
+                    owner_id: "1".to_owned(),
+                    owner_login: "o".to_owned(),
+                    default_branch,
+                }
+            })
+        }
+
+        fn blocker_state() -> impl Strategy<Value = BlockerState> {
+            (state(), reason(), time(), option::of(text())).prop_map(
+                |(state, state_reason, updated_at, etag)| BlockerState {
+                    state,
+                    state_reason,
+                    updated_at,
+                    etag,
+                },
+            )
+        }
+
+        fn sync_state() -> impl Strategy<Value = SyncState> {
+            let etags = btree_map(text(), text(), 0..3);
+            (option::of(time()), etags, option::of(time())).prop_map(
+                |(since, etags, last_full_resync)| SyncState {
+                    since,
+                    etags,
+                    last_full_resync,
+                },
+            )
+        }
+
+        fn refresh_state() -> impl Strategy<Value = RefreshState> {
+            let scopes = [
+                ProjectScope::Present,
+                ProjectScope::Missing,
+                ProjectScope::MissingAndTold,
+            ];
+            let number = || option::of(0..100_u64);
+            let since = option::of(time());
+            (number(), number(), number(), since, select(scopes.to_vec())).prop_map(
+                |(last_refresh, poll_interval, last_event_id, comments_since, project_scope)| {
+                    RefreshState {
+                        last_refresh,
+                        poll_interval,
+                        last_event_id,
+                        comments_since,
+                        project_scope,
+                    }
+                },
+            )
+        }
+
+        fn stale() -> impl Strategy<Value = Stale> {
+            (any::<bool>(), btree_set(number(), 0..3), 0..5_i64).prop_map(
+                |(all, numbers, up_to)| Stale {
+                    all,
+                    numbers,
+                    up_to,
+                },
+            )
+        }
+
+        fn any_update(replace_all: impl Strategy<Value = bool>) -> impl Strategy<Value = Update> {
+            (
+                vec(issue(), 0..4),
+                vec(any_comment(), 0..5),
+                vec(pull_request(), 0..3),
+                btree_set(number(), 0..3),
+                option::of(vec(milestone_info(), 0..3)),
+                option::of(repository()),
+                btree_map(issue_ref(), blocker_state(), 0..3),
+                replace_all,
+                any::<bool>(),
+                sync_state(),
+                refresh_state(),
+                stale(),
+            )
+                .prop_map(
+                    |(
+                        issues,
+                        comments,
+                        pull_requests,
+                        removed,
+                        milestones,
+                        repository,
+                        blockers,
+                        replace_all,
+                        lists,
+                        state,
+                        refresh,
+                        stale,
+                    )| Update {
+                        issues,
+                        comments,
+                        pull_requests,
+                        removed,
+                        milestones,
+                        repository,
+                        blockers,
+                        replace_all,
+                        lists,
+                        state,
+                        refresh,
+                        stale,
+                    },
+                )
+        }
+
+        fn updates(count: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Update>> {
+            vec(any_update(prop::bool::weighted(0.2)), count)
+        }
+
+        /// What the store must hold after the updates it was given.
+        #[derive(Debug, Default)]
+        struct Model {
+            issues: BTreeMap<u64, Issue>,
+            comments: BTreeMap<u64, Comment>,
+            pull_requests: BTreeMap<u64, PullRequest>,
+            milestones: BTreeMap<u64, MilestoneInfo>,
+            repository: Option<RepositoryInfo>,
+            blockers: BTreeMap<IssueRef, BlockerState>,
+            state: SyncState,
+            /// `None` until an update with the lists.
+            refresh: Option<RefreshState>,
+        }
+
+        impl Model {
+            fn apply(&mut self, update: &Update) {
+                if update.replace_all {
+                    self.issues.clear();
+                    self.comments.clear();
+                    self.pull_requests.clear();
+                }
+                if let Some(milestones) = &update.milestones {
+                    self.replace_milestones(milestones);
+                }
+                for issue in &update.issues {
+                    self.issues.insert(issue.number, stored_issue(issue));
+                }
+                for pull_request in &update.pull_requests {
+                    self.pull_requests
+                        .insert(pull_request.number, stored_pull_request(pull_request));
+                }
+                for comment in &update.comments {
+                    self.comments.insert(comment.id, comment.clone());
+                }
+                for &number in &update.removed {
+                    self.remove(number);
+                }
+                if let Some(repository) = &update.repository {
+                    self.repository = Some(repository.clone());
+                }
+                self.blockers.clone_from(&update.blockers);
+                if update.lists {
+                    self.state = update.state.clone();
+                    self.refresh = Some(update.refresh.clone());
+                } else if let Some(refresh) = &mut self.refresh {
+                    refresh.project_scope = update.refresh.project_scope;
+                }
+            }
+
+            /// The stored issues follow their milestone by its earlier title
+            /// and by its number; one without a milestone left loses it.
+            fn replace_milestones(&mut self, milestones: &[MilestoneInfo]) {
+                let new: BTreeMap<u64, MilestoneInfo> = milestones
+                    .iter()
+                    .map(|milestone| (milestone.number, milestone.clone()))
+                    .collect();
+                let before: Vec<(u64, Option<String>)> = self
+                    .issues
+                    .values()
+                    .map(|issue| (issue.number, issue.milestone.clone()))
+                    .collect();
+                for old in self.milestones.values() {
+                    let title = new.get(&old.number).map(|milestone| &milestone.title);
+                    if title == Some(&old.title) {
+                        continue;
+                    }
+                    for (number, milestone) in &before {
+                        if milestone.as_ref() == Some(&old.title)
+                            && let Some(issue) = self.issues.get_mut(number)
+                        {
+                            issue.milestone = title.cloned();
+                        }
+                    }
+                }
+                for milestone in milestones {
+                    for issue in self.issues.values_mut() {
+                        if let Some(details) = &mut issue.milestone_details
+                            && details.number == milestone.number
+                        {
+                            issue.milestone = Some(milestone.title.clone());
+                            details.description.clone_from(&milestone.description);
+                            details.due_on.clone_from(&milestone.due_on);
+                        }
+                    }
+                }
+                for issue in self.issues.values_mut() {
+                    let gone = match &issue.milestone_details {
+                        Some(details) => !new.contains_key(&details.number),
+                        None => new.is_empty(),
+                    };
+                    if gone {
+                        issue.milestone = None;
+                    }
+                    match (&issue.milestone, &mut issue.milestone_details) {
+                        (Some(title), Some(details)) => details.title.clone_from(title),
+                        _ => issue.milestone_details = None,
+                    }
+                }
+                self.milestones = new;
+            }
+
+            fn remove(&mut self, number: u64) {
+                let removed = IssueRef {
+                    repo: REPO.to_owned(),
+                    number,
+                };
+                self.issues.remove(&number);
+                self.pull_requests.remove(&number);
+                self.comments.retain(|_, comment| comment.issue != number);
+                for issue in self.issues.values_mut() {
+                    issue.sub_issues.retain(|link| *link != removed);
+                    issue.blocked_by.retain(|link| *link != removed);
+                    if issue.parent.as_ref() == Some(&removed) {
+                        issue.parent = None;
+                    }
+                }
+                for pull_request in self.pull_requests.values_mut() {
+                    pull_request.closes.retain(|link| *link != removed);
+                }
+            }
+
+            /// The search index the store must have.
+            fn index(&self) -> Vec<(i64, String, String, String)> {
+                self.issues
+                    .values()
+                    .map(|issue| {
+                        let mut comments: Vec<&Comment> = self
+                            .comments
+                            .values()
+                            .filter(|comment| comment.issue == issue.number)
+                            .collect();
+                        comments.sort_by_key(|comment| (&comment.created_at, comment.id));
+                        let bodies: Vec<&str> =
+                            comments.iter().map(|comment| &*comment.body).collect();
+                        entry(
+                            issue.number.cast_signed(),
+                            &issue.title,
+                            &issue.body,
+                            &bodies.join("\n"),
+                        )
+                    })
+                    .collect()
+            }
+        }
+
+        fn stored_links(links: &[IssueRef]) -> Vec<IssueRef> {
+            let links: BTreeSet<IssueRef> = links.iter().map(stored_link).collect();
+            links.into_iter().collect()
+        }
+
+        fn stored_link(link: &IssueRef) -> IssueRef {
+            IssueRef {
+                repo: link.repo.to_ascii_lowercase(),
+                number: link.number,
+            }
+        }
+
+        /// The first of each key, in the order of the keys.
+        fn first_by<T: Clone, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> Vec<T> {
+            let mut first = BTreeMap::new();
+            for item in items {
+                first.entry(key(item)).or_insert_with(|| item.clone());
+            }
+            first.into_values().collect()
+        }
+
+        /// `issue` as the store gives it back.
+        fn stored_issue(issue: &Issue) -> Issue {
+            let mut stored = issue.clone();
+            stored.labels = first_by(&issue.labels, String::clone);
+            stored.assignees = first_by(&issue.assignees, String::clone);
+            stored.label_details = stored
+                .labels
+                .iter()
+                .filter_map(|name| issue.label_details.iter().find(|l| l.name == *name))
+                .cloned()
+                .collect();
+            stored.assignee_details = stored
+                .assignees
+                .iter()
+                .filter_map(|login| issue.assignee_details.iter().find(|a| a.login == *login))
+                .cloned()
+                .collect();
+            stored.project_items = first_by(&issue.project_items, |item| {
+                (item.owner.clone(), item.number)
+            });
+            stored.parent = issue.parent.as_ref().map(stored_link);
+            stored.sub_issues = stored_links(&issue.sub_issues);
+            stored.blocked_by = stored_links(&issue.blocked_by);
+            stored.author_details = issue.author.as_ref().and_then(|author| {
+                issue.author_details.clone().map(|details| Actor {
+                    login: author.clone(),
+                    ..details
+                })
+            });
+            stored.milestone_details = issue.milestone.as_ref().and_then(|title| {
+                issue
+                    .milestone_details
+                    .clone()
+                    .map(|details| IssueMilestone {
+                        title: title.clone(),
+                        ..details
+                    })
+            });
+            stored
+        }
+
+        /// `pull_request` as the store gives it back.
+        fn stored_pull_request(pull_request: &PullRequest) -> PullRequest {
+            let mut stored = pull_request.clone();
+            stored.labels = first_by(&pull_request.labels, |label| label.name.clone());
+            stored.closes = stored_links(&pull_request.closes);
+            stored.author_details = pull_request.author.as_ref().and_then(|author| {
+                pull_request.author_details.clone().map(|details| Actor {
+                    login: author.clone(),
+                    ..details
+                })
+            });
+            stored
+        }
+
+        /// Every row of the comment table.
+        fn comment_rows(mirror: &Mirror) -> rusqlite::Result<Vec<Comment>> {
+            mirror
+                .connection
+                .prepare(
+                    "SELECT id, issue, author, author_association, created_at, updated_at, body
+                     FROM comment ORDER BY id",
+                )?
+                .query_map([], |row| {
+                    Ok(Comment {
+                        id: row.get::<_, i64>(0)?.unsigned_abs(),
+                        issue: row.get::<_, i64>(1)?.unsigned_abs(),
+                        author: row.get(2)?,
+                        author_association: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        body: row.get(6)?,
+                    })
+                })?
+                .collect()
+        }
+
+        /// The tables with a row that no stored issue or pull request owns.
+        fn tables_with_orphans(mirror: &Mirror) -> rusqlite::Result<Vec<&'static str>> {
+            let issue = "number NOT IN (SELECT number FROM issue)";
+            let pull_request = "number NOT IN (SELECT number FROM pull_request)";
+            let parent = "parent_repo <> 'r' OR parent_number NOT IN (SELECT number FROM issue)";
+            let blocked = "repo <> 'r' OR number NOT IN (SELECT number FROM issue)";
+            let mut tables = Vec::new();
+            for (table, orphan) in [
+                ("issue_label", issue),
+                ("issue_assignee", issue),
+                ("project_items", issue),
+                ("sub_issue", parent),
+                ("blocked_by", blocked),
+                ("pull_request_label", pull_request),
+                ("closes", pull_request),
+            ] {
+                let query = format!("SELECT count(*) FROM {table} WHERE {orphan}");
+                let count: i64 = mirror.connection.query_row(&query, [], |row| row.get(0))?;
+                if count > 0 {
+                    tables.push(table);
+                }
+            }
+            Ok(tables)
+        }
+
+        /// The store holds what `model` says, and nothing else.
+        fn check(mirror: &Mirror, model: &Model) -> std::result::Result<(), TestCaseError> {
+            prop_assert_eq!(&mirror.snapshot()?.issues, &model.issues);
+            // All numbers that are generated, stored or not.
+            for number in 1..=6 {
+                let issue = mirror.issue(number)?;
+                prop_assert_eq!(issue.as_ref(), model.issues.get(&number));
+            }
+            prop_assert_eq!(tables_with_orphans(mirror)?, Vec::<&str>::new());
+            prop_assert_eq!(index(mirror)?, model.index());
+            let comments: Vec<Comment> = model.comments.values().cloned().collect();
+            prop_assert_eq!(comment_rows(mirror)?, comments);
+            prop_assert_eq!(&mirror.pull_request_snapshot()?.0, &model.pull_requests);
+            let milestones: Vec<MilestoneInfo> = model.milestones.values().cloned().collect();
+            prop_assert_eq!(mirror.stored_milestones()?, milestones);
+            prop_assert_eq!(&mirror.repository()?, &model.repository);
+            prop_assert_eq!(&mirror.blocker_states()?, &model.blockers);
+            prop_assert_eq!(&mirror.sync_state()?, &model.state);
+            let fields = |state: RefreshState| {
+                (
+                    state.last_refresh,
+                    state.poll_interval,
+                    state.last_event_id,
+                    state.comments_since,
+                    state.project_scope,
+                )
+            };
+            let refresh = model.refresh.clone().unwrap_or_default();
+            prop_assert_eq!(fields(mirror.refresh_state()?), fields(refresh));
+            Ok(())
+        }
+
+        fn issues_filter() -> impl Strategy<Value = IssuesFilter> {
+            let states = [StateFilter::Open, StateFilter::Closed, StateFilter::All];
+            let since = option::of((0..2_000_000_000_u64, 0..2_u32));
+            (
+                select(states.to_vec()),
+                option::of(word(&["todo", "Done"])),
+                vec(label_name(), 0..2),
+                option::of(word(&["M1", "M3", "v3", "none"])),
+                option::of(login()),
+                option::of(number()),
+                since,
+                option::of(0..4_usize),
+            )
+                .prop_map(
+                    |(state, status, labels, milestone, assignee, parent, since, limit)| {
+                        IssuesFilter {
+                            state,
+                            status,
+                            labels,
+                            milestone,
+                            assignee,
+                            parent,
+                            updated_since: since
+                                .map(|(seconds, nanos)| UNIX_EPOCH + Duration::new(seconds, nanos)),
+                            limit,
+                        }
+                    },
+                )
+        }
+
+        fn ready_filter() -> impl Strategy<Value = ReadyFilter> {
+            let orders = [ReadyOrder::Number, ReadyOrder::Unblocks];
+            (
+                any::<bool>(),
+                option::of(word(&["M1", "M2", "v3", "none"])),
+                vec(word(&["pbi", "bug", "feature"]), 0..3),
+                vec(word(&["needs-decision", "decision:*"]), 0..3),
+                select(orders.to_vec()),
+            )
+                .prop_map(|(ready_label, milestone, kinds, hold_labels, order)| {
+                    ReadyFilter {
+                        ready_label,
+                        milestone,
+                        kinds,
+                        hold_labels,
+                        order,
+                    }
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+            #[test]
+            fn after_any_updates_the_store_holds_what_they_wrote(updates in updates(1..6)) {
+                let root = Root::new();
+                let mut mirror = root.open(REPO)?;
+                let mut model = Model::default();
+                for update in &updates {
+                    mirror.apply(update)?;
+                    model.apply(update);
+                    check(&mirror, &model)?;
+                }
+            }
+
+            #[test]
+            fn after_a_full_replacement_the_store_holds_exactly_what_it_brought(
+                earlier in updates(1..4),
+                full in any_update(Just(true)),
+            ) {
+                let root = Root::new();
+                let mut mirror = root.open(REPO)?;
+                for update in &earlier {
+                    mirror.apply(update)?;
+                }
+                mirror.apply(&full)?;
+
+                // A model that knows nothing of the earlier updates, but for
+                // what a full replacement may keep.
+                let mut model = Model::default();
+                if full.milestones.is_none() {
+                    let kept = earlier.iter().rev().find_map(|u| u.milestones.as_ref());
+                    model.replace_milestones(kept.map_or(&[], Vec::as_slice));
+                }
+                if full.repository.is_none() {
+                    model.repository = earlier.iter().rev().find_map(|u| u.repository.clone());
+                }
+                if !full.lists {
+                    for update in earlier.iter().filter(|update| update.lists) {
+                        model.state = update.state.clone();
+                    }
+                    let mut refresh = Model::default();
+                    for update in &earlier {
+                        refresh.apply(update);
+                    }
+                    model.refresh = refresh.refresh;
+                }
+                model.apply(&full);
+                check(&mirror, &model)?;
+            }
+
+            #[test]
+            fn the_queries_answer_for_any_store(
+                own in updates(0..4),
+                other in updates(0..3),
+                issues in issues_filter(),
+                ready in ready_filter(),
+            ) {
+                let root = Root::new();
+                let mut mirror = root.open(REPO)?;
+                for update in &own {
+                    mirror.apply(update)?;
+                }
+                let mut linked = root.open("other")?;
+                for update in &other {
+                    linked.apply(update)?;
+                }
+                mirror.issues(&issues)?;
+                mirror.ready(&ready)?;
+                mirror.blocked()?;
+            }
+        }
     }
 }

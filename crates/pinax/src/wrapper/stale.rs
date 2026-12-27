@@ -12,16 +12,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::SystemTime;
 
 use super::mirror::{self, Selector};
 use super::{Gh, log};
 use crate::store::{self, Mirror, PullRequestState};
-use crate::sync::rfc3339;
 
+/// What a line of `errors.log` starts with behind its time; [`crate::report`]
+/// counts these lines.
+pub(super) const NOT_MARKED: &str = "not marked stale: ";
 const DEFAULT_HOST: &str = "github.com";
 /// The URL `gh issue create` or `gh pr create` prints is at the end of this much
 /// output.
@@ -986,18 +987,7 @@ fn mark(host: &str, owner: &str, repo: &str, numbers: Option<&BTreeSet<u64>>) ->
 
 /// Not on stderr: the output of the call stays that of `gh`.
 pub(super) fn report(message: &str) {
-    let Some(directory) = log::directory() else {
-        return;
-    };
-    let _ = fs::create_dir_all(&directory);
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join("errors.log"));
-    if let Ok(mut file) = file {
-        let time = rfc3339(SystemTime::now());
-        let _ = writeln!(file, "{time}\tnot marked stale: {message}");
-    }
+    log::append_error(&format!("{NOT_MARKED}{message}"));
 }
 
 /// Runs the command, passing its output on as it comes and showing each piece
