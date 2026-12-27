@@ -18,6 +18,8 @@ keywords = ["github", "issues", "mirror", "cache", "agents"]
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 clap_complete = "4.6.12"
 pinax = { path = "crates/pinax" }
+# Without `fork` and `timeout`: no test runs in a child process.
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 ring = "0.17.14"
 rusqlite ={ version = "0.44",default-features = false, features = ["bundled"] }
 # The crypto of TLS is `ring`: `aws-lc-rs` needs a C toolchain with cmake.

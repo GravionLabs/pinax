@@ -23,6 +23,7 @@ toml_edit.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 # `trace` lets a test count the statements a query runs.
 rusqlite = { workspace = true, features = ["trace"] }
 serde_json.workspace = true
