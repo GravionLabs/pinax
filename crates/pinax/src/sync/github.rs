@@ -570,7 +570,27 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// The issues `numbers`; a number GitHub no longer has is left out.
+    /// Whether GitHub says that the repository no longer has the issue or pull
+    /// request `number`: REST answers `410` for a deleted and `301` for a
+    /// transferred one. `404` also is the answer for a number GitHub never had,
+    /// so it says nothing.
+    pub(super) fn is_gone(&mut self, number: u64) -> Result<bool> {
+        let url = self.repository_url(&format!("issues/{number}"));
+        let response = self.request(Route::Issues, &url, None)?;
+        let status = response.status().as_u16();
+        match status {
+            301 | 410 => Ok(true),
+            200 | 404 | 451 => Ok(false),
+            _ => match self.read(&url, status, response) {
+                // As for a blocker: a missing permission tells nothing, a spent
+                // quota is a failure of the refresh.
+                Err(error @ Error::Http { status: 403, .. }) if !error.is_outage() => Ok(false),
+                answer => answer.map(|_| false),
+            },
+        }
+    }
+
+    /// The issues `numbers`; a number GraphQL does not know is left out.
     pub(super) fn issues(&mut self, numbers: &[u64]) -> Result<Vec<Issue>> {
         let mut issues = Vec::new();
         for batch in numbers.chunks(BATCH) {
