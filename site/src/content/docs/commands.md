@@ -50,7 +50,9 @@ description: Every command and option of pinax, its output and its exit codes.
 
 The queries are `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search` and `prs`. Each one refreshes the copy first when it is older than `--max-age`. When GitHub cannot be reached or the quota is spent, it answers from the copy, marked as [`stale`](/refresh#when-github-cannot-be-reached); when the refresh fails for another reason, it answers nothing and exits 1.
 
-In the text output, control characters in text from GitHub are replaced by spaces.
+In the text output, control characters in text from GitHub are replaced by spaces. An issue of the queried repository is named `#<nr>`, one of another repository `owner/repo#<nr>`; with [`--owner`](#across-repositories) every issue is named with its repository.
+
+In the text output of `list`, `ready`, `blocked`, `search`, `prs`, `milestone` without a title and `graph`, a query without a result prints nothing on stdout, says so in one sentence on stderr and exits 0. With `--json` an empty result is the usual object and nothing is said on stderr.
 
 ### list
 
@@ -71,10 +73,10 @@ pinax list --state all --limit 20
 | `--parent <nr>` | Only the direct sub-issues of issue `<nr>` of this repository; an unknown number exits 1. |
 | `--updated-since <time>` | Only issues last updated at that time or later: `<n>m`, `<n>h` or `<n>d` before now, a date `YYYY-MM-DD` (UTC) or an RFC 3339 time; anything else exits 2. |
 
-- The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an empty list and exit 0.
+- The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an [empty result](#queries) and exit 0.
 - In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
 - `project_items` lists the Projects of the issue with `owner`, `number` and `status` (`null`: none set), empty in no Project. The text line ends with them, as `(owner/17: Todo)`, `-` for no Status; an issue in no Project has nothing there.
-- `--status` with an unknown name gives an empty list. `ready` and `blocked` ignore the Status, so they can disagree with `list --status`.
+- `--status` with an unknown name gives an empty result. `ready` and `blocked` ignore the Status, so they can disagree with `list --status`.
 
 ### ready
 
@@ -150,7 +152,7 @@ pinax graph --milestone M3
 - A blocker of unknown state counts as open, as in [`blocked`](#blocked).
 - An issue that [`ready`](#ready) lists has the class `ready` and is green.
 - Titles stay text: what Mermaid would read in them is written as entity codes.
-- Without a dependency it prints nothing, says so on stderr and exits 0.
+- Without a dependency it prints nothing, says so on stderr and exits 0, see [Queries](#queries).
 - There is no `--json`.
 
 ### milestone
@@ -184,7 +186,7 @@ pinax search --fts '"release PR" NOT draft' --state all
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
 | `--limit <n>` | At most this many, the best matches (default: 20). |
 
-- Each issue has its number, title, state, labels and a snippet of the match with the matched words between `**`.
+- Each issue has its number, title, state, labels and a snippet of the match. In JSON the matched words of the snippet are between `**`; the text has no mark.
 - The terms are plain words, split at white space. Each one is searched as it stands, and all must occur in an issue: `gh-wrapper` finds the words `gh` and `wrapper` next to each other. `OR`, `NOT`, `AND`, `NEAR`, quotes, `*`, `:` and brackets have no special meaning. Case and diacritics are ignored.
 - A term without a letter or digit is left out. When none is left, the command exits 2 with `no word to search for`.
 - With `--fts` the terms are joined with spaces and passed on in FTS5 query syntax: words that must all occur, `"a phrase"`, `OR`, `NOT`, a prefix `word*` and a column `title:`, `body:` or `comments:`. Quote the query for the shell. A query that is no valid FTS5 syntax exits 2 with the reason.
