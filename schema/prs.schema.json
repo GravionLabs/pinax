@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/prs.schema.json",
   "title": "pinax prs --json",
-  "description": "Pull requests, the most recently updated first.",
+  "description": "Pull requests, the most recently updated first; with --owner over all repositories.",
   "type": "object",
   "required": [
     "as_of",
@@ -15,16 +15,37 @@
         "string",
         "null"
       ],
-      "description": "When the store was last refreshed, RFC 3339."
+      "description": "When the oldest store the answer read was last refreshed, RFC 3339."
     },
     "stale": {
       "type": "boolean",
-      "description": "True when GitHub could not be reached or its quota was spent, so that the answer is from the copy as of the last refresh; left out otherwise."
+      "description": "True when GitHub could not be reached or its quota was spent, so that the answer is from the copy as of the last refresh; left out otherwise. With --owner, for at least one repository."
     },
     "result": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/pull_request"
+      }
+    },
+    "failed": {
+      "type": "array",
+      "description": "With --owner, the repositories that could not be refreshed or read, each answered by nothing; the others answer.",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "owner/repo"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
       }
     }
   },
@@ -165,6 +186,10 @@
           "items": {
             "$ref": "#/$defs/link"
           }
+        },
+        "repo": {
+          "type": "string",
+          "description": "owner/repo; only with --owner."
         }
       }
     },

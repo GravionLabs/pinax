@@ -366,6 +366,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "pinax",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

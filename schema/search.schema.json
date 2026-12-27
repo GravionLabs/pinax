@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/search.schema.json",
   "title": "pinax search --json",
-  "description": "Issues whose title, body or comments match the query, the best match by bm25 first.",
+  "description": "Issues whose title, body or comments match the query, the best match by bm25 first; with --owner the most recently updated first.",
   "type": "object",
   "required": [
     "as_of",
@@ -19,12 +19,33 @@
     },
     "stale": {
       "type": "boolean",
-      "description": "True when GitHub could not be reached or its quota was spent, so that the answer is from the copy as of the last refresh; left out otherwise."
+      "description": "True when GitHub could not be reached or its quota was spent, so that the answer is from the copy as of the last refresh; left out otherwise. With --owner, for at least one repository."
     },
     "result": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/hit"
+      }
+    },
+    "failed": {
+      "type": "array",
+      "description": "With --owner, the repositories that could not be refreshed or read, each answered by nothing; the others answer.",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "owner/repo"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
       }
     }
   },
@@ -62,6 +83,10 @@
         "snippet": {
           "type": "string",
           "description": "The words around the match in the title, body or comments; the matched words are between `**`."
+        },
+        "repo": {
+          "type": "string",
+          "description": "owner/repo; only with --owner."
         }
       }
     }
