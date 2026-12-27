@@ -880,6 +880,43 @@ without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates
     Ok(())
 }
 
+#[test]
+fn counts_each_kind_of_missing_under_its_name() -> TestResult {
+    let state = State::new("missing-kinds")?;
+    let log = [
+        "missing:branch",
+        "missing",
+        "missing:current",
+        "missing:number",
+        "missing:current",
+    ]
+    .map(|reason| {
+        let time = format!("{DAY}T07:00:00Z");
+        let line = line(&time, "/w/a", "claude", "-", "pr view", "pass");
+        format!("{line}\t{reason}")
+    })
+    .join("\n");
+    fs::write(state.calls(DAY), log)?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "not from the mirror: 5 calls: missing:current 2, missing 1, missing:branch 1, missing:number 1"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        state.json(DAY)?["not_mirrored"]["reasons"],
+        json!([
+            {"reason": "missing:current", "calls": 2},
+            {"reason": "missing", "calls": 1},
+            {"reason": "missing:branch", "calls": 1},
+            {"reason": "missing:number", "calls": 1}
+        ])
+    );
+    Ok(())
+}
+
 /// The plain `refresh` is what an older pinax logged.
 #[test]
 fn names_the_repositories_whose_refresh_failed() -> TestResult {

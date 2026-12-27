@@ -958,13 +958,14 @@ impl Mirror {
     }
 
     /// The numbers of the issues whose title, body or comments match the FTS5
-    /// `query`, best first by `bm25`, each with a snippet of the match between
-    /// `**`; only those in `state` when there is one, at most `limit`.
+    /// `query`, best first by `bm25`, each with a snippet of the match with
+    /// `mark` around the matched words; only those in `state` when there is one, at most `limit`.
     pub(crate) fn search_index(
         &self,
         query: &str,
         state: Option<State>,
         limit: Option<usize>,
+        mark: &str,
     ) -> Result<Vec<(u64, String)>> {
         let limit = limit.map_or(Ok(-1), |limit| {
             i64::try_from(limit).map_err(|error| {
@@ -972,14 +973,14 @@ impl Mirror {
             })
         })?;
         let mut statement = self.connection.prepare(
-            "SELECT s.rowid, snippet(issue_search, -1, '**', '**', '…', 16)
+            "SELECT s.rowid, snippet(issue_search, -1, ?4, ?4, '…', 16)
              FROM issue_search s JOIN issue i ON i.number = s.rowid
              WHERE issue_search MATCH ?1 AND (?2 IS NULL OR i.state = ?2)
              ORDER BY bm25(issue_search), s.rowid
              LIMIT ?3",
         )?;
         let hits = statement
-            .query_map(params![query, state.map(state_name), limit], |row| {
+            .query_map(params![query, state.map(state_name), limit, mark], |row| {
                 Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
