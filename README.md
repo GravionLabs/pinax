@@ -64,6 +64,12 @@ The [documentation](https://gravionlabs.github.io/pinax/) has the rest:
 - [Refresh and freshness](https://gravionlabs.github.io/pinax/refresh)
 - [Rust library](https://gravionlabs.github.io/pinax/library)
 
+## Development
+
+[AGENTS.md](AGENTS.md) has the rules and the commands that verify a change.
+
+CI tests a pull request on Linux. macOS and Windows run too when the changed code differs per system, or when a `Cargo.toml`, the lockfile, the toolchain or `ci.yml` changed; a change of documents runs no Rust job. After the merge and for a release all three run. The label `ci:all-systems` runs all three once, for the present head of a pull request; to repeat it after a push, remove it and set it again.
+
 ## License
 
 Licensed under either of

@@ -79,8 +79,8 @@ expect() {
 new() { echo "mkdir -p '$(dirname "$1")' && echo x > '$1'"; }
 replace() { echo "sed -i.bak 's/$1/$2/' crates/pinax/src/lib.rs && rm crates/pinax/src/lib.rs.bak"; }
 
-for file in README.md AGENTS.md docs/adr/0003-x.md site/src/x.md cliff.toml .github/workflows/pages.yml; do expect "$file" '[]' "$(new "$file")"; done
-for file in crates/pinax/src/new.rs schema/x.schema.json crates/pinax-cli/tests/help.txt .github/new; do expect "$file" "$linux" "$(new "$file")"; done
+for file in README.md docs/adr/0003-x.md site/src/x.md cliff.toml .github/workflows/pages.yml; do expect "$file" '[]' "$(new "$file")"; done
+for file in crates/pinax/src/new.rs schema/x.schema.json AGENTS.md docs/agents-md-refs/x.md crates/pinax-cli/tests/help.txt .github/new; do expect "$file" "$linux" "$(new "$file")"; done
 for file in Cargo.toml crates/pinax/Cargo.toml rust-toolchain.toml .cargo/config.toml .github/workflows/ci.yml; do expect "$file" "$all" "$(new "$file")"; done
 expect "a document and code" "$linux" "$(new docs/x.md) && $(new crates/pinax/src/new.rs)"
 
