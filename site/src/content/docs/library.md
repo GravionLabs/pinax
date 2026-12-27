@@ -80,7 +80,7 @@ The queries answer from the copy alone: unlike the CLI, they do not refresh firs
 ```rust
 use pinax::{Mirror, ReadyFilter, ready_across};
 
-fn ready_of_owner() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mirrors = Mirror::all_of("github.com", "GravionLabs")?;
     for mirror in &mut mirrors {
         // By age; a copy that cannot be refreshed is asked as it is.
