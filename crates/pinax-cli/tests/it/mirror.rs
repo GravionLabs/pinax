@@ -1071,7 +1071,7 @@ fn assert_says(fixture: &Fixture, args: &[&str], sentence: &str) -> TestResult {
     assert_eq!(out.status.code(), Some(0), "{args:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
     let expected = format!("pinax: {sentence}\n");
-    assert_eq!(String::from_utf8_lossy(&out.stderr), expected, "{args:?}");
+    assert_eq!(without_first_sync(&out.stderr), expected, "{args:?}");
     Ok(())
 }
 
