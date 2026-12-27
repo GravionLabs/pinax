@@ -11,12 +11,12 @@ use pinax::{
     PullRequestStateFilter, PullRequestsFilter, SearchFilter, State, StateFilter, SyncState,
 };
 
-type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+pub(crate) type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = env::temp_dir().join(format!(
             "pinax-test-{}-{}",
@@ -27,7 +27,7 @@ impl TempDir {
         Ok(Self(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

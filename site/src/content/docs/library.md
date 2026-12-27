@@ -73,6 +73,42 @@ A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirr
 
 The queries answer from the copy alone: unlike the CLI, they do not refresh first. Each of `ready`, `blocked`, `show`, `tree`, `milestone`, `milestones` and `issues` returns an `Answer` with `as_of` and `result`; the result of `show`, `tree` and `milestone` is `None` when there is no such issue or milestone.
 
+## The copies of an owner
+
+`ready_across`, `blocked_across`, `milestone_across` and `milestones_across` answer `ready`, `blocked`, one milestone and all milestones over several copies, as the `--owner` option of the CLI does. They take the mirrors, usually those of `Mirror::all_of`, and like the other queries they refresh none: refresh each first, as you need it.
+
+```rust
+use pinax::{Mirror, ReadyFilter, ready_across};
+
+fn ready_of_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mirrors = Mirror::all_of("github.com", "GravionLabs")?;
+    for mirror in &mut mirrors {
+        // By age; a copy that cannot be refreshed is asked as it is.
+        if let Err(error) = mirror.refresh_by_age_in(&pinax::sync::System, None, None) {
+            eprintln!("{}: {error}", mirror.full_name());
+        }
+    }
+    let answer = ready_across(&mirrors, &ReadyFilter::default());
+    println!("as of {:?}", answer.as_of);
+    for issue in answer.result {
+        println!("{}#{}  {}", issue.repo, issue.item.number, issue.item.title);
+    }
+    for failed in answer.failed {
+        eprintln!("{}: {}", failed.repo, failed.error);
+    }
+    Ok(())
+}
+```
+
+Each returns an `Across`:
+
+- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it.
+- `as_of`: that of the oldest copy in `answered`.
+- `failed`: the copies that could not be read, each a `Failed` with `repo` and `error`. The others still answer.
+- `answered`: the repositories whose answer is in `result`. With a milestone, `ready_across` leaves out the copies without it.
+
+A store that was never refreshed is no copy and is left out. A refresh that fails is not part of the answer: `failed` holds only what could not answer. `Mirror::all_of` fails as a whole for a store that cannot be opened; `Mirror::each_of` opens each on its own.
+
 ## Issue details
 
 Beside the names in `author`, `milestone`, `labels` and `assignees`, an `Issue` holds the details `gh issue view --json` prints for them:
