@@ -15,7 +15,8 @@ use pinax::sync::{Api, Environment, Token};
 use pinax::{
     Actor, Comment, Cost, Count, IssueMilestone, IssueRef, IssuesFilter, Label, MilestoneInfo,
     Mirror, Outcome, ProjectItem, PullRequest, PullRequestState, PullRequestStateFilter,
-    PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, State, StateFilter,
+    PullRequestsFilter, ReadyFilter, Refresh, RefreshOptions, RepositoryInfo, SearchFilter, State,
+    StateFilter,
 };
 use serde_json::{Value, json};
 
@@ -148,6 +149,9 @@ struct Data {
     /// Numbers that the queries by number do not know, although the lists have
     /// them.
     unknown: BTreeSet<u64>,
+    /// The status of `GET /repos/o/r/issues/n` for a number GitHub no longer
+    /// has: `410` deleted, `301` transferred.
+    gone: BTreeMap<u64, u16>,
     /// (id, issue or pull request number), oldest first.
     events: Vec<(u64, u64)>,
     events_per_page: usize,
@@ -160,12 +164,20 @@ struct Data {
     poll_intervals: BTreeMap<&'static str, u64>,
     /// Replaces the `Link` header of the list with this route.
     next_link: Option<(&'static str, String)>,
+    /// The server the lists redirect to with `301`, as after a rename.
+    moved_to: Option<String>,
+    /// What GraphQL names the repository when asked for its name alone; `None`
+    /// when it does not know the old one.
+    new_name: Option<&'static str>,
     /// The lists that answer `500`, by their route.
     broken: Vec<&'static str>,
     /// Holds back some of the answers.
     pace: Option<Arc<Pace>>,
     /// Holds back requests until enough of them are there at once.
     meeting: Option<Arc<Meeting>>,
+    /// Made once, right after a page of all pull requests has its answer; the
+    /// pages of all issues are answered after it.
+    after_pull_requests: Option<fn(&mut Data)>,
     /// A request with this text in its path or body is answered this much later.
     slow_request: Option<(&'static str, Duration)>,
     requests: Vec<Request>,
@@ -426,6 +438,15 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         meeting.arrive()?;
     }
     let body = String::from_utf8_lossy(&body).into_owned();
+    if body.contains("issues(first: 100") {
+        let waited = Instant::now();
+        while locked().after_pull_requests.is_some() {
+            if waited.elapsed() > Duration::from_secs(5) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     let mut data = locked();
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     let if_none_match = headers.get("if-none-match").cloned();
@@ -456,6 +477,11 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         extra = format!("{extra}{}", quota_headers(resource, used));
     }
     extra.push_str(&data.headers);
+    if body.contains("pullRequests(first")
+        && let Some(change) = data.after_pull_requests.take()
+    {
+        change(&mut data);
+    }
     let slow_request = data
         .slow_request
         .filter(|slow| path.contains(slow.0) || body.contains(slow.0));
@@ -511,6 +537,10 @@ fn route(
     let (status, answer) = if let Some(refused) = refusal(data, path, body) {
         extra = refused.0;
         (refused.1, refused.2)
+    } else if method == "POST" && body.contains("{ nameWithOwner }") {
+        let repository = data.new_name.map(|name| json!({ "nameWithOwner": name }));
+        let answer = json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } });
+        (200, answer.to_string())
     } else if method == "POST" {
         (200, graphql(data, access, body.as_bytes()).to_string())
     } else if !access {
@@ -520,6 +550,9 @@ fn route(
             Some(answer) => (200, answer.to_string()),
             None => (404, json!({ "message": "Not Found" }).to_string()),
         }
+    } else if let (Some(_), Some(target)) = (list, &data.moved_to) {
+        extra = format!("Location: {target}/repositories/1/moved\r\n");
+        (301, json!({ "message": "Moved Permanently" }).to_string())
     } else if list.is_some_and(|list| data.broken.contains(&list)) {
         (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
@@ -591,6 +624,15 @@ fn checksum(text: &str) -> u64 {
 fn single(data: &Data, path: &str) -> (u16, String) {
     if let Some((status, message)) = data.elsewhere_refusal {
         return (status, json!({ "message": message }).to_string());
+    }
+    if let Some(number) = path.strip_prefix("/repos/o/r/issues/") {
+        let number = number.parse().unwrap_or(0);
+        if let Some(&status) = data.gone.get(&number) {
+            return (status, json!({ "message": "gone" }).to_string());
+        }
+        if data.issues.contains_key(&number) || data.pull_requests.contains_key(&number) {
+            return (200, json!({ "number": number }).to_string());
+        }
     }
     match data.elsewhere.get(path.trim_start_matches("/repos/")) {
         Some((state, reason)) => {
@@ -744,7 +786,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
         return json!({ "data": null, "errors": [insufficient_scopes()] });
     }
     let mut errors: Vec<_> = refusal.map(refusal_error).into_iter().collect();
-    let repository = if query.contains("newest:") {
+    let repository = if query.contains("issues(first: 100") {
         errors.extend(data.page_errors.iter().cloned());
         issue_page(data, query, variables)
     } else if query.contains("pullRequests(") {
@@ -753,7 +795,12 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .iter()
             .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
             .collect();
-        json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
+        let mut repository =
+            json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } });
+        if query.contains("newest:") {
+            repository["newest"] = newest(data);
+        }
+        repository
     } else if query.contains("page: ") {
         further_page(data, query, variables)
     } else {
@@ -791,6 +838,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
 }
 
+/// The newest `updatedAt` of an issue, as the queries of a full sync ask it.
+fn newest(data: &Data) -> Value {
+    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
+    let nodes: Vec<_> = newest
+        .map(|at| json!({ "updatedAt": at }))
+        .into_iter()
+        .collect();
+    json!({ "nodes": nodes })
+}
+
 /// A page of the full sync of issues.
 fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
     let after = cursor(variables);
@@ -801,9 +858,8 @@ fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
         .take(1)
         .map(|(number, issue)| node(data, *number, issue, query))
         .collect();
-    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
     let mut repository = json!({
-        "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
+        "newest": newest(data),
         "issues": {
             "nodes": nodes,
             "pageInfo": {
@@ -1016,6 +1072,9 @@ struct FakeEnvironment {
     /// How far each look at the clock moves it.
     tick: Duration,
     refresh_wait: Duration,
+    /// What it is instead from the second time it is asked on.
+    later_wait: Option<Duration>,
+    waits_asked: Cell<usize>,
     /// Told when a refresh is about to ask GitHub.
     asking: Option<mpsc::Sender<()>>,
 }
@@ -1035,6 +1094,8 @@ impl FakeEnvironment {
             now: Cell::new(UNIX_EPOCH + Duration::from_hours(499_368)),
             tick: Duration::ZERO,
             refresh_wait: Duration::from_mins(1),
+            later_wait: None,
+            waits_asked: Cell::new(0),
             asking: None,
         }
     }
@@ -1096,7 +1157,10 @@ impl Environment for FakeEnvironment {
     }
 
     fn refresh_wait(&self) -> Duration {
-        self.refresh_wait
+        let before = self.waits_asked.replace(self.waits_asked.get() + 1);
+        self.later_wait
+            .filter(|_| before > 0)
+            .unwrap_or(self.refresh_wait)
     }
 }
 
@@ -2633,7 +2697,8 @@ fn a_connection_not_established_after_5_s_is_an_outage() -> TestResult {
     assert!(error.is_outage(), "{error}");
     let waited = started.elapsed();
     assert!(waited >= Duration::from_secs(4), "{waited:?}: {error}");
-    assert!(waited < Duration::from_secs(15), "{waited:?}: {error}");
+    // The limit of the connection ended it, not the longer one of the request.
+    assert!(error.to_string().contains("timeout: connect"), "{error}");
     Ok(())
 }
 
@@ -3313,6 +3378,30 @@ fn a_store_removed_during_a_refresh_is_not_reported_as_refreshed() -> TestResult
     Ok(())
 }
 
+/// A refresh while the caller holds the refresh lock, and how often it asked
+/// how long to wait for it. Every wait after the first one is allowed an hour,
+/// so a refresh that returns did not take that: one that does fails here.
+fn refresh_beside_the_lock(
+    fixture: &mut Fixture,
+) -> Result<(Refresh, usize), Box<dyn Error + Send + Sync>> {
+    fixture.environment.later_wait = Some(Duration::from_hours(1));
+    fixture.environment.wait(31);
+    fixture.environment.waits_asked.set(0);
+    let environment = fixture.environment.clone();
+    let mut mirror = fixture.mirror()?;
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let refresh = mirror.refresh_in(&environment, &RefreshOptions::default());
+        // Nobody listens any more once the test gave up.
+        let _ = done.send((refresh, environment.waits_asked.get()));
+    });
+    // Ends a hang; it says nothing about how fast a refresh is.
+    let (refresh, asked) = result
+        .recv_timeout(Duration::from_mins(1))
+        .map_err(|_| "the refresh still waits for the lock")?;
+    Ok((refresh?, asked))
+}
+
 #[test]
 fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     let mut fixture = Fixture::synced()?;
@@ -3321,13 +3410,13 @@ fn a_lock_held_longer_than_the_limit_does_not_fail_the_refresh() -> TestResult {
     lock.try_lock()?;
     let started = Instant::now();
 
-    let refresh = fixture.refresh()?;
+    let (refresh, asked) = refresh_beside_the_lock(&mut fixture)?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
     // One wait, not a second one after the store is written.
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert_eq!(asked, 1);
     Ok(())
 }
 
@@ -3340,12 +3429,14 @@ fn a_first_refresh_waits_only_briefly_after_the_limit() -> TestResult {
     lock.try_lock()?;
     let started = Instant::now();
 
-    let refresh = fixture.refresh()?;
+    let (refresh, asked) = refresh_beside_the_lock(&mut fixture)?;
 
     assert_eq!(refresh.outcome, Outcome::Full);
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    // It asked again after the store was written, was allowed an hour and did
+    // not take it.
+    assert_eq!(asked, 2);
     Ok(())
 }
 
@@ -3355,14 +3446,15 @@ fn a_young_copy_is_answered_without_the_lock() -> TestResult {
     fixture.environment.refresh_wait = Duration::from_secs(5);
     let lock = fs::File::open(refresh_lock(&fixture))?;
     lock.try_lock()?;
-    let started = Instant::now();
+    let asked = fixture.environment.waits_asked.get();
 
     let refresh = fixture
         .mirror()?
         .refresh_in(&fixture.environment, &RefreshOptions::default())?;
 
     assert_eq!(refresh.outcome, Outcome::Skipped);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // It never asked how long to wait for the lock.
+    assert_eq!(fixture.environment.waits_asked.get(), asked);
     Ok(())
 }
 
@@ -4053,6 +4145,182 @@ fn a_rate_limit_answer_to_one_of_the_parallel_blockers_starts_the_wait() -> Test
     assert!(fixture.refresh().is_err());
 
     assert_eq!(fixture.server.take_requests().len(), 0);
+    Ok(())
+}
+
+/// The first request of each of the three lists of a full resync: the query for
+/// the issues, the one for the pull requests and the comments.
+fn is_full_read(method: &str, path: &str) -> bool {
+    method == "POST" || path.contains("/issues/comments?")
+}
+
+/// A synced repository with [`change_everything`], in which the issues and the
+/// comments have two pages or more, and the first requests of the three lists of
+/// a full resync are held until all three have arrived.
+fn changed_before_a_full_resync() -> Result<(Fixture, Arc<Meeting>), Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::synced()?;
+    let meeting = Meeting::new(3, is_full_read);
+    {
+        let mut data = fixture.server.data();
+        change_everything(&mut data);
+        data.comments.insert(2, fake_comment(2, 5));
+        data.comments_per_page = 1;
+        data.meeting = Some(Arc::clone(&meeting));
+    }
+    Ok((fixture, meeting))
+}
+
+fn full_resync(fixture: &Fixture) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+    let full = RefreshOptions {
+        full: true,
+        force: true,
+        ..RefreshOptions::default()
+    };
+    Ok(fixture.mirror()?.refresh_in(&fixture.environment, &full)?)
+}
+
+#[test]
+fn a_full_resync_reads_its_three_lists_at_the_same_time() -> TestResult {
+    let (fixture, meeting) = changed_before_a_full_resync()?;
+
+    let refresh = full_resync(&fixture)?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    // No list has two pages under way.
+    assert_eq!(meeting.most(), 3);
+    // The events, two pages of comments and the milestones; three pages of
+    // issues, their three further pages of labels and the pull requests.
+    assert_eq!(refresh.cost.rest_calls, 4);
+    assert_eq!(refresh.cost.graphql_points, 7);
+    assert_changed_but_comments(&fixture)?;
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4"]);
+    assert_eq!(bodies(&fixture, 2)?, ["comment 5"]);
+    Ok(())
+}
+
+/// The issues and milestones of [`change_everything`] are in the copy.
+fn assert_changed_but_comments(fixture: &Fixture) -> TestResult {
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(1)?.ok_or("no issue 1")?.body, "edited");
+    let parent = mirror.issue(2)?.ok_or("no issue 2")?;
+    assert_eq!(parent.sub_issues, [reference("r", 1)]);
+    assert_eq!(milestones(fixture)?, [(1, "M001".to_owned(), State::Open)]);
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_changed_during_a_full_resync_is_read_by_the_next_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests
+            .insert(7, fake_pull_request("2026-12-01T00:00:00Z"));
+        data.after_pull_requests = Some(|data| {
+            if let Some(pull_request) = data.pull_requests.get_mut(&7) {
+                pull_request.state = "CLOSED";
+                "2026-12-10T00:00:00Z".clone_into(&mut pull_request.updated_at);
+            }
+            update_issue(data, 1, "2026-12-10T00:00:01Z");
+        });
+    }
+    full_resync(&fixture)?;
+    // The page was answered before the change.
+    assert_eq!(pull_requests(&fixture)?, [(7, PullRequestState::Open)]);
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(pull_requests(&fixture)?, [(7, PullRequestState::Closed)]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_read_of_a_full_resync_waits_for_the_others_and_the_first_is_reported() -> TestResult {
+    let issues = Refused::new("issues(first: 100", 500, "", "no issues");
+    let pulls = Refused::new("pullRequests(", 500, "", "no pull requests");
+    let comments = Refused::new("/issues/comments?", 500, "", "no comments");
+    // The refused reads, the error that is returned, and the REST calls and
+    // GraphQL points of all of them: those that do not fail read all pages.
+    for (refused, message, calls, points) in [
+        (
+            vec![comments.clone(), pulls.clone(), issues.clone()],
+            "no issues",
+            2,
+            0,
+        ),
+        (
+            vec![comments.clone(), pulls.clone()],
+            "no pull requests",
+            2,
+            6,
+        ),
+        (vec![issues], "no issues", 3, 1),
+        (vec![pulls], "no pull requests", 3, 6),
+        (vec![comments], "no comments", 2, 7),
+    ] {
+        let (fixture, _) = changed_before_a_full_resync()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refused;
+            // The issues are answered last.
+            data.slow_request = Some(("issues(first: 100", Duration::from_millis(200)));
+        }
+        let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let mirror = fixture.mirror()?;
+            Ok((
+                mirror.sync_state()?,
+                mirror.issue(1)?,
+                mirror.issue(2)?,
+                bodies(&fixture, 1)?,
+                pull_requests(&fixture)?,
+            ))
+        };
+        let before = copy()?;
+
+        let Err(error) = full_resync(&fixture) else {
+            return Err("the refresh did not fail".into());
+        };
+
+        assert!(error.to_string().ends_with(message), "{error}");
+        assert_eq!(copy()?, before, "{message}");
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        let last = log.lines().last().ok_or("an empty log")?;
+        let columns: Vec<_> = last.split('\t').skip(2).take(2).collect();
+        assert_eq!(columns, [calls.to_string(), points.to_string()], "{log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_read_of_a_full_resync_stops_the_others() -> TestResult {
+    for refused in ["issues(first: 100", "pullRequests(", "/issues/comments?"] {
+        let (fixture, _) = changed_before_a_full_resync()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = vec![Refused::new(
+                refused,
+                429,
+                "retry-after: 600\r\n",
+                "slow down",
+            )];
+            // The others have their answers after the refusal, and further
+            // pages to read.
+            if refused != "issues(first: 100" {
+                data.slow_request = Some(("issues(first: 100", Duration::from_millis(200)));
+            }
+            if refused != "/issues/comments?" {
+                data.slow = Some(("comments", Duration::from_millis(200)));
+            }
+        }
+        fixture.server.take_requests();
+
+        assert!(full_resync(&fixture).is_err(), "{refused}");
+
+        // The events and the first page of each of the three.
+        assert_eq!(fixture.server.take_requests().len(), 4, "{refused}");
+        assert!(full_resync(&fixture).is_err(), "{refused}");
+        assert_eq!(fixture.server.take_requests().len(), 0, "{refused}");
+    }
     Ok(())
 }
 
@@ -5701,4 +5969,279 @@ fn a_pause_that_cannot_be_recorded_does_not_change_the_error() -> TestResult {
     fixture.environment.wait(31);
     fail_once(&fixture, 502)?;
     paused_for(&fixture, 30)
+}
+
+#[test]
+fn a_moved_repository_fails_the_refresh_and_names_the_new_one() -> TestResult {
+    // GraphQL may answer with the new name, with none or with the old one.
+    for (new_name, hint) in [
+        (Some("new-owner/new-repo"), " to new-owner/new-repo"),
+        (None, ""),
+        (Some("O/R"), ""),
+    ] {
+        for full in [false, true] {
+            let fixture = Fixture::synced()?;
+            let target = FakeGitHub::start("secret-token")?;
+            {
+                let mut data = fixture.server.data();
+                data.moved_to = Some(target.url.clone());
+                data.new_name = new_name;
+            }
+            let before = fixture.mirror()?.sync_state()?;
+            fixture.environment.wait(31);
+            let options = RefreshOptions {
+                full,
+                ..RefreshOptions::default()
+            };
+
+            let error = fixture
+                .mirror()?
+                .refresh_in(&fixture.environment, &options)
+                .err()
+                .ok_or("the refresh succeeded")?;
+
+            assert!(!error.is_outage(), "{error}");
+            let reason = error.to_string();
+            let said = format!("answered 301 the repository was renamed or transferred{hint}");
+            assert!(reason.ends_with(&said), "{reason}");
+            let status = fixture.mirror()?.status()?;
+            // The record leaves out the parameters of the URL.
+            let recorded = status.last_failure_reason.ok_or("no reason")?;
+            assert!(recorded.ends_with(&said), "{recorded}");
+            assert_eq!(fixture.mirror()?.sync_state()?, before);
+            let requests = fixture.server.take_requests();
+            let asked = requests.iter().filter(|request| request.method == "POST");
+            assert_eq!(asked.count(), 1, "{requests:?}");
+            assert!(target.take_requests().is_empty());
+        }
+    }
+    Ok(())
+}
+
+/// The requests that confirm over REST whether the repository still has `number`.
+fn confirmations(requests: &[Request], number: u64) -> usize {
+    let path = format!("/repos/o/r/issues/{number}");
+    requests
+        .iter()
+        .filter(|request| request.path == path)
+        .count()
+}
+
+/// The open issue 2 with a comment, a parent, a sub-issue and an issue it blocks.
+fn linked_issue() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        for (number, issue) in &mut data.issues {
+            issue.open = true;
+            issue.parent = None;
+            issue.sub_issues = Vec::new();
+            issue.blocked_by = Vec::new();
+            if *number == 1 {
+                issue.sub_issues = vec![("r".to_owned(), 2)];
+                issue.blocked_by = vec![("r".to_owned(), 2)];
+            } else if *number == 2 {
+                issue.parent = Some(("r".to_owned(), 1));
+                issue.sub_issues = vec![("r".to_owned(), 3)];
+            } else if *number == 3 {
+                issue.parent = Some(("r".to_owned(), 2));
+            }
+        }
+        data.comments.insert(20, fake_comment(2, 20));
+        let mut pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+        pull_request.closes = vec![("r".to_owned(), 2)];
+        data.pull_requests.insert(4, pull_request);
+    }
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+/// What GitHub makes of the repository when issue 2 leaves it.
+fn remove_issue_2(data: &mut Data, status: u16) {
+    data.issues.remove(&2);
+    data.comments.remove(&20);
+    data.gone.insert(2, status);
+    for (number, issue) in &mut data.issues {
+        issue.sub_issues.retain(|link| link.1 != 2);
+        issue.blocked_by.retain(|link| link.1 != 2);
+        if *number == 3 {
+            issue.parent = None;
+        }
+    }
+}
+
+fn assert_issue_2_is_gone(fixture: &Fixture) -> TestResult {
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(2)?.is_none());
+    assert_eq!(mirror.comments(2)?.len(), 0);
+    let first = mirror.issue(1)?.ok_or("no 1")?;
+    assert!(first.sub_issues.is_empty(), "{:?}", first.sub_issues);
+    assert!(first.blocked_by.is_empty(), "{:?}", first.blocked_by);
+    assert_eq!(mirror.issue(3)?.ok_or("no 3")?.parent, None);
+    let pulls = mirror.pull_requests(&all_pull_requests())?.result;
+    assert!(pulls.iter().all(|pull| pull.closes.is_empty()));
+    assert!(!ready(fixture)?.contains(&2));
+    for text in ["\"comment 20\"", "\"body 2\""] {
+        assert!(
+            mirror
+                .search(text, &SearchFilter::default())?
+                .result
+                .is_empty(),
+            "{text}"
+        );
+    }
+    assert!(mirror.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_marked_issue_that_was_deleted_or_transferred_leaves_the_copy() -> TestResult {
+    // `410` for a deleted issue, `301` for a transferred one.
+    for status in [410, 301] {
+        let fixture = linked_issue()?;
+        for text in ["\"comment 20\"", "\"body 2\""] {
+            let found = fixture
+                .mirror()?
+                .search(text, &SearchFilter::default())?
+                .result;
+            assert_eq!(found.len(), 1, "{status} {text}");
+        }
+        remove_issue_2(&mut fixture.server.data(), status);
+        fixture.mirror()?.mark_stale(&[2])?;
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+        assert_issue_2_is_gone(&fixture)?;
+        let requests = fixture.server.take_requests();
+        assert_eq!(confirmations(&requests, 2), 1, "{status}");
+        // The issues that linked to it are read again.
+        assert_eq!(asked(&requests, 1), (true, false), "{status}");
+        assert_eq!(asked(&requests, 3), (true, false), "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_removed_issue_that_an_event_names_leaves_the_copy() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        remove_issue_2(&mut data, 410);
+        data.events.push((900, 2));
+        // The list of the comments still has one, in the same refresh.
+        data.comments.insert(20, fake_comment(2, 20));
+    }
+
+    forced(&fixture, &fixture.environment, "r")?;
+
+    assert_issue_2_is_gone(&fixture)
+}
+
+#[test]
+fn links_to_a_removed_issue_go_although_the_reread_issues_still_name_them() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues.remove(&2);
+        data.gone.insert(2, 410);
+    }
+    fixture.mirror()?.mark_stale(&[2])?;
+
+    fixture.refresh()?;
+
+    let mirror = fixture.mirror()?;
+    let first = mirror.issue(1)?.ok_or("no 1")?;
+    assert!(first.sub_issues.is_empty(), "{:?}", first.sub_issues);
+    assert!(first.blocked_by.is_empty(), "{:?}", first.blocked_by);
+    assert_eq!(mirror.issue(3)?.ok_or("no 3")?.parent, None);
+    Ok(())
+}
+
+#[test]
+fn a_stored_issue_stays_unless_github_says_it_is_gone() -> TestResult {
+    // GraphQL does not know it; REST still has it, or answers `404`.
+    for status in [200, 404] {
+        let fixture = linked_issue()?;
+        {
+            let mut data = fixture.server.data();
+            data.unknown.insert(2);
+            if status == 404 {
+                data.issues.remove(&2);
+            }
+        }
+        fixture.mirror()?.mark_stale(&[2])?;
+
+        fixture.refresh()?;
+
+        let mirror = fixture.mirror()?;
+        assert!(mirror.issue(2)?.is_some(), "{status}");
+        assert_eq!(mirror.comments(2)?.len(), 1, "{status}");
+        let requests = fixture.server.take_requests();
+        assert_eq!(confirmations(&requests, 2), 1, "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_confirmation_leaves_the_copy_and_the_mark() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        remove_issue_2(&mut data, 500);
+    }
+    fixture.mirror()?.mark_stale(&[2])?;
+
+    assert!(fixture.refresh().is_err());
+
+    let mirror = fixture.mirror()?;
+    assert!(mirror.issue(2)?.is_some());
+    assert!(!mirror.stale()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_new_number_that_graphql_does_not_know_is_not_confirmed_and_is_read_again() -> TestResult {
+    let fixture = Fixture::synced()?;
+    {
+        let mut data = fixture.server.data();
+        data.issues.insert(8, fake_issue(8));
+        update_issue(&mut data, 8, "2026-12-10T00:00:01Z");
+        data.unknown.insert(8);
+    }
+    fixture.refresh()?;
+    let requests = fixture.server.take_requests();
+    assert_eq!(confirmations(&requests, 8), 0);
+    fixture.server.data().unknown.clear();
+
+    fixture.refresh()?;
+
+    assert!(fixture.mirror()?.issue(8)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_stored_pull_request_github_no_longer_has_leaves_the_copy() -> TestResult {
+    let fixture = Fixture::new()?;
+    let pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+    fixture.server.data().pull_requests.insert(4, pull_request);
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests.remove(&4);
+        data.gone.insert(4, 410);
+    }
+    fixture.mirror()?.mark_stale(&[4])?;
+
+    fixture.refresh()?;
+
+    assert_eq!(pull_requests(&fixture)?, []);
+    assert!(fixture.mirror()?.stale()?.is_empty());
+    let requests = fixture.server.take_requests();
+    assert_eq!(confirmations(&requests, 4), 1);
+    Ok(())
 }

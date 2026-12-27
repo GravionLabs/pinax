@@ -1,14 +1,15 @@
 //! A state directory, a current directory and a fake GitHub for the tests of
 //! the binary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use serde_json::{Value, json};
@@ -63,7 +64,8 @@ fn issue(number: u64, title: &str, state: &str, blocked_by: &[u64], sub_issues: 
 /// "assignees": ["<login>"], "updatedAt": "<time>", "blockedBy": [<n>],
 /// "subIssues": [<n>]}}`, has other titles, labels, assignees, times of the
 /// last change, blockers and sub-issues. A link is a number in `r`, or
-/// `"<repo>#<n>"` in another repository of `o`.
+/// `"<repo>#<n>"` in another repository of `o`, or `"<owner>/<repo>#<n>"` in
+/// one of another owner.
 fn issues(root: &Path, edits: &BTreeMap<u64, String>) -> Value {
     let mut issues = original_issues();
     let added = added_pull_requests(root);
@@ -119,7 +121,8 @@ fn link(link: &Value) -> Value {
             || ("r", link.clone()),
             |(name, number)| (name, json!(number.parse::<u64>().ok())),
         );
-    json!({ "number": number, "repository": { "name": name, "owner": { "login": "o" } } })
+    let (owner, name) = name.split_once('/').unwrap_or(("o", name));
+    json!({ "number": number, "repository": { "name": name, "owner": { "login": owner } } })
 }
 
 fn original_issues() -> Value {
@@ -177,7 +180,8 @@ fn added_pull_requests(root: &Path) -> serde_json::Map<String, Value> {
 /// issue 2 and 4 of another repository, 12 is merged and closes issue 3, 13 was
 /// closed without a merge and closes issue 4. The higher the number, the older
 /// the update. With the file `no-closes` in the fixture root none of them closes
-/// an issue. Those of [`added_pull_requests`] follow.
+/// an issue. Those of [`added_pull_requests`] follow. Only 12 has a review
+/// decision: it is approved.
 fn pull_requests(root: &Path) -> Value {
     let node = |number: u64, state: &str, draft: bool, closes: Value, updated: &str| {
         json!({
@@ -188,7 +192,7 @@ fn pull_requests(root: &Path) -> Value {
             "isDraft": draft,
             "headRefName": format!("feat/{number}-x"),
             "baseRefName": "main",
-            "reviewDecision": null,
+            "reviewDecision": (number == 12).then_some("APPROVED"),
             "url": format!("https://github.com/o/r/pull/{number}"),
             "createdAt": TIME,
             "updatedAt": updated,
@@ -293,7 +297,7 @@ fn comment(root: &Path, id: u64, second: u64) -> Value {
     })
 }
 
-fn milestone(number: u64, title: &str, open: u64) -> Value {
+pub fn milestone(number: u64, title: &str, open: u64) -> Value {
     json!({
         "number": number,
         "title": title,
@@ -306,12 +310,25 @@ fn milestone(number: u64, title: &str, open: u64) -> Value {
     })
 }
 
+/// Those of the repository; the file `milestones.json` in the fixture root
+/// replaces them.
+fn milestones(root: &Path) -> Value {
+    fs::read_to_string(root.join("milestones.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)]))
+}
+
 #[derive(Default)]
 struct Log {
     /// The method and path of each request.
     requests: Vec<String>,
     /// Those that could change something on GitHub.
     writes: Vec<String>,
+    /// The repositories with a request held back by the file `together`.
+    held: BTreeSet<String>,
+    /// How many of them there were when the first one was answered.
+    together: Option<usize>,
 }
 
 /// The new body of each issue edited on the fake GitHub, read from the file
@@ -357,8 +374,63 @@ fn is_write(request: &str, body: &[u8]) -> bool {
     request != "POST /graphql" || query.is_none_or(|query| !query.trim_start().starts_with("query"))
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
+/// The repository a request reads: the one of its path, else the one its
+/// GraphQL query names.
+fn repository_of(request: &str, body: &[u8]) -> Option<String> {
+    let name = |text: &str, end: char| text.split(end).next().map(str::to_owned);
+    match request.split_once("/repos/o/") {
+        Some((_, path)) => name(path, '/'),
+        None => name(
+            String::from_utf8_lossy(body).split_once("\"repo\":\"")?.1,
+            '"',
+        ),
+    }
+}
+
+/// With the file `together` in the fixture root, which holds a number, no
+/// request for a repository is answered before those of that many repositories
+/// have arrived. `false` when they did not arrive in time.
+fn held_back((log_of, arrived): &Shared, root: &Path, repo: Option<String>) -> bool {
+    let count = fs::read_to_string(root.join("together"))
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok());
+    let (Some(wanted), Some(repo)) = (count, repo) else {
+        return true;
+    };
+    let mut log = log_of.lock().unwrap_or_else(PoisonError::into_inner);
+    log.held.insert(repo);
+    arrived.notify_all();
+    let (guard, timeout) = arrived
+        .wait_timeout_while(log, Duration::from_secs(10), |log| log.held.len() < wanted)
+        .unwrap_or_else(PoisonError::into_inner);
+    if timeout.timed_out() {
+        return false;
+    }
+    let first = guard.together.is_none();
+    drop(guard);
+    if first {
+        // Time for one more than wanted to arrive, when nothing holds it back.
+        thread::sleep(Duration::from_millis(500));
+        let mut log = log_of.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = log.held.len();
+        log.together.get_or_insert(held);
+    }
+    true
+}
+
+/// The delays of one request: that of the file `slow` in the fixture root,
+/// which holds the name of a repository whose answers take a while, then that
+/// of [`held_back`].
+fn delayed(shared: &Shared, root: &Path, repo: Option<String>) -> bool {
+    if fs::read_to_string(root.join("slow")).is_ok_and(|slow| Some(slow.trim()) == repo.as_deref())
+    {
+        thread::sleep(Duration::from_millis(500));
+    }
+    held_back(shared, root, repo)
+}
+
+/// The first line of a request, its body, and whether it has the token.
+fn read_request(reader: &mut BufReader<TcpStream>) -> std::io::Result<(String, Vec<u8>, bool)> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let (mut length, mut access) = (0, false);
@@ -377,6 +449,16 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
+    Ok((line, body, access))
+}
+
+/// The log of the requests, and the signal that one more is held back.
+type Shared = (Mutex<Log>, Condvar);
+
+fn serve(stream: TcpStream, shared: &Shared, root: &Path) -> std::io::Result<()> {
+    let log = &shared.0;
+    let mut reader = BufReader::new(stream);
+    let (line, body, access) = read_request(&mut reader)?;
     let request = line.rsplit_once(' ').map_or("", |(request, _)| request);
     let write = is_write(request, &body);
     {
@@ -385,6 +467,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         if write {
             log.writes.push(request.to_owned());
         }
+    }
+    if !delayed(shared, root, repository_of(request, &body)) {
+        return fail(reader.get_mut(), "500");
     }
     let edits = edits(root);
     if access && let Some(failure) = broken(root, request, &body) {
@@ -417,7 +502,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         // With the file `no-contents` the token cannot read the contents of the
         // repository, and so not its default branch.
         let mut errors = Vec::new();
-        if root.join("no-contents").exists() && String::from_utf8_lossy(&body).contains("newest:") {
+        if root.join("no-contents").exists()
+            && String::from_utf8_lossy(&body).contains("defaultBranchRef")
+        {
             repository["defaultBranchRef"] = Value::Null;
             errors.push(json!({
                 "type": "FORBIDDEN",
@@ -438,7 +525,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
             "errors": errors,
         })
     } else if let Some(number) = request
-        .strip_prefix("GET /repos/o/")
+        .strip_prefix("GET /repos/")
         .and_then(|path| path.split_once("/issues/"))
         .and_then(|(_, number)| number.parse::<u64>().ok())
     {
@@ -454,8 +541,8 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
     } else if request.contains("/issues/comments") {
         // Newest first, as GitHub answers.
         json!([comment(root, 12, 2), comment(root, 11, 1)])
-    } else if request.contains("/milestones?") {
-        json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)])
+    } else if request.contains("/milestones?") && !root.join("no-milestones").exists() {
+        milestones(root)
     } else {
         json!([])
     };
@@ -500,7 +587,7 @@ fn fail(stream: &mut TcpStream, failure: &str) -> std::io::Result<()> {
 pub struct Fixture {
     pub root: PathBuf,
     url: String,
-    log: Arc<Mutex<Log>>,
+    log: Arc<Shared>,
 }
 
 impl Fixture {
@@ -515,12 +602,17 @@ impl Fixture {
         fs::create_dir_all(root.join("work"))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
-        let log = Arc::<Mutex<Log>>::default();
+        let log = Arc::<Shared>::default();
         let (shared, server_root) = (Arc::clone(&log), root.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                // A broken connection shows as a failed request in the test.
-                let _ = serve(stream, &shared, &server_root);
+                let shared = Arc::clone(&shared);
+                let root = server_root.clone();
+                // A thread each: one that is held back stops no other.
+                thread::spawn(move || {
+                    // A broken connection shows as a failed request in the test.
+                    let _ = serve(stream, &shared, &root);
+                });
             }
         });
         Ok(Self { root, url, log })
@@ -553,14 +645,26 @@ impl Fixture {
 
     pub fn requests(&self) -> Vec<String> {
         self.log
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .requests
             .clone()
     }
 
+    /// How many repositories had a request waiting when the file `together`
+    /// let the first one go; `None` before that.
+    pub fn together(&self) -> Option<usize> {
+        self.log
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .together
+    }
+
     pub fn writes(&self) -> Vec<String> {
         self.log
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .writes
@@ -578,4 +682,31 @@ impl Drop for Fixture {
 pub fn check(value: &Value, schema: &Value) -> Result<(), Box<dyn Error>> {
     validate(value, schema, schema, "$")?;
     Ok(())
+}
+
+/// Milestones whose numbers run against the order of their titles, one of them
+/// closed.
+pub fn unordered_milestones(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
+    let mut inserted = milestone(8, "M001.1 inserted", 0);
+    inserted["state"] = json!("closed");
+    let all = json!([
+        milestone(1, "Backlog", 0),
+        milestone(3, "M002 second", 0),
+        inserted,
+        milestone(9, "M001 first", 3),
+    ]);
+    fs::write(fixture.root.join("milestones.json"), all.to_string())?;
+    Ok(())
+}
+
+/// What follows the repository in the line of a first sync.
+pub(crate) const FIRST_SYNC: &str = ": first sync, this can take a while";
+
+/// The standard error of a command without the lines of a first sync, for the
+/// tests of what else it says.
+pub(crate) fn without_first_sync(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_end().ends_with(FIRST_SYNC))
+        .collect()
 }

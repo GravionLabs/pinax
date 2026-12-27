@@ -53,7 +53,7 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
 - There is nothing to install, keep running or expose to the network.
 - A change that only shows in events must be picked up from `issues/events`: the `since=` list alone misses sub-issue and blocked-by changes.
 - Renaming a label or a milestone shows in neither request, so the copy can hold the old name until the next full resync (see Open points).
-- Deletions and transfers, of issues and of comments, stay visible in the copy until the next full resync.
+- Deletions and transfers of comments stay visible in the copy until the next full resync, and so do those of issues whose number no refresh asks for. A number a refresh asks for, that the copy holds and GraphQL does not know, is confirmed with `GET /repos/{owner}/{repo}/issues/{number}`; `410` and `301` remove it (#243).
 - The store holds the comment text of private repositories; its files are readable by their owner only.
 - Several processes share one store, so the store must handle concurrent access.
 - GitHub Enterprise Server may work, but nothing promises it in v1.

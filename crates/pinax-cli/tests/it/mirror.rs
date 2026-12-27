@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use crate::fixture::{Fixture, TOKEN, check};
+use crate::fixture::{FIRST_SYNC, Fixture, TOKEN, check, unordered_milestones, without_first_sync};
 use pinax::Mirror;
 use serde_json::{Value, json};
 
@@ -32,10 +32,11 @@ impl Cli for Fixture {
         Ok(())
     }
 
-    /// The output of a command that has to succeed.
+    /// The output of a command that has to succeed and may only have said
+    /// that it started a first sync.
     fn text(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
         let out = self.pinax(args)?;
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+        assert_eq!(without_first_sync(&out.stderr), "", "{args:?}");
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         Ok(String::from_utf8(out.stdout)?)
     }
@@ -67,7 +68,7 @@ fn show_returns_body_links_and_all_comments_of_an_issue() -> TestResult {
     assert!(
         fixture
             .text(&["show", "3", "--repo", "o/r"])?
-            .contains("\nparent: r#1\n")
+            .contains("\nparent: #1\n")
     );
     let root = fixture.json("show", &["show", "1"])?;
     assert_eq!(root["result"]["parent"], Value::Null);
@@ -142,7 +143,7 @@ fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        without_first_sync(&out.stderr),
         "pinax: no milestone \"M9\"\n"
     );
     Ok(())
@@ -657,11 +658,11 @@ fn without_json_a_short_table_without_control_characters() -> TestResult {
     );
     assert_eq!(
         fixture.text(&["blocked", "--repo", "o/r"])?,
-        "#3  [PBI] three  <- o/r#2 (open)\n"
+        "#3  [PBI] three  <- #2 (open)\n"
     );
     assert_eq!(
         fixture.text(&["tree", "1", "--repo", "o/r"])?,
-        "o/r#1  open  [Feature] one\n  o/r#2  open  [PBI] two\n  o/r#3  open  [PBI] three\n"
+        "#1  open  [Feature] one\n  #2  open  [PBI] two\n  #3  open  [PBI] three\n"
     );
     let shown = fixture.text(&["show", "2", "--repo", "o/r"])?;
     assert!(shown.starts_with("#2  [PBI] two\nstate: open\n"), "{shown}");
@@ -703,12 +704,17 @@ fn what_the_store_does_not_have_exits_1() -> TestResult {
     for (args, message) in [
         (&["show", "99"][..], "pinax: no issue #99\n"),
         (&["tree", "99"], "pinax: no issue #99\n"),
+        (&["pr", "99"], "pinax: no pull request #99\n"),
+        (
+            &["pr", "2"],
+            "pinax: #2 is an issue, not a pull request: see `pinax show 2`\n",
+        ),
         (&["milestone", "M9"], "pinax: no milestone \"M9\"\n"),
     ] {
         let out = fixture.pinax(&[args, &["--repo", "o/r", "--json"]].concat())?;
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+        assert_eq!(without_first_sync(&out.stderr), message);
     }
     Ok(())
 }
@@ -854,6 +860,7 @@ fn during_an_outage_every_query_answers_with_json_of_its_schema() -> TestResult 
         ("milestones", &["milestone"]),
         ("search", &["search", "comment"]),
         ("prs", &["prs"]),
+        ("pr", &["pr", "10"]),
     ] {
         let out = aged(&fixture, &[args, &["--json"]].concat())?;
         stale_json(&out, name, NOWHERE)?;
@@ -969,6 +976,9 @@ fn wrong_arguments_exit_2() -> TestResult {
         &["ready", "--repo", "../r"],
         &["ready", "--max-age", "-1"],
         &["status", "--max-age", "1"],
+        &["milestone", "M1", "--state", "open"],
+        &["milestone", "M1", "--owner", "o", "--state", "all"],
+        &["milestone", "--state", "merged"],
     ] {
         assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
     }
@@ -1010,6 +1020,133 @@ fn milestone_answers_one_with_its_fields_or_lists_all() -> TestResult {
         fixture.text(&["milestone", "M3", "--repo", "o/r"])?,
         "M003 empty\nnumber: 3\nstate: open\n\
          url: https://github.com/o/r/milestone/3\nopen: 0\nclosed: 0\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_text_names_an_issue_of_another_repository_with_owner_and_name() -> TestResult {
+    let fixture = with_blockers(&json!({
+        "1": { "subIssues": [2, "r2#7"] },
+        "3": { "blockedBy": [2, "r2#9", "p/x#8"] },
+    }))?;
+    // The case of `--repo` does not make the own repository another one.
+    let text = |args: &[&str]| fixture.text(&[args, &["--repo", "O/R"]].concat());
+
+    let blocked = text(&["blocked"])?;
+    for name in [" #2 (open)", " o/r2#9 (", " p/x#8 ("] {
+        assert!(blocked.contains(name), "{name}: {blocked}");
+    }
+    let tree = text(&["tree", "1"])?;
+    let names: Vec<&str> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(names, ["#1", "#2", "o/r2#7"], "{tree}");
+    let shown = text(&["show", "1"])?;
+    let line = |start: &str| shown.lines().find(|line| line.starts_with(start));
+    let children = line("sub-issues: ").unwrap_or_default();
+    for name in [" #2", "o/r2#7"] {
+        assert!(children.contains(name), "{name}: {shown}");
+    }
+    assert!(!children.contains("r#2"), "{shown}");
+    let shown = text(&["show", "3"])?;
+    assert!(shown.contains("\nparent: #1\n"), "{shown}");
+    for name in ["#2", "o/r2#9", "p/x#8"] {
+        let row = shown.lines().find(|line| line.starts_with("blocked by: "));
+        assert!(row.unwrap_or_default().contains(name), "{name}: {shown}");
+    }
+    Ok(())
+}
+
+#[test]
+fn search_keeps_the_stars_of_the_text_itself() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root.join("edits.json"),
+        json!({ "3": "a **bold** pelican" }).to_string(),
+    )?;
+
+    assert_eq!(
+        fixture.text(&["search", "pelican", "--repo", "o/r"])?,
+        "#3  open  [PBI] three\n    a **bold** pelican\n"
+    );
+    Ok(())
+}
+
+/// The command succeeds, prints nothing and says `sentence` on stderr.
+fn assert_says(fixture: &Fixture, args: &[&str], sentence: &str) -> TestResult {
+    let out = fixture.pinax(args)?;
+    assert_eq!(out.status.code(), Some(0), "{args:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
+    let expected = format!("pinax: {sentence}\n");
+    assert_eq!(without_first_sync(&out.stderr), expected, "{args:?}");
+    Ok(())
+}
+
+#[test]
+fn a_query_without_a_result_says_so_on_stderr_and_not_with_json() -> TestResult {
+    // The only blocked issue is no longer blocked.
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": [] } }))?;
+    fs::write(fixture.root.join("no-milestones"), "")?;
+    // A first sync says so on stderr, too.
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+
+    let none_ready = &["ready", "--labeled-ready", "--milestone", "M2"][..];
+    for (args, sentence) in [
+        (none_ready, "no ready issues"),
+        (&["blocked"], "no blocked issues"),
+        (&["list", "--label", "nope"], "no issues to list"),
+        (&["search", "pelican"], "no issue matches"),
+        (&["prs", "--limit", "0"], "no pull requests to list"),
+        (&["milestone"], "no milestones"),
+        (&["graph"], "no dependencies between open issues"),
+    ] {
+        assert_says(&fixture, &[args, &["--repo", "o/r"]].concat(), sentence)?;
+        // `text` also asserts that nothing is said on stderr.
+        if args != ["graph"] {
+            let json = fixture.text(&[args, &["--repo", "o/r", "--json"]].concat())?;
+            let answer: Value = serde_json::from_str(&json)?;
+            assert_eq!(answer["result"], json!([]), "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_query_over_an_owner_without_a_result_says_so_on_stderr() -> TestResult {
+    let fixture = with_blockers(&json!({ "3": { "blockedBy": [] } }))?;
+    fs::write(fixture.root.join("no-milestones"), "")?;
+    for repo in ["o/r", "o/r2"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+
+    let none_ready = &["ready", "--labeled-ready", "--milestone", "M2"][..];
+    for (args, sentence) in [
+        (none_ready, "no ready issues"),
+        (&["blocked"], "no blocked issues"),
+        (&["milestone"], "no milestones"),
+        (&["list", "--label", "nope"], "no issues to list"),
+        (&["search", "nowhere"], "no issue matches"),
+        (&["prs", "--limit", "0"], "no pull requests to list"),
+    ] {
+        let args = [args, &["--owner", "o"]].concat();
+        assert_says(&fixture, &args, sentence)?;
+        let answer: Value =
+            serde_json::from_str(&fixture.text(&[&args[..], &["--json"]].concat())?)?;
+        assert_eq!(answer["result"], json!([]), "{args:?}");
+    }
+
+    // A failed repository may hold what is missing: the sentence says so.
+    fs::write(fixture.root.join("broken"), "r2 404\n")?;
+    let out = fixture.pinax(&["blocked", "--owner", "o", "--max-age", "0"])?;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.starts_with("pinax: o/r2: "), "{said}");
+    assert!(
+        said.ends_with("\npinax: no blocked issues in the repositories that answered\n"),
+        "{said}"
     );
     Ok(())
 }
@@ -1123,11 +1260,8 @@ fn list_without_a_match_is_empty_and_exits_0() -> TestResult {
             json!([]),
             "{args:?}"
         );
-        assert_eq!(
-            fixture.text(&[&args[..], &["--repo", "o/r"]].concat())?,
-            "",
-            "{args:?}"
-        );
+        let args = [&args[..], &["--repo", "o/r"]].concat();
+        assert_says(&fixture, &args, "no issues to list")?;
     }
     Ok(())
 }
@@ -1142,7 +1276,7 @@ fn list_with_an_unknown_milestone_or_parent_exits_1_and_a_wrong_time_2() -> Test
         let out = fixture.pinax(&[&["list", "--repo", "o/r"][..], args].concat())?;
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+        assert_eq!(without_first_sync(&out.stderr), message);
     }
     for args in [
         &["--updated-since", "yesterday"][..],
@@ -1222,7 +1356,7 @@ fn search_finds_a_word_only_in_a_comment_and_an_edited_body_after_a_refresh() ->
     );
     assert_eq!(
         fixture.text(&["search", "comment", "--repo", "o/r"])?,
-        "#2  open  [PBI] two\n    **comment** 11 **comment** 12\n"
+        "#2  open  [PBI] two\n    comment 11 comment 12\n"
     );
 
     fs::write(
@@ -1345,7 +1479,7 @@ fn search_without_a_word_exits_2() -> TestResult {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stdout, Vec::<u8>::new());
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        without_first_sync(&out.stderr),
         "pinax: no word to search for\n"
     );
     Ok(())
@@ -1358,7 +1492,7 @@ fn search_with_an_invalid_query_or_without_terms_exits_2() -> TestResult {
     let out = fixture.pinax(&["search", "--fts", "\"body", "--repo", "o/r", "--json"])?;
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stdout, Vec::<u8>::new());
-    let message = String::from_utf8_lossy(&out.stderr);
+    let message = without_first_sync(&out.stderr);
     assert!(
         message.starts_with("pinax: invalid search query: "),
         "{message}"
@@ -1421,6 +1555,82 @@ fn prs_prints_a_short_table_and_rejects_a_wrong_state() -> TestResult {
 }
 
 #[test]
+fn pr_answers_one_as_prs_lists_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let all = fixture.json("prs", &["prs", "--state", "all"])?;
+    for (index, number) in ["10", "11", "12", "13"].into_iter().enumerate() {
+        let one = fixture.json("pr", &["pr", number])?;
+        assert!(one["as_of"].is_string(), "{one}");
+        assert_eq!(one["result"], all["result"][index], "#{number}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pr_prints_every_field_of_the_pull_request() -> TestResult {
+    let fixture = Fixture::new()?;
+    let all = fixture.json("prs", &["prs", "--state", "all"])?;
+    // So that the rows of the labels and the review decision are not all `-`.
+    assert_eq!(all["result"][0]["labels"].as_array().map(Vec::len), Some(2));
+    assert_eq!(all["result"][2]["review_decision"], "APPROVED");
+    for (index, number, state) in [
+        (0, 10, "open"),
+        (1, 11, "draft"),
+        (2, 12, "merged"),
+        (3, 13, "closed"),
+    ] {
+        let listed = &all["result"][index];
+        let text = |name: &str| listed[name].as_str().unwrap_or("-").to_owned();
+        let joined = |values: Vec<String>| match values.join(", ") {
+            joined if joined.is_empty() => "-".to_owned(),
+            joined => joined,
+        };
+        let items = |name: &str| listed[name].as_array().cloned().unwrap_or_default();
+        let labels = items("labels")
+            .iter()
+            .filter_map(|label| label["name"].as_str().map(str::to_owned))
+            .collect();
+        let closes = items("closes")
+            .iter()
+            .map(|link| match link["repo"].as_str().unwrap_or_default() {
+                "r" => format!("#{}", link["number"]),
+                other => format!("o/{other}#{}", link["number"]),
+            })
+            .collect();
+        let expected = format!(
+            "#{number}  feat: pull request {number}\n\
+             state: {state}\n\
+             head: feat/{number}-x\n\
+             base: {}\n\
+             author: {}\n\
+             labels: {}\n\
+             review decision: {}\n\
+             url: {}\n\
+             created: {}\n\
+             updated: {}\n\
+             closed: {}\n\
+             merged: {}\n\
+             closes: {}\n",
+            text("base_ref_name"),
+            text("author"),
+            joined(labels),
+            text("review_decision"),
+            text("url"),
+            text("created_at"),
+            text("updated_at"),
+            text("closed_at"),
+            text("merged_at"),
+            joined(closes),
+        );
+        assert_eq!(
+            fixture.text(&["pr", &number.to_string(), "--repo", "o/r"])?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn show_and_ready_list_the_open_pull_requests_that_close_an_issue() -> TestResult {
     let fixture = Fixture::new()?;
     let closing = json!([
@@ -1460,6 +1670,24 @@ fn show_and_ready_list_the_open_pull_requests_that_close_an_issue() -> TestResul
     Ok(())
 }
 
+#[test]
+fn show_and_tree_of_a_pull_request_say_so() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Open, draft, merged and closed.
+    for number in ["10", "11", "12", "13"] {
+        let message = format!(
+            "pinax: #{number} is a pull request, not an issue: see `pinax prs --state all`\n"
+        );
+        for command in ["show", "tree"] {
+            let out = fixture.pinax(&[command, number, "--repo", "o/r", "--json"])?;
+            assert_eq!(out.status.code(), Some(1), "{command} {number}");
+            assert!(out.stdout.is_empty(), "{command} {number}");
+            assert_eq!(without_first_sync(&out.stderr), message);
+        }
+    }
+    Ok(())
+}
+
 /// The JSON of a query over an owner, checked against the schema `name`.
 fn owner_json(fixture: &Fixture, name: &str, args: &[&str]) -> Result<Value, Box<dyn Error>> {
     let text = fixture.text(&[args, &["--json"]].concat())?;
@@ -1494,6 +1722,90 @@ fn pairs(answer: &Value) -> Vec<(String, u64)> {
             ))
         })
         .collect()
+}
+
+/// The titles of the JSON list, each with its repository when it names one.
+fn listed_titles(answer: &Value) -> Vec<String> {
+    answer["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|milestone| {
+            let title = milestone["title"].as_str()?;
+            Some(match milestone["repo"].as_str() {
+                Some(repo) => format!("{repo} {title}"),
+                None => title.to_owned(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn milestone_lists_by_title_and_narrows_by_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    unordered_milestones(&fixture)?;
+
+    let all = ["M001 first", "M001.1 inserted", "M002 second", "Backlog"];
+    let open = ["M001 first", "M002 second", "Backlog"];
+    for (state, expected) in [
+        (&[][..], &all[..]),
+        (&["--state", "all"], &all),
+        (&["--state", "open"], &open),
+        (&["--state", "closed"], &["M001.1 inserted"]),
+    ] {
+        let args = [&["milestone"], state].concat();
+        let answer = fixture.json("milestones", &args)?;
+        assert_eq!(listed_titles(&answer), expected, "{state:?}");
+    }
+    assert_eq!(
+        fixture.text(&["milestone", "--state", "closed", "--repo", "o/r"])?,
+        "8  closed  M001.1 inserted  (open 0, closed 0)\n"
+    );
+    assert_eq!(
+        fixture.text(&["milestone", "--repo", "o/r"])?,
+        "9  open  M001 first  (open 3, closed 0)\n\
+         8  closed  M001.1 inserted  (open 0, closed 0)\n\
+         3  open  M002 second  (open 0, closed 0)\n\
+         1  open  Backlog  (open 0, closed 0)\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn milestone_over_an_owner_lists_by_title_and_narrows_by_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    unordered_milestones(&fixture)?;
+    for repo in ["o/r", "o/r2"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+
+    let closed = owner_json(
+        &fixture,
+        "milestones",
+        &["milestone", "--owner", "o", "--state", "closed"],
+    )?;
+    assert_eq!(
+        listed_titles(&closed),
+        ["o/r M001.1 inserted", "o/r2 M001.1 inserted"]
+    );
+    let open = owner_json(
+        &fixture,
+        "milestones",
+        &["milestone", "--owner", "o", "--state", "open"],
+    )?;
+    let expected: Vec<String> = ["o/r", "o/r2"]
+        .into_iter()
+        .flat_map(|repo| {
+            ["M001 first", "M002 second", "Backlog"].map(|title| format!("{repo} {title}"))
+        })
+        .collect();
+    assert_eq!(listed_titles(&open), expected);
+    assert_eq!(
+        fixture.text(&["milestone", "--owner", "o", "--state", "closed"])?,
+        "o/r  8  closed  M001.1 inserted  (open 0, closed 0)\n\
+         o/r2  8  closed  M001.1 inserted  (open 0, closed 0)\n"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1598,6 +1910,73 @@ fn an_unreachable_repository_of_an_owner_answers_from_its_copy() -> TestResult {
 }
 
 #[test]
+fn a_query_over_an_owner_refreshes_its_copies_at_the_same_time() -> TestResult {
+    for args in [
+        &["ready"][..],
+        &["blocked"],
+        &["milestone"],
+        &["milestone", "M1"],
+    ] {
+        let fixture = two_repositories()?;
+        // One after the other, the first refresh would wait in vain and fail.
+        fs::write(fixture.root.join("together"), "2")?;
+
+        let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        let answer: Value = serde_json::from_str(&fixture.text(&args)?)?;
+
+        assert_eq!(answer.get("stale"), None, "{args:?}");
+        assert_eq!(answer["failed"], json!([]), "{args:?}");
+        assert_eq!(fixture.together(), Some(2), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_query_over_an_owner_refreshes_at_most_four_copies_at_once() -> TestResult {
+    let fixture = two_repositories()?;
+    for repo in ["o/r3", "o/r4", "o/r5"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+    fs::write(fixture.root.join("together"), "4")?;
+
+    let args = ["ready", "--owner", "o", "--max-age", "0"];
+    let answer = owner_json(&fixture, "ready", &args)?;
+
+    assert_eq!(fixture.together(), Some(4));
+    assert_eq!(answer["failed"], json!([]));
+    let repos: Vec<String> = pairs(&answer).into_iter().map(|(repo, _)| repo).collect();
+    let expected: Vec<String> = ["o/r", "o/r2", "o/r3", "o/r4", "o/r5"]
+        .iter()
+        .flat_map(|repo| [(*repo).to_owned(), (*repo).to_owned()])
+        .collect();
+    assert_eq!(repos, expected, "the order of the repositories");
+    Ok(())
+}
+
+#[test]
+fn the_lines_of_an_outage_over_an_owner_are_whole_and_in_the_order_of_the_names() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::write(fixture.root.join("broken"), "r 502\nr2 502\n")?;
+    // The first by name fails last.
+    fs::write(fixture.root.join("slow"), "r")?;
+
+    let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0", "--json"])?;
+
+    assert_eq!(out.status.code(), Some(0));
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(answer["stale"], true);
+    assert_eq!(answer["failed"], json!([]));
+    let said = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    for (line, repo) in lines.iter().zip(["o/r", "o/r2"]) {
+        let start = format!("pinax: {repo}: answered from the copy of ");
+        assert!(line.starts_with(&start), "{said}");
+    }
+    Ok(())
+}
+
+#[test]
 fn blocked_and_milestone_over_an_owner_name_the_repository_of_each_issue() -> TestResult {
     let fixture = two_repositories()?;
 
@@ -1645,7 +2024,12 @@ fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() ->
         &["blocked", "--owner", "o", "--repo", "o/r"],
         &["milestone", "--owner", "o", "--repo", "o/r"],
         &["ready", "--owner", "a/b/c"],
-        &["list", "--owner", "o"],
+        &["list", "--owner", "o", "--repo", "o/r"],
+        &["list", "--owner", "o", "--parent", "1"],
+        &["search", "comment", "--owner", "o", "--repo", "o/r"],
+        &["search", "\"", "--fts", "--owner", "o"],
+        &["search", "-", "--owner", "o"],
+        &["prs", "--owner", "o", "--repo", "o/r"],
     ] {
         let out = fixture.pinax(args)?;
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -1653,6 +2037,8 @@ fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() ->
     for args in [
         &["ready", "--owner", "nobody"][..],
         &["ready", "--owner", "o", "--milestone", "M9"],
+        &["list", "--owner", "o", "--milestone", "M9"],
+        &["search", "comment", "--owner", "nobody"],
         &["milestone", "M9", "--owner", "o"],
     ] {
         let out = fixture.pinax(args)?;
@@ -1669,10 +2055,211 @@ fn without_owner_the_output_has_no_repo_and_no_failed() -> TestResult {
         ("ready", &["ready"][..]),
         ("blocked", &["blocked"]),
         ("milestone", &["milestone", "M1"]),
+        ("list", &["list"]),
+        ("search", &["search", "comment"]),
+        ("prs", &["prs"]),
     ] {
         let answer = fixture.json(name, args)?;
         assert!(answer.get("failed").is_none(), "{name}");
         assert!(!answer.to_string().contains("\"repo\":\"o/"), "{name}");
+    }
+    Ok(())
+}
+
+/// Sets when an issue or a pull request of the copy of `o/<repo>` was last
+/// updated, as `2026-12-<day>`.
+fn updated(fixture: &Fixture, repo: &str, table: &str, number: u32, day: u8) -> TestResult {
+    let file = fixture.root.join("pinax/github.com/o").join(repo);
+    let changed = rusqlite::Connection::open(file.join("store.db"))?.execute(
+        &format!("UPDATE {table} SET updated_at = ?1 WHERE number = ?2"),
+        rusqlite::params![format!("2026-12-{day:02}T00:00:00Z"), number],
+    )?;
+    assert_eq!(changed, 1, "{repo} {table} #{number}");
+    Ok(())
+}
+
+/// [`two_repositories`], the update times of the issues and the pull requests
+/// alternating between `o/r` and `o/r2`.
+fn interleaved() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = two_repositories()?;
+    for (repo, table, number, day) in [
+        ("r", "issue", 1, 3),
+        ("r", "issue", 2, 9),
+        ("r", "issue", 3, 5),
+        ("r", "issue", 4, 1),
+        ("r2", "issue", 1, 8),
+        ("r2", "issue", 2, 4),
+        ("r2", "issue", 3, 10),
+        ("r2", "issue", 4, 2),
+        ("r", "pull_request", 10, 2),
+        ("r", "pull_request", 11, 4),
+        ("r2", "pull_request", 10, 3),
+        ("r2", "pull_request", 11, 1),
+    ] {
+        updated(&fixture, repo, table, number, day)?;
+    }
+    Ok(fixture)
+}
+
+fn in_order(expected: &[(&str, u64)]) -> Vec<(String, u64)> {
+    expected
+        .iter()
+        .map(|&(repo, number)| (repo.to_owned(), number))
+        .collect()
+}
+
+#[test]
+fn list_and_prs_over_an_owner_are_ordered_and_limited_over_all_repositories() -> TestResult {
+    let fixture = interleaved()?;
+
+    let listed = owner_json(&fixture, "list", &["list", "--owner", "o"])?;
+    let expected = in_order(&[
+        ("o/r2", 3),
+        ("o/r", 2),
+        ("o/r2", 1),
+        ("o/r", 3),
+        ("o/r2", 2),
+        ("o/r", 1),
+        ("o/r2", 4),
+        ("o/r", 4),
+    ]);
+    assert_eq!(pairs(&listed), expected);
+    assert_eq!(listed["failed"], json!([]));
+    assert!(listed["as_of"].is_string());
+    let limited = owner_json(&fixture, "list", &["list", "--owner", "o", "--limit", "3"])?;
+    assert_eq!(pairs(&limited), expected[..3]);
+
+    let prs = owner_json(&fixture, "prs", &["prs", "--owner", "o"])?;
+    let expected = in_order(&[("o/r", 11), ("o/r2", 10), ("o/r", 10), ("o/r2", 11)]);
+    assert_eq!(pairs(&prs), expected);
+    assert_eq!(prs["failed"], json!([]));
+    let limited = owner_json(&fixture, "prs", &["prs", "--owner", "o", "--limit", "2"])?;
+    assert_eq!(pairs(&limited), expected[..2]);
+
+    let text = fixture.text(&["list", "--owner", "o", "--limit", "2"])?;
+    assert_eq!(
+        text,
+        "o/r2#3  open  [PBI] three  (o/17: Todo)\no/r#2  open  [PBI] two  (o/17: Todo)\n"
+    );
+    let text = fixture.text(&["prs", "--owner", "o", "--limit", "1"])?;
+    assert_eq!(text, "o/r#11  draft  feat: pull request 11  (feat/11-x)\n");
+    Ok(())
+}
+
+#[test]
+fn list_over_an_owner_takes_the_filters_and_finds_the_milestone_in_each() -> TestResult {
+    let fixture = interleaved()?;
+    // Only `o/r` has the milestone under this title.
+    let file = fixture.root.join("pinax/github.com/o/r/store.db");
+    rusqlite::Connection::open(file)?.execute_batch(
+        "UPDATE milestone SET title = 'M007 own' WHERE title = 'M001 first';
+         UPDATE issue SET milestone = 'M007 own' WHERE milestone = 'M001 first';",
+    )?;
+    let list = |args: &[&str]| -> Result<Vec<(String, u64)>, Box<dyn Error>> {
+        let args = [&["list", "--owner", "o"][..], args].concat();
+        Ok(pairs(&owner_json(&fixture, "list", &args)?))
+    };
+    // Every filter answers as it does for each repository alone.
+    for args in [
+        &["--state", "closed"][..],
+        &["--state", "all"],
+        &["--label", "ready"],
+        &["--milestone", "M1"],
+        &["--milestone", "M7"],
+        &["--assignee", "nobody"],
+        &["--status", "todo"],
+        &["--updated-since", "2026-12-04"],
+    ] {
+        let mut expected = Vec::new();
+        for repo in ["o/r", "o/r2"] {
+            let out = fixture.pinax(&[&["list", "--repo", repo, "--json"][..], args].concat())?;
+            if out.status.success() {
+                let answer: Value = serde_json::from_slice(&out.stdout)?;
+                let numbers = numbers(&answer).into_iter();
+                expected.extend(numbers.map(|number| (repo.to_owned(), number)));
+            }
+        }
+        let mut all = list(args)?;
+        all.sort();
+        expected.sort();
+        assert_eq!(all, expected, "{args:?}");
+    }
+    let own = list(&["--milestone", "M7"])?;
+    assert_ne!(own, in_order(&[]));
+    assert!(own.iter().all(|(repo, _)| repo == "o/r"), "{own:?}");
+    Ok(())
+}
+
+#[test]
+fn search_over_an_owner_is_ordered_by_update_time_and_limited_over_all() -> TestResult {
+    let fixture = interleaved()?;
+    let search = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let args = [&["search", "body", "--owner", "o"][..], args].concat();
+        owner_json(&fixture, "search", &args)
+    };
+
+    let all = search(&[])?;
+    let expected = in_order(&[
+        ("o/r2", 3),
+        ("o/r", 2),
+        ("o/r2", 1),
+        ("o/r", 3),
+        ("o/r2", 2),
+        ("o/r", 1),
+        ("o/r2", 4),
+        ("o/r", 4),
+    ]);
+    assert_eq!(pairs(&all), expected);
+    assert_eq!(all["failed"], json!([]));
+    assert!(
+        all["result"][0]["snippet"]
+            .as_str()
+            .is_some_and(|s| s.contains("**body**"))
+    );
+
+    // Each repository gives its best up to the limit; of those the newest stay.
+    let mut best = Vec::new();
+    for repo in ["o/r", "o/r2"] {
+        let args = ["search", "body", "--limit", "2", "--repo", repo, "--json"];
+        let answer: Value = serde_json::from_str(&fixture.text(&args)?)?;
+        let numbers = numbers(&answer).into_iter();
+        best.extend(numbers.map(|number| (repo.to_owned(), number)));
+    }
+    let mut expected_best = expected;
+    expected_best.retain(|hit| best.contains(hit));
+    expected_best.truncate(2);
+    assert_eq!(pairs(&search(&["--limit", "2"])?), expected_best);
+
+    let text = fixture.text(&["search", "body", "--owner", "o", "--limit", "1"])?;
+    assert!(text.starts_with("o/r"), "{text}");
+    // The marks are part of the JSON; the text has none.
+    assert!(!text.contains("**"), "{text}");
+    assert!(text.contains("\n    "), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_repository_that_fails_shows_in_failed_of_list_search_and_prs() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::write(fixture.root.join("broken"), "r2 404\n")?;
+    for (name, args) in [
+        ("list", &["list"][..]),
+        ("search", &["search", "body"]),
+        ("prs", &["prs"]),
+    ] {
+        let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        let out = fixture.pinax(&args)?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout)?;
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schema")
+            .join(format!("{name}.schema.json"));
+        check(&answer, &serde_json::from_str(&fs::read_to_string(file)?)?)?;
+        let repos: Vec<String> = pairs(&answer).into_iter().map(|(repo, _)| repo).collect();
+        assert!(!repos.is_empty(), "{name}");
+        assert!(repos.iter().all(|repo| repo == "o/r"), "{name}: {repos:?}");
+        assert_eq!(answer["failed"][0]["repo"], "o/r2", "{name}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("o/r2: "));
     }
     Ok(())
 }
@@ -1710,6 +2297,7 @@ fn each_query_appends_one_line_and_no_argument() -> TestResult {
         &["milestone", "M1"],
         &["search", "comment"],
         &["prs"],
+        &["pr", "10"],
     ] {
         fixture.text(&[args, &["--repo", "o/r"]].concat())?;
     }
@@ -1724,6 +2312,7 @@ fn each_query_appends_one_line_and_no_argument() -> TestResult {
         "milestone",
         "search",
         "prs",
+        "pr",
     ]
     .map(|name| format!("github.com/o/r\tcli\t{name}"));
     assert_eq!(query_log(&fixture)?, expected);
@@ -1757,6 +2346,9 @@ fn a_query_over_an_owner_appends_a_line_per_repository_that_answered() -> TestRe
         &["blocked"],
         &["milestone", "M1"],
         &["milestone"],
+        &["list"],
+        &["search", "comment"],
+        &["prs"],
     ] {
         fixture.text(&[args, &["--owner", "o"]].concat())?;
     }
@@ -1764,10 +2356,18 @@ fn a_query_over_an_owner_appends_a_line_per_repository_that_answered() -> TestRe
     let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0"])?;
     assert_eq!(out.status.code(), Some(0));
 
-    let mut expected: Vec<String> = ["ready", "blocked", "milestone", "milestone"]
-        .iter()
-        .flat_map(|name| ["r", "r2"].map(|repo| format!("github.com/o/{repo}\tcli\t{name}")))
-        .collect();
+    let mut expected: Vec<String> = [
+        "ready",
+        "blocked",
+        "milestone",
+        "milestone",
+        "list",
+        "search",
+        "prs",
+    ]
+    .iter()
+    .flat_map(|name| ["r", "r2"].map(|repo| format!("github.com/o/{repo}\tcli\t{name}")))
+    .collect();
     expected.push("github.com/o/r\tcli\tready".to_owned());
     assert_eq!(query_log(&fixture)?, expected);
     Ok(())
@@ -1863,10 +2463,11 @@ fn list_keeps_the_issues_with_the_status() -> TestResult {
         [4]
     );
     assert_eq!(listed(&["--status", "Blocked"])?, Vec::<u64>::new());
-    assert_eq!(
-        fixture.text(&["list", "--status", "Blocked", "--repo", "o/r"])?,
-        ""
-    );
+    assert_says(
+        &fixture,
+        &["list", "--status", "Blocked", "--repo", "o/r"],
+        "no issues to list",
+    )?;
     Ok(())
 }
 
@@ -1904,7 +2505,7 @@ fn assert_empty_graph(fixture: &Fixture, args: &[&str]) -> TestResult {
     assert_eq!(out.status.code(), Some(0), "{args:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        without_first_sync(&out.stderr),
         "pinax: no dependencies between open issues\n",
         "{args:?}"
     );
@@ -2072,6 +2673,45 @@ fn status_of_a_repository_without_a_copy_creates_nothing() -> TestResult {
 }
 
 #[test]
+fn only_a_first_sync_says_on_stderr_that_it_starts() -> TestResult {
+    let line = format!("pinax: o/r{FIRST_SYNC}\n");
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    for args in [&["list", "--json"][..], &["refresh", "--json"], &["graph"]] {
+        let fixture = Fixture::new()?;
+        let args = [args, &["--repo", "o/r"]].concat();
+
+        let first = fixture.pinax(&args)?;
+        assert_eq!(first.status.code(), Some(0), "{args:?}");
+        assert_eq!(said(&first), line, "{args:?}");
+        if args.contains(&"--json") {
+            serde_json::from_slice::<Value>(&first.stdout)?;
+        } else {
+            assert!(!String::from_utf8_lossy(&first.stdout).contains("first sync"));
+        }
+
+        // A filled copy whose daily full resync is due.
+        let long_ago = "2026-11-01T00:00:00Z";
+        let mut mirror = Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r")?;
+        let mut state = mirror.sync_state()?;
+        state.last_full_resync = Some(long_ago.to_owned());
+        mirror.write_sync_state(&state)?;
+        let daily = fixture.pinax(&["list", "--max-age", "0", "--repo", "o/r"])?;
+        assert_eq!(daily.status.code(), Some(0), "{args:?}");
+        assert_eq!(said(&daily), "", "{args:?}");
+        let resynced = mirror.sync_state()?.last_full_resync;
+        assert_ne!(resynced.as_deref(), Some(long_ago), "{args:?}");
+
+        // And every other refresh of it.
+        for again in [&["refresh"][..], &["refresh", "--full"]] {
+            let out = fixture.pinax(&[again, &["--repo", "o/r"]].concat())?;
+            assert_eq!(out.status.code(), Some(0), "{again:?}");
+            assert_eq!(said(&out), "", "{args:?} {again:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_first_refresh_that_fails_leaves_no_store() -> TestResult {
     let fixture = Fixture::new()?;
     let commands: [&[&str]; 3] = [&["list"], &["refresh"], &["graph"]];
@@ -2085,7 +2725,10 @@ fn a_first_refresh_that_fails_leaves_no_store() -> TestResult {
                 .output()?;
             let error = failure(&out);
             assert!(error.contains(reason), "{args:?} {error}");
-            assert_eq!(error.lines().count(), 1, "{error}");
+            // The line of the first sync, then the reason.
+            let (first, rest) = error.split_once('\n').unwrap_or_default();
+            assert_eq!(first, format!("pinax: o/r{FIRST_SYNC}"), "{error}");
+            assert_eq!(rest.lines().count(), 1, "{error}");
             assert!(
                 !fixture.root.join("pinax/github.com/o/r").exists(),
                 "{args:?} {reason:?} {error} {:?}",
@@ -2255,5 +2898,251 @@ fn during_the_wait_of_a_rate_limit_nothing_asks_github() -> TestResult {
     }
     assert!(!fixture.root.join("pinax/github.com/o/other").exists());
     assert_eq!(fixture.requests(), requests);
+    Ok(())
+}
+
+#[test]
+fn status_over_an_owner_lists_every_copy_by_name() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/a"])?;
+
+    let answer = owner_json(&fixture, "statuses", &["status", "--owner", "O"])?;
+    assert_eq!(answer["owner"], "github.com/o");
+    assert_eq!(answer["failed"], json!([]));
+    let copies = answer["copies"].as_array().ok_or("no copies")?;
+    let names: Vec<&str> = copies
+        .iter()
+        .filter_map(|copy| copy["repository"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["github.com/o/a", "github.com/o/r", "github.com/o/r2"]
+    );
+    for copy in copies {
+        let repo = copy["repository"].as_str().ok_or("no name")?;
+        let mut one: Value =
+            serde_json::from_str(&fixture.text(&["status", "--repo", repo, "--json"])?)?;
+        // The age may have grown by a second in between.
+        one["age_seconds"] = copy["age_seconds"].clone();
+        assert_eq!(copy, &one);
+    }
+
+    let text = fixture.text(&["status", "--owner", "o"])?;
+    let blocks: Vec<&str> = text.split("\n\n").collect();
+    assert_eq!(blocks.len(), 3, "{text}");
+    for (block, name) in blocks.iter().zip(&names) {
+        assert!(
+            block.starts_with(&format!("repository: {name}\nstore: ")),
+            "{text}"
+        );
+        for field in ["\nage: ", "\nlast full resync: ", "\nlast quota cost: "] {
+            assert!(block.contains(field), "{field}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn status_over_an_owner_names_what_it_cannot_read_and_changes_nothing() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/newer"])?;
+    let owner = fixture.root.join("pinax/github.com/o");
+    // `user_version`, the schema of a store, is at byte 60 of its header.
+    let newer = owner.join("newer/store.db");
+    let mut header = fs::read(&newer)?;
+    header[60..64].copy_from_slice(&10_000_u32.to_be_bytes());
+    fs::write(&newer, &header)?;
+    for (name, content) in [("broken", "not a database, only some text"), ("empty", "")] {
+        fs::create_dir_all(owner.join(name))?;
+        fs::write(owner.join(name).join("store.db"), content.repeat(10))?;
+    }
+    // A refresh that fails answers from the copy with exit 0, so only the
+    // count of requests and the state of the copies show one.
+    fs::write(fixture.root.join("broken"), "r 500\nr2 500\n")?;
+    let state = || -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        ["o/r", "o/r2"]
+            .iter()
+            .map(|repo| {
+                let mut status: Value =
+                    serde_json::from_str(&fixture.text(&["status", "--repo", repo, "--json"])?)?;
+                // The age grows by itself.
+                status["age_seconds"] = Value::Null;
+                Ok(status)
+            })
+            .collect()
+    };
+    let before = state()?;
+    let requests = fixture.requests();
+
+    let out = fixture.pinax(&["status", "--owner", "o", "--json"])?;
+    assert_eq!(out.status.code(), Some(0));
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        answer["copies"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    let failed = answer["failed"].as_array().ok_or("no failed")?;
+    let repos: Vec<&str> = failed
+        .iter()
+        .filter_map(|one| one["repo"].as_str())
+        .collect();
+    assert_eq!(repos, ["o/broken", "o/newer"], "{answer}");
+
+    let out = fixture.pinax(&["status", "--owner", "o"])?;
+    assert_eq!(out.status.code(), Some(0));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("pinax: o/broken: "), "{said}");
+    assert!(said.contains("pinax: o/newer: "), "{said}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("repository: github.com/o/r2\n"), "{text}");
+    assert_eq!(fixture.requests(), requests);
+    assert_eq!(state()?, before);
+    assert!(owner.join("empty/store.db").is_file(), "not removed");
+    assert_eq!(fs::read(&newer)?, header);
+    Ok(())
+}
+
+#[test]
+fn status_over_an_owner_without_a_copy_is_empty_and_with_a_repository_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let answer = owner_json(&fixture, "statuses", &["status", "--owner", "nobody"])?;
+    assert_eq!(
+        answer,
+        json!({ "owner": "github.com/nobody", "copies": [], "failed": [] })
+    );
+    assert_eq!(fixture.text(&["status", "--owner", "nobody"])?, "");
+    assert!(!fixture.root.join("pinax/github.com/nobody").exists());
+
+    let out = fixture.pinax(&["status", "--owner", "o", "--repo", "o/r"])?;
+    assert_eq!(out.status.code(), Some(2));
+    Ok(())
+}
+
+fn refreshed_names(answer: &Value) -> Vec<&str> {
+    answer["refreshed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|one| one["repo"].as_str())
+        .collect()
+}
+
+#[test]
+fn refresh_over_an_owner_refreshes_every_copy_by_name() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/a"])?;
+    empty_store(&fixture, "empty")?;
+    let requests = fixture.requests().len();
+
+    let text = fixture.text(&["refresh", "--owner", "O"])?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for (line, repo) in lines.iter().zip(["o/a", "o/r", "o/r2"]) {
+        assert!(
+            line.starts_with(&format!("{repo}: incremental: REST calls ")),
+            "{text}"
+        );
+        assert!(line.contains(", GraphQL points "), "{text}");
+    }
+    let asked = fixture.requests().split_off(requests);
+    assert_ne!(asked, Vec::<String>::new());
+    assert!(
+        !asked
+            .iter()
+            .any(|one| one.contains("/o/empty") || one.contains("/p/")),
+        "{asked:?}"
+    );
+    assert!(database(&fixture, "empty").is_file(), "not removed");
+
+    let answer = owner_json(
+        &fixture,
+        "refresh-owner",
+        &["refresh", "--owner", "github.com/o"],
+    )?;
+    assert_eq!(answer["owner"], "github.com/o");
+    assert_eq!(answer["failed"], json!([]));
+    assert_eq!(refreshed_names(&answer), ["o/a", "o/r", "o/r2"]);
+    assert_eq!(answer["refreshed"][0]["outcome"], "incremental");
+    assert!(answer["refreshed"][0]["rest_calls"].as_u64() > Some(0));
+    Ok(())
+}
+
+#[test]
+fn refresh_over_an_owner_names_what_failed_refreshes_the_others_and_exits_1() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/a"])?;
+    let broken = database(&fixture, "broken");
+    fs::create_dir_all(broken.parent().ok_or("no parent")?)?;
+    fs::write(&broken, "not a database, only some text".repeat(10))?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+
+    let out = fixture.pinax(&["refresh", "--owner", "o"])?;
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let repos: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once(": ").map(|(repo, _)| repo))
+        .collect();
+    assert_eq!(repos, ["o/a", "o/r2"], "{text}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("pinax: o/broken: failed: "), "{said}");
+    assert!(said.contains("pinax: o/r: failed: "), "{said}");
+    assert!(said.contains("404"), "{said}");
+    assert!(database(&fixture, "r").is_file(), "the copy stays");
+
+    let out = fixture.pinax(&["refresh", "--owner", "o", "--json"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../schema/refresh-owner.schema.json"))?;
+    check(&answer, &schema)?;
+    assert_eq!(refreshed_names(&answer), ["o/a", "o/r2"]);
+    assert_eq!(answer["failed"][0]["repo"], "o/broken");
+    assert_eq!(answer["failed"][1]["repo"], "o/r");
+    assert!(
+        answer["failed"][1]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("404"))
+    );
+    Ok(())
+}
+
+#[test]
+fn refresh_over_an_owner_without_a_copy_says_so_and_creates_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    assert_eq!(
+        fixture.text(&["refresh", "--owner", "nobody"])?,
+        "nothing to refresh: no copy of github.com/nobody\n"
+    );
+    let answer = owner_json(&fixture, "refresh-owner", &["refresh", "--owner", "nobody"])?;
+    assert_eq!(
+        answer,
+        json!({ "owner": "github.com/nobody", "refreshed": [], "failed": [] })
+    );
+    assert!(!fixture.root.join("pinax/github.com/nobody").exists());
+    assert_eq!(fixture.requests(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn refresh_over_an_owner_with_an_excluded_option_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (option, named) in [
+        (&["--repo", "o/r"][..], "--repo"),
+        (&["--missing"], "--missing"),
+        (&["--full"], "--full"),
+        (&["--day", "2026-01-15"], "--day"),
+    ] {
+        let out = fixture.pinax(&[&["refresh", "--owner", "o"], option].concat())?;
+        assert_eq!(out.status.code(), Some(2), "{option:?}");
+        assert!(out.stdout.is_empty(), "{option:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(named), "{option:?}: {said}");
+    }
+    assert_eq!(fixture.requests(), Vec::<String>::new());
     Ok(())
 }

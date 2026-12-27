@@ -49,11 +49,22 @@ fn serve(listener: &TcpListener, routes: &Routes) {
         let answer = match found {
             // An etag `!<status>` is an error with that status.
             Some((etag, body)) if etag.starts_with('!') => {
-                format!("{}\n\n{body}", etag.trim_start_matches('!'))
+                format!("{}\n\n\n{body}", etag.trim_start_matches('!'))
             }
-            Some((etag, _)) if etag == condition => format!("304 Not Modified\n{etag}\n"),
-            Some((etag, body)) => format!("200 OK\n{etag}\n{body}"),
-            None => "404 Not Found\n\n{\"message\":\"Not Found\"}".to_owned(),
+            // An etag `><etag>` is an answer with a further page. As from
+            // GitHub, its `304` has no `Link` header.
+            Some((etag, body)) => {
+                let (etag, link) = match etag.strip_prefix('>') {
+                    Some(etag) => (etag, "<https://api.github.com/x?page=2>; rel=\"next\""),
+                    None => (etag.as_str(), ""),
+                };
+                if etag == condition {
+                    format!("304 Not Modified\n{etag}\n\n")
+                } else {
+                    format!("200 OK\n{etag}\n{link}\n{body}")
+                }
+            }
+            None => "404 Not Found\n\n\n{\"message\":\"Not Found\"}".to_owned(),
         };
         let _ = (&stream).write_all(answer.as_bytes());
     }
@@ -384,6 +395,154 @@ fn jq_gives_the_output_of_gh_on_a_miss_and_on_a_hit() -> Outcome {
     Ok(())
 }
 
+/// What the real `gh` 2.91.0 printed for `gh api
+/// repos/octocat/Hello-World/branches --paginate`, one page: the same bytes as
+/// without `--paginate`.
+const ONE_PAGE: &str = r#"[{"name":"master","commit":{"sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d","url":"https://api.github.com/repos/octocat/Hello-World/commits/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"},"protected":false},{"name":"octocat-patch-1","commit":{"sha":"b1b3f9723831141a31a1a7252a213e216ea76e56","url":"https://api.github.com/repos/octocat/Hello-World/commits/b1b3f9723831141a31a1a7252a213e216ea76e56"},"protected":false},{"name":"test","commit":{"sha":"b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf","url":"https://api.github.com/repos/octocat/Hello-World/commits/b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf"},"protected":false}]"#;
+
+/// The same with `--paginate --slurp`, recorded from that `gh`.
+const ONE_PAGE_SLURPED: &str = r#"[[{"name":"master","commit":{"sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d","url":"https://api.github.com/repos/octocat/Hello-World/commits/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"},"protected":false},{"name":"octocat-patch-1","commit":{"sha":"b1b3f9723831141a31a1a7252a213e216ea76e56","url":"https://api.github.com/repos/octocat/Hello-World/commits/b1b3f9723831141a31a1a7252a213e216ea76e56"},"protected":false},{"name":"test","commit":{"sha":"b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf","url":"https://api.github.com/repos/octocat/Hello-World/commits/b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf"},"protected":false}]]"#;
+
+const BRANCHES: &str = "repos/octocat/Hello-World/branches";
+
+/// Whether each `api` call after the first `since` was conditional.
+fn conditions(sandbox: &Sandbox, since: usize) -> Vec<bool> {
+    let calls = sandbox.api_calls(since);
+    calls
+        .iter()
+        .map(|args| args.iter().any(|arg| arg.starts_with("If-None-Match")))
+        .collect()
+}
+
+#[test]
+fn paginate_of_one_page_is_answered_like_gh_and_shares_the_entry() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_page")];
+    sandbox.upstream(BRANCHES, "\"b1\"", ONE_PAGE);
+    for (flags, expected, outcome) in [
+        (&["--paginate"][..], ONE_PAGE, "miss"),
+        (&["--paginate"], ONE_PAGE, "hit"),
+        (&["--paginate", "--slurp"], ONE_PAGE_SLURPED, "hit"),
+        (&[], ONE_PAGE, "hit"),
+        (&["--paginate", "--silent"], "", "hit"),
+        (&["--paginate", "--slurp", "--silent"], "", "hit"),
+    ] {
+        let args = [&["api", BRANCHES][..], flags].concat();
+        let output = sandbox.gh(&args, &token)?;
+        assert_eq!(printed(&output), ok(expected), "{flags:?}");
+        assert_eq!(sandbox.outcome(), outcome, "{flags:?}");
+    }
+    assert_eq!(
+        conditions(&sandbox, 0),
+        [false, true, true, true, true, true]
+    );
+    assert_eq!(sandbox.cache_files().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn paginate_takes_jq() -> Outcome {
+    let name = if cfg!(windows) { "jq.exe" } else { "jq" };
+    let Some(jq) = which(name) else {
+        eprintln!("skipped: no jq");
+        return Ok(());
+    };
+    let sandbox = Sandbox::new()?;
+    sandbox.upstream(BRANCHES, "\"b1\"", ONE_PAGE);
+    let directory = jq.parent().ok_or("jq has no directory")?;
+    let path = std::env::join_paths([sandbox.root.join("fake"), directory.to_owned()])?;
+    let path = path.to_str().ok_or("PATH is not UTF-8")?;
+    let args = ["api", BRANCHES, "--paginate", "--jq", ".[].name"];
+    for outcome in ["miss", "hit"] {
+        let output = sandbox.gh(&args, &[("GH_TOKEN", "ghp_jq"), ("PATH", path)])?;
+        assert_eq!(printed(&output), ok("master\noctocat-patch-1\ntest\n"));
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_with_a_further_page_runs_gh_and_is_not_asked_again() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_paged")];
+    sandbox.upstream("repos/o/r/labels", ">\"p1\"", "[1]");
+    let args = ["api", "repos/o/r/labels", "--paginate", "--slurp"];
+    // The read of the wrapper, then `gh`; later `gh` at once.
+    for calls in [2, 1] {
+        let since = sandbox.calls().len();
+        let output = sandbox.gh(&args, &token)?;
+        assert_eq!(printed(&output), ok("[1]"));
+        let api = sandbox.api_calls(since);
+        assert_eq!(api.len(), calls);
+        assert_eq!(
+            api.last().map(Vec::as_slice),
+            Some(&args.map(str::to_owned)[..])
+        );
+        let line = sandbox.log().pop().ok_or("no log line")?;
+        assert_eq!(line[9..], ["pass", "paged"]);
+    }
+    // Without `--paginate` the first page is answered from the same entry.
+    let output = sandbox.gh(&["api", "repos/o/r/labels"], &token)?;
+    assert_eq!(printed(&output), ok("[1]"));
+    assert_eq!(sandbox.outcome(), "hit");
+    Ok(())
+}
+
+#[test]
+fn a_read_without_paginate_records_a_further_page() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_first")];
+    sandbox.upstream("repos/o/r/labels", ">\"p1\"", "[1]");
+    sandbox.gh(&["api", "repos/o/r/labels"], &token)?;
+    let args = ["api", "repos/o/r/labels", "--paginate"];
+    let since = sandbox.calls().len();
+    sandbox.gh(&args, &token)?;
+    assert_eq!(sandbox.api_calls(since), [args]);
+    Ok(())
+}
+
+#[test]
+fn an_entry_of_an_older_pinax_is_asked_once_without_a_condition() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_old")];
+    sandbox.upstream(BRANCHES, "\"b1\"", ONE_PAGE);
+    sandbox.gh(&["api", BRANCHES], &token)?;
+    let file = sandbox.cache_files().pop().ok_or("no entry")?;
+    let entry = fs::read_to_string(&file)?;
+    let older = entry.replacen(",\"paged\":false", "", 1);
+    assert_ne!(older, entry);
+    fs::write(&file, older)?;
+
+    let since = sandbox.calls().len();
+    // A read without `--paginate` does not need to know.
+    sandbox.gh(&["api", BRANCHES], &token)?;
+    for outcome in ["miss", "hit"] {
+        let output = sandbox.gh(&["api", BRANCHES, "--paginate"], &token)?;
+        assert_eq!(printed(&output), ok(ONE_PAGE));
+        assert_eq!(sandbox.outcome(), outcome);
+    }
+    assert_eq!(conditions(&sandbox, since), [true, false, true]);
+    Ok(())
+}
+
+#[test]
+fn a_full_page_is_asked_anew_for_paginate() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let token = [("GH_TOKEN", "ghp_full")];
+    let route = "repos/o/r/labels?per_page=2";
+    sandbox.upstream(route, "\"f1\"", "[1,2]");
+    let args = ["api", route, "--paginate"];
+    sandbox.gh(&args, &token)?;
+    // A third item came: the first page and its `ETag` are the same.
+    sandbox.upstream(route, ">\"f1\"", "[1,2]");
+    let since = sandbox.calls().len();
+    sandbox.gh(&args, &token)?;
+    assert_eq!(conditions(&sandbox, since), [false, false]);
+    let line = sandbox.log().pop().ok_or("no log line")?;
+    assert_eq!(line[9..], ["pass", "paged"]);
+    Ok(())
+}
+
 #[test]
 fn every_other_call_passes_through_unchanged_and_logs_pass() -> Outcome {
     let sandbox = Sandbox::new()?;
@@ -391,7 +550,7 @@ fn every_other_call_passes_through_unchanged_and_logs_pass() -> Outcome {
     for args in [
         &["api", labels, "-f", "name=x"][..],
         &["api", "-X", "POST", labels],
-        &["api", labels, "--paginate"],
+        &["api", labels, "--slurp"],
         &["api", "repos/{owner}/{repo}/milestones", "-X", "GET"],
         &["pr", "list", "--state", "open"],
         &["issue", "comment", "12", "--body", "a b\"c"],
@@ -420,11 +579,7 @@ fn a_gh_api_get_that_reaches_gh_logs_why() -> Outcome {
     for (args, variable, reason) in [
         (&["api", route][..], ("GITHUB_QUOTA_CACHE", "off"), "off"),
         (&["api", route], ("GH_FORCE_TTY", "1"), "tty"),
-        (
-            &["api", route, "--paginate", "--slurp"],
-            token,
-            "flag:--paginate",
-        ),
+        (&["api", route, "--slurp"], token, "flag:--slurp"),
         (
             &["api", route, "--template=hidden1"],
             token,
@@ -434,7 +589,6 @@ fn a_gh_api_get_that_reaches_gh_logs_why() -> Outcome {
         (&["api", route, "--hidden_3"], token, "flag"),
         // The fake `gh` is alone on `PATH`.
         (&["api", route, "--jq", ".hidden4"], token, "jq"),
-        (&["api", "repos/o/r/hidden5"], token, "status:404"),
         (
             &["api", "-XGET", "repos/{owner}/{repo}/labels"],
             token,
@@ -474,6 +628,53 @@ fn a_failed_jq_filter_logs_jq() -> Outcome {
     let line = sandbox.log().pop().ok_or("no log line")?;
     assert_eq!(line[9..], ["pass", "jq"]);
     assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+    Ok(())
+}
+
+#[test]
+fn a_read_of_the_rate_limit_runs_gh_without_the_cache() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let condition = "If-None-Match: W/\"r1\"";
+    for route in ["rate_limit", "/rate_limit"] {
+        sandbox.upstream(route, "W/\"r1\"", "{\"rate\":1}");
+    }
+    let token = ("GH_TOKEN", "ghp_rate");
+    for (args, variable) in [
+        (&["api", "rate_limit"][..], token),
+        (&["api", "/rate_limit"], token),
+        (&["api", "--silent", "rate_limit"], token),
+        (&["api", "rate_limit", "--jq", ".rate"], token),
+        (&["api", "rate_limit", "--paginate", "--slurp"], token),
+        (&["api", "rate_limit", "--template", "x"], token),
+        (&["api", "rate_limit", "-i", "-H", condition], token),
+        (&["api", "rate_limit"], ("GITHUB_QUOTA_CACHE", "off")),
+        (&["api", "rate_limit"], ("GH_FORCE_TTY", "1")),
+    ] {
+        let before = sandbox.calls().len();
+        sandbox.gh(args, &[variable])?;
+        // One call, as written: no token is asked for and no `-i` added.
+        let calls: Vec<_> = sandbox.calls().split_off(before);
+        assert_eq!(calls, [args], "{args:?}");
+        let line = sandbox.log().pop().ok_or("no log line")?;
+        assert_eq!(line[9..], ["pass", "route"], "{args:?} {variable:?}");
+        assert!(sandbox.cache_files().is_empty(), "{args:?}");
+    }
+    let output = sandbox.gh(&["api", "rate_limit"], &[token])?;
+    assert_eq!(printed(&output), ok("{\"rate\":1}"));
+    Ok(())
+}
+
+#[test]
+fn an_unused_entry_of_the_rate_limit_is_pruned() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    sandbox.upstream("rate_limit", "W/\"r1\"", "{}");
+    // What an older pinax stored: a read does not use it any more.
+    let old = sandbox.cached("rate-limit.cache", 1, 8 * DAY)?;
+    let used = fs::metadata(&old)?.modified()?;
+    sandbox.gh(&["api", "rate_limit"], &[])?;
+    assert_eq!(fs::metadata(&old)?.modified()?, used);
+    sandbox.store_again("W/\"e1\"")?;
+    assert!(!old.exists());
     Ok(())
 }
 
@@ -545,25 +746,96 @@ fn a_graphql_call_is_logged_with_its_operation_name_and_no_argument() -> Outcome
 }
 
 #[test]
-fn the_cache_can_be_turned_off_and_an_http_error_is_that_of_gh() -> Outcome {
+fn the_cache_can_be_turned_off() -> Outcome {
     let sandbox = Sandbox::new()?;
     let args = ["api", "repos/o/r/milestones"];
     sandbox.gh(&args, &[("GITHUB_QUOTA_CACHE", "off")])?;
     assert_eq!(sandbox.calls(), [args]);
     assert_eq!(sandbox.outcome(), "pass");
 
-    let missing = sandbox.gh(&["api", "repos/o/r/missing"], &[])?;
+    Ok(())
+}
+
+/// The lines of the log end in `miss` and `status:<code>`.
+fn refused(sandbox: &Sandbox, code: &str) -> Outcome {
+    let line = sandbox.log().pop().ok_or("no log line")?;
+    assert_eq!(line[9..], ["miss", &format!("status:{code}")]);
+    Ok(())
+}
+
+#[test]
+fn an_error_of_a_read_is_that_of_gh_from_one_request() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let route = "repos/o/r/issues/1/parent";
+    for (status, code) in [
+        ("404 Not Found", "404"),
+        ("403 Forbidden", "403"),
+        ("502 Bad Gateway", "502"),
+    ] {
+        sandbox.upstream(route, &format!("!{status}"), "{\"message\":\"No\"}");
+        // What `gh api <route>` itself prints.
+        let gh = sandbox
+            .command(sandbox.root.join("fake").join(GH))
+            .args(["api", route])
+            .output()?;
+        assert_eq!(gh.status.code(), Some(1));
+
+        let before = sandbox.calls().len();
+        let output = sandbox.gh(&["api", route], &[("GH_TOKEN", "ghp_error")])?;
+
+        assert_eq!(output.stdout, gh.stdout, "{status}");
+        assert_eq!(output.stderr, gh.stderr, "{status}");
+        assert_eq!(output.status.code(), gh.status.code(), "{status}");
+        assert_eq!(sandbox.api_calls(before), [["api", route, "-i"]]);
+        assert_eq!(sandbox.calls().len(), before + 1, "{status}");
+        assert_eq!(sandbox.cache_files(), Vec::<PathBuf>::new(), "{status}");
+        refused(&sandbox, code)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_error_is_not_filtered_and_silent_prints_nothing_of_it() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    // Never run for an error: a `jq` that would fail is enough to be found.
+    let jq = if cfg!(windows) { "jq.exe" } else { "jq" };
+    link(
+        &sandbox.root.join("fake").join(GH),
+        &sandbox.root.join("fake").join(jq),
+    )?;
+    let route = "repos/o/r/missing";
+    let body = "{\"message\":\"Not Found\"}";
+    for (flags, stdout) in [
+        (&["--jq", ".message"][..], body.to_owned()),
+        (&["--silent"], String::new()),
+        (&["--jq", ".message", "--silent"], String::new()),
+        (&["--paginate"], body.to_owned()),
+        (&["--paginate", "--slurp"], format!("[{body}]")),
+    ] {
+        let before = sandbox.calls().len();
+        let args = [&["api", route][..], flags].concat();
+        let output = sandbox.gh(&args, &[("GH_TOKEN", "ghp_error")])?;
+        let stderr = "gh: Not Found (HTTP 404)\n".to_owned();
+        assert_eq!(printed(&output), (stdout, stderr, Some(1)), "{flags:?}");
+        assert_eq!(sandbox.calls().len(), before + 1, "{flags:?}");
+        refused(&sandbox, "404")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_without_a_status_line_runs_gh() -> Outcome {
+    let sandbox = Sandbox::new()?;
+    let args = ["api", "repos/o/r/milestones"];
+    // No connection: the request fails, and so does the call of `gh`.
+    let output = sandbox.gh(
+        &args,
+        &[("GH_TOKEN", "ghp_off"), ("FAKE_GH_SERVER", "127.0.0.1:0")],
+    )?;
+    assert_ne!(output.status.code(), Some(0));
     assert_eq!(
-        printed(&missing),
-        (
-            "{\"message\":\"Not Found\"}".to_owned(),
-            "gh: Not Found (HTTP 404)\n".to_owned(),
-            Some(1)
-        )
-    );
-    assert_eq!(
-        sandbox.calls().pop().unwrap_or_default(),
-        ["api", "repos/o/r/missing"]
+        sandbox.api_calls(0),
+        [&["api", args[1], "-i"][..], &args[..]]
     );
     assert_eq!(sandbox.outcome(), "pass");
     Ok(())
@@ -1125,6 +1397,23 @@ fn a_failing_store_write_leaves_the_call_as_it_was() -> Outcome {
     let errors = fs::read_to_string(sandbox.root.join("state/gh-calls/errors.log"))?;
     assert_eq!(errors.lines().count(), 5, "{errors}");
     assert!(errors.contains("github.com/o/r"), "{errors}");
+    // The report reads what the wrapper wrote; a call may end after midnight.
+    let mut writes = 0;
+    let mut repositories = Vec::new();
+    let days: std::collections::BTreeSet<&str> =
+        errors.lines().filter_map(|line| line.get(..10)).collect();
+    for day in days {
+        let output = sandbox
+            .command(PINAX)
+            .args(["report", "--json", "--day", day])
+            .output()?;
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        writes += report["not_marked"]["writes"].as_u64().ok_or("writes")?;
+        let groups = report["not_marked"]["groups"].as_array().ok_or("groups")?;
+        repositories.extend(groups.iter().map(|group| group["repo"].clone()));
+    }
+    assert_eq!(writes, 5);
+    assert!(repositories.contains(&"github.com/o/r".into()), "{errors}");
     Ok(())
 }
 
@@ -1455,11 +1744,11 @@ mod issue_view {
             ),
             (
                 &["pr", "view", "99", "--json", "title", "-R", "o/r"],
-                "missing",
+                "missing:number",
             ),
             (
                 &["pr", "view", "feat/99-x", "--json", "title", "-R", "o/r"],
-                "missing",
+                "missing:branch",
             ),
             (
                 &["issue", "list", "--json", "author", "-R", "o/r"],
@@ -1486,6 +1775,44 @@ mod issue_view {
         fs::write(mirrored.fixture.root.join("broken"), "r 404\n")?;
         let list = ["issue", "list", "--json", "title", "-R", "o/r"];
         mirrored.passes_for(&list, &[], "refresh:o/r")
+    }
+
+    #[test]
+    fn a_pr_view_the_copy_lacks_logs_the_kind_of_its_selector_only() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        mirrored.run_git(&["init", "-q", "-b", "feat/424242-x"])?;
+        let repo = [("GH_REPO", "o/r")];
+        for (args, reason) in [
+            (
+                &["pr", "view", "424242", "--json", "title"][..],
+                "missing:number",
+            ),
+            (
+                &["pr", "view", "#424242", "--json", "title"],
+                "missing:number",
+            ),
+            (
+                &["pr", "view", "feat/424242-x", "--json", "title"],
+                "missing:branch",
+            ),
+            (&["pr", "view", "--json", "title"], "missing:current"),
+            (&["issue", "view", "424242", "--json", "title"], "missing"),
+        ] {
+            mirrored.passes_for(args, &repo, reason)?;
+        }
+        assert!(!mirrored.log().contains("424242"), "{}", mirrored.log());
+
+        let report = mirrored.report()?;
+        assert_eq!(
+            report["not_mirrored"]["reasons"],
+            serde_json::json!([
+                {"reason": "missing:number", "calls": 2},
+                {"reason": "missing", "calls": 1},
+                {"reason": "missing:branch", "calls": 1},
+                {"reason": "missing:current", "calls": 1}
+            ])
+        );
+        Ok(())
     }
 
     #[test]
@@ -2579,6 +2906,7 @@ mod live_pull {
             "closed_at": null,
             "merged_at": null,
             "merged": false,
+            "merge_commit_sha": "test-merge",
             "mergeable": true,
             "head": { "ref": "feat/10-x", "sha": head, "label": "O:feat/10-x" },
             "base": { "ref": "main", "sha": "b0", "label": "O:main" },
@@ -2633,6 +2961,72 @@ mod live_pull {
             let output = sandbox.gh(&states, &[("GH_REPO", "o/r")])?;
             assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_merge_commit_is_that_of_a_merged_pull_request_alone() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let at = json!("2026-12-06T00:00:00Z");
+        let closed = [("state", json!("closed")), ("closed_at", at.clone())];
+        let merged = [
+            &closed[..],
+            &[("merged_at", at), ("merge_commit_sha", json!("m1"))],
+        ]
+        .concat();
+        let alone = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let fields = "state,mergedAt,mergeCommit";
+        let among = ["pr", "view", "10", "--json", fields, "-R", "o/r"];
+        for (etag, changes, only, others) in [
+            (
+                "W/\"open\"",
+                &[][..],
+                r#"{"mergeCommit":null}"#,
+                r#"{"mergeCommit":null,"mergedAt":null,"state":"OPEN"}"#,
+            ),
+            (
+                "W/\"closed\"",
+                &closed[..],
+                r#"{"mergeCommit":null}"#,
+                r#"{"mergeCommit":null,"mergedAt":null,"state":"CLOSED"}"#,
+            ),
+            (
+                "W/\"merged\"",
+                &merged[..],
+                r#"{"mergeCommit":{"oid":"m1"}}"#,
+                r#"{"mergeCommit":{"oid":"m1"},"mergedAt":"2026-12-06T00:00:00Z","state":"MERGED"}"#,
+            ),
+        ] {
+            sandbox.upstream(ROUTE, etag, &with(changes));
+            for (args, expected, outcome) in [
+                (alone, only, "miss"),
+                (alone, only, "hit"),
+                (among, others, "hit"),
+            ] {
+                let output = sandbox.gh(&args, &[])?;
+                assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
+                assert_eq!(sandbox.outcome(), outcome, "{etag}");
+            }
+        }
+        // `gh pr view` itself never ran.
+        assert!(sandbox.calls().iter().all(|args| args[0] != "pr"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_pull_request_without_its_merge_commit_runs_gh() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let merged = with(&[
+            ("state", json!("closed")),
+            ("merged_at", json!("2026-12-06T00:00:00Z")),
+            ("merge_commit_sha", Value::Null),
+        ]);
+        sandbox.upstream(ROUTE, "W/\"1\"", &merged);
+        let args = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let output = sandbox.gh(&args, &[])?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+        assert_eq!(sandbox.outcome(), "pass");
         Ok(())
     }
 
@@ -2695,6 +3089,11 @@ mod live_pull {
         let args = [&VIEW[..], &["--jq", ".headRefOid"]].concat();
         let output = sandbox.gh(&args, &[("PATH", path)])?;
         assert_eq!(printed(&output), ok("c1\n"));
+        // As `gh` does, nothing but the line break for the `null`.
+        let args = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let args = [&args[..], &["--jq", ".mergeCommit.oid"]].concat();
+        let output = sandbox.gh(&args, &[("PATH", path)])?;
+        assert_eq!(printed(&output), ok("\n"));
         Ok(())
     }
 
@@ -3799,6 +4198,56 @@ mod shim {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn wrapper_status_says_when_gh_exe_is_another_build() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let bin = sandbox.root.join("bin");
+        let run = |pinax: &Path, command: &str| {
+            sandbox
+                .command(pinax)
+                .args([command, "--dir"])
+                .arg(&bin)
+                .env("PATH", sandbox.path(&["bin", "fake"]))
+                .output()
+        };
+        let installed = run(Path::new(PINAX), "setup-wrapper")?;
+        assert_eq!(installed.status.code(), Some(0), "{installed:?}");
+
+        let same = printed(&run(Path::new(PINAX), "wrapper-status")?).0;
+        assert!(same.contains(" installed\n"), "{same}");
+        assert!(!same.contains("differs"), "{same}");
+        assert!(!same.contains("setup-wrapper"), "{same}");
+
+        // As after an update: a binary of other bytes, which still runs.
+        let updated = sandbox.root.join("updated");
+        fs::create_dir_all(&updated)?;
+        let updated = updated.join("pinax.exe");
+        fs::copy(PINAX, &updated)?;
+        File::options()
+            .append(true)
+            .open(&updated)?
+            .write_all(b"another build")?;
+        let other = printed(&run(&updated, "wrapper-status")?).0;
+        let last = other.lines().last().unwrap_or_default();
+        let gh = bin.join(GH);
+        assert!(
+            last.starts_with(&format!(
+                "outdated: {} differs from the running pinax",
+                gh.display()
+            )),
+            "{other}"
+        );
+        assert!(last.contains("`pinax setup-wrapper --dir "), "{other}");
+        // The other lines are as before.
+        assert_eq!(other.lines().count(), same.lines().count() + 1, "{other}");
+
+        let fixed = run(&updated, "setup-wrapper")?;
+        assert_eq!(fixed.status.code(), Some(0), "{fixed:?}");
+        let fixed = printed(&run(&updated, "wrapper-status")?).0;
+        assert!(!fixed.contains("differs"), "{fixed}");
+        Ok(())
+    }
 
     #[test]
     fn gh_from_powershell_cmd_and_node_each_write_one_line() -> Outcome {

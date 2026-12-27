@@ -52,6 +52,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
         pull_requests: Vec::new(),
         blockers: BTreeMap::new(),
         replace_all: true,
+        removed: std::collections::BTreeSet::new(),
         lists: true,
         state: SyncState::default(),
         refresh: RefreshState {
@@ -294,6 +295,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
             (reference("poimen", 2), read(State::Closed, 5)),
         ]),
         replace_all: false,
+        removed: std::collections::BTreeSet::new(),
         lists: true,
         state: SyncState::default(),
         refresh: RefreshState {
@@ -410,6 +412,69 @@ fn ready_of_a_milestone_includes_the_work_below_its_open_features() -> TestResul
 
     assert_eq!(numbers(&of("M11")?.result), [2, 4]);
     assert_eq!(numbers(&of("M13")?.result), [0_u64; 0]);
+    Ok(())
+}
+
+fn milestone_info(number: u64, title: &str) -> MilestoneInfo {
+    MilestoneInfo {
+        number,
+        title: title.to_owned(),
+        description: None,
+        state: State::Open,
+        due_on: None,
+        html_url: format!("https://github.com/GravionLabs/pinax/milestone/{number}"),
+        open_issues: 0,
+        closed_issues: 0,
+    }
+}
+
+#[test]
+fn milestones_are_listed_by_title_with_the_numbers_read_as_numbers() -> TestResult {
+    let root = TempDir::new()?;
+    let ordered = [
+        "M2 (0.3.0)",
+        "M048",
+        "M048.1 (0.78.0)",
+        "M048.2",
+        "M048.10",
+        "M049 Alpha",
+        "M051",
+        "0.1.0",
+        "Backlog",
+        "Mobile",
+    ];
+    let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
+    mirror.apply(&Update {
+        // The numbers run against the order of the titles.
+        milestones: Some(
+            (1..)
+                .zip(ordered.iter().rev())
+                .map(|(number, title)| milestone_info(number, title))
+                .collect(),
+        ),
+        repository: None,
+        issues: Vec::new(),
+        comments: Vec::new(),
+        pull_requests: Vec::new(),
+        blockers: BTreeMap::new(),
+        replace_all: false,
+        removed: std::collections::BTreeSet::new(),
+        lists: true,
+        state: SyncState::default(),
+        refresh: RefreshState {
+            last_refresh: Some(NOW),
+            ..RefreshState::default()
+        },
+        stale: Stale::default(),
+    })?;
+
+    let titles = |milestones: Vec<MilestoneInfo>| -> Vec<String> {
+        milestones.into_iter().map(|info| info.title).collect()
+    };
+    assert_eq!(titles(mirror.milestones()?.result), ordered);
+    let across = milestones_across(std::slice::from_ref(&mirror));
+    let across = across.result.into_iter().map(|found| found.item);
+    assert_eq!(titles(across.collect()), ordered);
     Ok(())
 }
 
@@ -726,6 +791,7 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
         ],
         blockers: BTreeMap::new(),
         replace_all: false,
+        removed: std::collections::BTreeSet::new(),
         lists: true,
         state: SyncState::default(),
         refresh: RefreshState {

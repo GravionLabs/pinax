@@ -11,6 +11,7 @@
 
 mod graph;
 mod milestone;
+mod owner;
 mod pull_request;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 pub use graph::{Graph, GraphEdge, GraphFilter, GraphNode};
+pub use owner::{
+    Across, BlockedIn, Failed, InRepo, MilestoneAcross, blocked_across, issues_across,
+    milestone_across, milestones_across, pull_requests_across, ready_across, search_across,
+    search_across_unmarked,
+};
 pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{
@@ -200,7 +206,7 @@ pub struct SearchHit {
     pub state: State,
     pub labels: Vec<String>,
     /// The words around the match in the title, body or comments, the matched
-    /// ones between `**`.
+    /// ones between `**`, without a mark from [`Mirror::search_unmarked`].
     pub snippet: String,
 }
 
@@ -374,12 +380,35 @@ impl Mirror {
     /// [`Error::InvalidQuery`](crate::Error::InvalidQuery) for a query that is
     /// not valid FTS5 syntax; fails when the store cannot be read.
     pub fn search(&self, query: &str, filter: &SearchFilter) -> Result<Answer<Vec<SearchHit>>> {
+        self.hits(query, filter, "**")
+    }
+
+    /// [`Mirror::search`] with no mark around the matched words of a snippet,
+    /// for a text a person reads. A `**` of the issue itself stays.
+    ///
+    /// # Errors
+    ///
+    /// As [`Mirror::search`].
+    pub fn search_unmarked(
+        &self,
+        query: &str,
+        filter: &SearchFilter,
+    ) -> Result<Answer<Vec<SearchHit>>> {
+        self.hits(query, filter, "")
+    }
+
+    fn hits(
+        &self,
+        query: &str,
+        filter: &SearchFilter,
+        mark: &str,
+    ) -> Result<Answer<Vec<SearchHit>>> {
         let state = match filter.state {
             StateFilter::Open => Some(State::Open),
             StateFilter::Closed => Some(State::Closed),
             StateFilter::All => None,
         };
-        let found = self.search_index(query, state, filter.limit)?;
+        let found = self.search_index(query, state, filter.limit, mark)?;
         let stores = Stores::new(self)?;
         // An issue removed by a write in between is left out.
         let hits = found
@@ -578,14 +607,17 @@ impl Mirror {
         Ok(stores.answer(milestone))
     }
 
-    /// Every milestone of the repository, open and closed, by number.
+    /// Every milestone of the repository, open and closed, by title: those
+    /// named `M<n>[.<m>] [Topic] [(x.y.z)]` first, their number parts read as
+    /// numbers, then the other ones.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read.
     pub fn milestones(&self) -> Result<Answer<Vec<MilestoneInfo>>> {
         let stores = Stores::new(self)?;
-        let milestones = stores.own.milestones.clone();
+        let mut milestones = stores.own.milestones.clone();
+        milestones.sort_by(|a, b| milestone::order(&a.title).cmp(&milestone::order(&b.title)));
         Ok(stores.answer(milestones))
     }
 }

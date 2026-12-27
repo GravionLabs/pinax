@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, check};
+use crate::fixture::{Fixture, check, unordered_milestones};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -100,6 +100,9 @@ impl Drop for Server {
 
 const REPOSITORY: [&str; 2] = ["--repo", "o/r"];
 
+/// What `show` and `tree` answer for the pull request 12 of the fixture.
+const PULL_REQUEST_12: &str = "#12 is a pull request, not an issue: see `pinax prs --state all`";
+
 #[test]
 fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResult {
     let fixture = Fixture::new()?;
@@ -127,8 +130,10 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "refresh",
             "status",
             "list",
+            "graph",
             "search",
-            "prs"
+            "prs",
+            "pr"
         ]
     );
 
@@ -142,6 +147,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "milestone" => json!({ "title": "M1" }),
             "refresh" => json!({ "full": true }),
             "search" => json!({ "query": "comment" }),
+            "pr" => json!({ "nr": 10 }),
             _ => json!({}),
         };
         let result = server.call(name, &arguments)?;
@@ -168,11 +174,70 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[5]["outcome"], "full");
     assert_eq!(answers[6]["repository"], "github.com/o/r");
     assert_eq!(answers[7]["result"][0]["number"], 4);
-    assert_eq!(answers[8]["result"][0]["number"], 2);
-    assert_eq!(answers[9]["result"][0]["number"], 10);
+    assert_eq!(answers[8]["result"]["nodes"][1]["number"], 3);
+    assert_eq!(answers[9]["result"][0]["number"], 2);
+    assert_eq!(answers[10]["result"][0]["number"], 10);
+    assert_eq!(answers[11]["result"]["number"], 10);
 
     assert_ne!(fixture.requests(), Vec::<String>::new());
     assert_eq!(fixture.writes(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn milestone_lists_by_title_and_takes_its_state_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    unordered_milestones(&fixture)?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "milestone")
+        .ok_or("no milestone")?;
+    assert_eq!(
+        tool["inputSchema"]["properties"]["state"]["enum"],
+        json!(["open", "closed", "all"])
+    );
+
+    let titles = |result: &Value| -> Vec<String> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|milestone| Some(milestone["title"].as_str()?.to_owned()))
+            .collect()
+    };
+    let all = ["M001 first", "M001.1 inserted", "M002 second", "Backlog"];
+    let open = ["M001 first", "M002 second", "Backlog"];
+    for owner in [None, Some("o")] {
+        for (state, expected) in [
+            (None, &all[..]),
+            (Some("all"), &all),
+            (Some("open"), &open),
+            (Some("closed"), &["M001.1 inserted"]),
+        ] {
+            let mut arguments = json!({});
+            if let Some(owner) = owner {
+                arguments["owner"] = json!(owner);
+            }
+            if let Some(state) = state {
+                arguments["state"] = json!(state);
+            }
+            let answer = server.call("milestone", &arguments)?;
+            assert_eq!(titles(&answer), expected, "{arguments}");
+        }
+    }
+
+    for arguments in [
+        json!({ "title": "M1", "state": "open" }),
+        json!({ "title": "M1", "state": "all", "owner": "o" }),
+        json!({ "state": "merged" }),
+    ] {
+        let answer = server.call("milestone", &arguments)?;
+        assert_eq!(answer["isError"], true, "{arguments}");
+    }
     Ok(())
 }
 
@@ -240,7 +305,11 @@ fn ready_takes_its_sort_argument() -> TestResult {
         .ok_or("no ready")?;
     assert_eq!(
         ready["inputSchema"]["properties"]["sort"],
-        json!({ "type": "string", "enum": ["number", "unblocks"] })
+        json!({
+            "type": "string",
+            "enum": ["number", "unblocks"],
+            "description": "number (default), or unblocks: what most open issues wait for first",
+        })
     );
 
     let schema: Value = serde_json::from_str(include_str!("../../../../schema/ready.schema.json"))?;
@@ -439,6 +508,147 @@ fn list_answers_as_the_command_with_each_filter_argument() -> TestResult {
 }
 
 #[test]
+fn list_takes_a_status_and_answers_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Issues 4 and 5 keep the Status `Todo` of the fixture; 5 is closed.
+    let item = |status: Value| {
+        json!({ "project": { "number": 17, "owner": { "login": "o" } },
+                "fieldValueByName": status })
+    };
+    fs::write(
+        fixture.root.join("projects.json"),
+        json!({ "1": [], "2": [item(json!({ "name": "In Progress" }))], "3": [item(Value::Null)] })
+            .to_string(),
+    )?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let list = tools
+        .iter()
+        .find(|tool| tool["name"] == "list")
+        .ok_or("no list")?;
+    assert_eq!(
+        list["inputSchema"]["properties"]["status"]["type"],
+        "string"
+    );
+
+    // The name counts in any case.
+    for (status, expected) in [("in progress", &[2][..]), ("Todo", &[4]), ("Done", &[])] {
+        let result = server.call("list", &json!({ "status": status }))?;
+        check(&result["structuredContent"], &list["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["list", "--repo", "o/r", "--json", "--status", status])
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{status}"
+        );
+        let numbers: Vec<u64> = result["structuredContent"]["result"]
+            .as_array()
+            .ok_or("no result")?
+            .iter()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, expected, "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn graph_answers_the_nodes_and_edges_with_its_milestone_and_parent_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Issue 4, of the milestone M2 and below no issue, waits for 2.
+    fs::write(
+        fixture.root.join("changed.json"),
+        json!({ "3": { "blockedBy": [4] }, "4": { "blockedBy": [2] } }).to_string(),
+    )?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let graph = tools
+        .iter()
+        .find(|tool| tool["name"] == "graph")
+        .ok_or("no graph")?;
+    let properties = &graph["inputSchema"]["properties"];
+    assert_eq!(properties["milestone"]["type"], "string");
+    assert_eq!(properties["parent"]["type"], "integer");
+    assert_eq!(graph["inputSchema"]["required"], json!([]));
+
+    let node = |number: u64, title: &str, ready: bool| json!({ "repo": null, "number": number, "title": title, "ready": ready });
+    let edge = |blocker: u64, blocked: u64| json!({ "blocker": blocker, "blocked": blocked });
+    let (two, three, four) = (
+        node(2, "two", true),
+        node(3, "three", false),
+        node(4, "four", false),
+    );
+    for (arguments, expected) in [
+        (
+            json!({}),
+            json!({ "nodes": [two, three, four], "edges": [edge(0, 2), edge(2, 1)] }),
+        ),
+        (
+            json!({ "milestone": "M2" }),
+            json!({ "nodes": [two, four], "edges": [edge(0, 1)] }),
+        ),
+        (
+            json!({ "parent": 1 }),
+            json!({ "nodes": [three, four], "edges": [edge(1, 0)] }),
+        ),
+        (
+            json!({ "milestone": "M2", "parent": 1 }),
+            json!({ "nodes": [], "edges": [] }),
+        ),
+    ] {
+        let result = server.call("graph", &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{arguments}: {result}");
+        let answer = &result["structuredContent"];
+        check(answer, &graph["outputSchema"])?;
+        assert!(answer["as_of"].is_string(), "{arguments}");
+        assert_eq!(answer["result"], expected, "{arguments}");
+    }
+
+    for (arguments, message) in [
+        (json!({ "milestone": "M9" }), "no milestone \"M9\""),
+        (json!({ "parent": 99 }), "no issue #99"),
+        (json!({ "parent": -1 }), "invalid value"),
+        (json!({ "owner": "o" }), "unknown field"),
+    ] {
+        let text = server.call("graph", &arguments)?;
+        let text = error_of(&text)?;
+        assert!(text.contains(message), "{arguments}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_argument_of_every_tool_has_a_description() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    assert_eq!(tools.len(), EACH.len());
+    for tool in tools {
+        let properties = tool["inputSchema"]["properties"]
+            .as_object()
+            .ok_or("no properties")?;
+        for (argument, property) in properties {
+            assert!(
+                property["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "{} {argument}: {property}",
+                tool["name"]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
@@ -492,6 +702,38 @@ fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult
         shown["structuredContent"]["result"]["pull_requests"][0]["number"],
         10
     );
+    Ok(())
+}
+
+#[test]
+fn pr_answers_as_the_command_with_its_number() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let pr = tools
+        .iter()
+        .find(|tool| tool["name"] == "pr")
+        .ok_or("no pr")?;
+    assert_eq!(pr["inputSchema"]["properties"]["nr"]["type"], "integer");
+    assert_eq!(pr["inputSchema"]["required"], json!(["nr"]));
+    let schema: Value = serde_json::from_str(include_str!("../../../../schema/pr.schema.json"))?;
+
+    for number in [10, 12] {
+        let result = server.call("pr", &json!({ "nr": number }))?;
+        check(&result["structuredContent"], &pr["outputSchema"])?;
+        check(&result["structuredContent"], &schema)?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["pr", &number.to_string(), "--repo", "o/r", "--json"])
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "#{number}"
+        );
+    }
     Ok(())
 }
 
@@ -634,8 +876,17 @@ fn what_cannot_be_answered_is_an_error_and_the_server_goes_on() -> TestResult {
     for (name, arguments, message) in [
         ("show", json!({ "nr": 99 }), "no issue #99"),
         ("tree", json!({ "nr": 99 }), "no issue #99"),
+        ("show", json!({ "nr": 12 }), PULL_REQUEST_12),
+        ("tree", json!({ "nr": 12 }), PULL_REQUEST_12),
         ("milestone", json!({ "title": "M9" }), "no milestone \"M9\""),
         ("show", json!({}), "missing field `nr`"),
+        ("pr", json!({ "nr": 99 }), "no pull request #99"),
+        (
+            "pr",
+            json!({ "nr": 2 }),
+            "#2 is an issue, not a pull request: see `pinax show 2`",
+        ),
+        ("pr", json!({}), "missing field `nr`"),
         ("show", json!({ "nr": -1 }), "invalid value"),
         ("ready", json!({ "label": "x" }), "unknown field `label`"),
     ] {
@@ -890,6 +1141,126 @@ fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> 
 }
 
 #[test]
+fn list_search_and_prs_take_an_owner_and_answer_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    filled(&fixture, "o/r2")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    for (name, arguments, command) in [
+        (
+            "list",
+            json!({ "owner": "o", "limit": 3 }),
+            &["list", "--limit", "3"][..],
+        ),
+        (
+            "search",
+            json!({ "owner": "o", "query": "body", "limit": 3 }),
+            &["search", "body", "--limit", "3"],
+        ),
+        ("prs", json!({ "owner": "o" }), &["prs"]),
+    ] {
+        let tool = listed["result"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["name"] == name))
+            .ok_or("no tool")?;
+        assert_eq!(tool["inputSchema"]["properties"]["owner"]["type"], "string");
+        let result = server.call(name, &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{name}: {result}");
+        check(&result["structuredContent"], &tool["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(command)
+            .args(["--owner", "o", "--json"])
+            .output()?;
+        let command: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["structuredContent"], command, "{name}");
+        assert!(
+            command["result"][0]["repo"].is_string(),
+            "{name}: {command}"
+        );
+        assert_eq!(command["failed"], json!([]), "{name}");
+    }
+
+    let both = server.call("list", &json!({ "owner": "o", "parent": 1 }))?;
+    let text = error_of(&both)?;
+    assert!(text.contains("either `parent` or `owner`"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn the_tools_over_an_owner_refresh_its_copies_at_the_same_time() -> TestResult {
+    for (name, arguments) in [
+        ("ready", json!({ "owner": "o" })),
+        ("blocked", json!({ "owner": "o" })),
+        ("milestone", json!({ "owner": "o" })),
+        ("milestone", json!({ "owner": "o", "title": "M1" })),
+    ] {
+        let fixture = Fixture::new()?;
+        filled(&fixture, "o/r")?;
+        filled(&fixture, "o/r2")?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["config", "set", "max-age", "0"])
+            .output()?;
+        assert!(out.status.success());
+        // One after the other, the first refresh would wait in vain and fail.
+        fs::write(fixture.root.join("together"), "2")?;
+        let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+        let result = server.call(name, &arguments)?;
+
+        let answer = &result["structuredContent"];
+        assert_eq!(answer["failed"], json!([]), "{name}: {result}");
+        assert_eq!(answer.get("stale"), None, "{name}");
+        assert_eq!(fixture.together(), Some(2), "{name} {arguments}");
+    }
+    Ok(())
+}
+
+#[test]
+fn status_takes_an_owner_and_answers_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    filled(&fixture, "o/r2")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == "status"))
+        .ok_or("no tool")?;
+    assert_eq!(tool["inputSchema"]["properties"]["owner"]["type"], "string");
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+
+    let result = server.call("status", &json!({ "owner": "o" }))?;
+    assert_eq!(result["isError"], Value::Null, "{result}");
+    let mut answer = result["structuredContent"].clone();
+    check(&answer, &tool["outputSchema"])?;
+    let out = fixture
+        .command(env!("CARGO_BIN_EXE_pinax"))
+        .args(["status", "--owner", "o", "--json"])
+        .output()?;
+    let command: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(answer["copies"].as_array().map(Vec::len), Some(2));
+    for (index, copy) in command["copies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        answer["copies"][index]["age_seconds"] = copy["age_seconds"].clone();
+    }
+    assert_eq!(answer, command);
+
+    let none = server.call("status", &json!({ "owner": "nobody" }))?;
+    assert_eq!(none["structuredContent"]["copies"], json!([]), "{none}");
+    check(&none["structuredContent"], &tool["outputSchema"])?;
+    let both = server.call("status", &json!({ "owner": "o", "repo": "o/r" }))?;
+    assert_eq!(both["isError"], true, "{both}");
+    Ok(())
+}
+
+#[test]
 fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
     let fixture = Fixture::new()?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
@@ -897,6 +1268,7 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
         ("show", json!({ "nr": 2 })),
         ("search", json!({ "query": "comment" })),
         ("ready", json!({ "owner": "o" })),
+        ("graph", json!({})),
         // Neither of these appends a line.
         ("show", json!({ "nr": 99 })),
         ("status", json!({})),
@@ -915,14 +1287,15 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
     }
     assert_eq!(
         lines,
-        ["show", "search", "ready"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
+        ["show", "search", "ready", "graph"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
     );
     Ok(())
 }
 
 /// Each tool with arguments it answers.
-const EACH: [(&str, &str); 10] = [
+const EACH: [(&str, &str); 12] = [
     ("list", "{}"),
+    ("graph", "{}"),
     ("ready", "{}"),
     ("blocked", "{}"),
     ("show", r#"{"nr":2}"#),
@@ -930,6 +1303,7 @@ const EACH: [(&str, &str); 10] = [
     ("milestone", r#"{"title":"M1"}"#),
     ("search", r#"{"query":"comment"}"#),
     ("prs", "{}"),
+    ("pr", r#"{"nr":10}"#),
     ("refresh", "{}"),
     ("status", "{}"),
 ];
@@ -1043,7 +1417,7 @@ fn a_repo_that_is_wrong_or_comes_with_an_owner_is_an_error() -> TestResult {
     let fixture = Fixture::new()?;
     filled(&fixture, "o/r")?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
-    for name in ["ready", "blocked", "milestone", "list"] {
+    for name in ["ready", "blocked", "milestone", "list", "search", "prs"] {
         let result = server.call(name, &json!({ "repo": "o/r", "owner": "o" }))?;
         let text = error_of(&result)?;
         assert!(text.contains("either `repo` or `owner`"), "{name}: {text}");
@@ -1106,6 +1480,7 @@ fn each_description_names_the_gh_command_it_replaces() -> TestResult {
     let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
     let replaced = [
         ("list", "`gh issue list`"),
+        ("graph", "`gh issue list`"),
         ("ready", "`gh issue list --label ready`"),
         ("blocked", "`gh issue list`"),
         ("show", "`gh issue view`"),
@@ -1116,6 +1491,7 @@ fn each_description_names_the_gh_command_it_replaces() -> TestResult {
         ("milestone", "`gh api repos/{owner}/{repo}/milestones`"),
         ("search", "`gh search issues`"),
         ("prs", "`gh pr list`"),
+        ("pr", "`gh pr view`"),
         ("refresh", "`gh issue list`"),
         ("status", "`gh api rate_limit`"),
     ];

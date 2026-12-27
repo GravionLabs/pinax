@@ -1,22 +1,24 @@
 //! The command line: every command and its help, `gh` for the help only.
 
-use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use pinax::sync::{Api, Environment, System, Token, configured_project_status};
 use pinax::{
-    Answer, Blocked, Blocker, Graph, GraphFilter, Interface, IssueDetail, IssueSummary,
-    IssuesFilter, ListedIssue, Milestone, MilestoneInfo, Mirror, Outcome, PullRequest,
-    PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter, ReadyOrder,
-    RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode, query_of_words,
-    report, wrapper,
+    Across, Answer, BlockedIn, Failed, Graph, GraphFilter, InRepo, Interface, IssueDetail,
+    IssueSummary, IssuesFilter, ListedIssue, MilestoneAcross, MilestoneInfo, Mirror, Outcome,
+    PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter,
+    ReadyOrder, RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode,
+    blocked_across, issues_across, milestone_across, milestones_across, pull_requests_across,
+    query_of_words, ready_across, report, search_across, search_across_unmarked, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +56,8 @@ enum Verb {
         status: Option<String>,
         #[command(flatten)]
         narrow: Narrow,
+        #[command(flatten)]
+        scope: Scope,
         #[command(flatten)]
         query: Query,
     },
@@ -96,12 +100,16 @@ enum Verb {
     Milestone {
         /// The title, `M<n>` or the version of the milestone
         title: Option<String>,
+        /// Which milestones the list without a title holds, by their state
+        #[arg(long, value_enum, default_value_t = ListState::All, conflicts_with = "title")]
+        state: ListState,
         #[command(flatten)]
         scope: Scope,
         #[command(flatten)]
         query: Query,
     },
-    /// Issues whose title, body or comments match the words, the best first
+    /// Issues whose title, body or comments match the words, the best first;
+    /// with --owner the most recently updated first
     Search {
         /// Plain words, all of which must occur
         #[arg(required = true, value_name = "TERMS")]
@@ -111,9 +119,19 @@ enum Verb {
         fts: bool,
         #[arg(long, value_enum, default_value_t)]
         state: ListState,
-        /// At most this many, the best
+        /// At most this many, the best; with --owner the most recently updated
+        /// of the best of each repository
         #[arg(long, value_name = "N", default_value_t = 20)]
         limit: usize,
+        #[command(flatten)]
+        scope: Scope,
+        #[command(flatten)]
+        query: Query,
+    },
+    /// One pull request with the issues it closes
+    Pr {
+        /// The number of the pull request
+        nr: u64,
         #[command(flatten)]
         query: Query,
     },
@@ -124,6 +142,8 @@ enum Verb {
         /// At most this many, the most recently updated [default: all]
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        #[command(flatten)]
+        scope: Scope,
         #[command(flatten)]
         query: Query,
     },
@@ -138,13 +158,32 @@ enum Verb {
         /// With --missing: the day of the calls in UTC [default: today]
         #[arg(long, value_name = "YYYY-MM-DD")]
         day: Option<String>,
+        /// Every copy of this owner instead of one
+        #[arg(
+            long,
+            value_name = "[HOST/]OWNER",
+            value_parser = Owner::parse,
+            conflicts_with_all = ["repo", "missing", "full"]
+        )]
+        owner: Option<Owner>,
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
         account: Account,
     },
     /// Store path, age, last full resync, last quota cost and rate-limit wait
-    Status(Target),
+    Status {
+        #[command(flatten)]
+        target: Target,
+        /// Every copy of this owner instead of one, without a request to GitHub
+        #[arg(
+            long,
+            value_name = "[HOST/]OWNER",
+            value_parser = Owner::parse,
+            conflicts_with = "repo"
+        )]
+        owner: Option<Owner>,
+    },
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
         /// Default: the git remote `origin` of the current directory; without
@@ -258,7 +297,7 @@ struct Narrow {
     #[arg(long, value_name = "LOGIN")]
     assignee: Option<String>,
     /// Only the direct sub-issues of this issue
-    #[arg(long, value_name = "NR")]
+    #[arg(long, value_name = "NR", conflicts_with = "owner")]
     parent: Option<u64>,
     /// Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
     #[arg(long, value_name = "TIME", value_parser = since::parse)]
@@ -272,7 +311,8 @@ struct WrapperDirectory {
     dir: Option<OsString>,
 }
 
-/// Which issues `list` shows by their state, on the command line and over MCP.
+/// Which issues `list` and which milestones `milestone` show by their state,
+/// on the command line and over MCP.
 #[derive(Clone, Copy, Default, ValueEnum, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ListState {
@@ -280,6 +320,16 @@ pub(crate) enum ListState {
     Open,
     Closed,
     All,
+}
+
+impl ListState {
+    fn holds(self, state: State) -> bool {
+        match self {
+            Self::Open => state == State::Open,
+            Self::Closed => state == State::Closed,
+            Self::All => true,
+        }
+    }
 }
 
 impl From<ListState> for StateFilter {
@@ -366,7 +416,7 @@ struct Query {
 #[derive(Args)]
 struct Scope {
     /// Every mirrored repository of this owner instead of one; each is
-    /// refreshed by `max-age`, and each issue carries its `repo`
+    /// refreshed by `max-age`, and each item carries its `repo`
     #[arg(
         long,
         value_name = "[HOST/]OWNER",
@@ -387,8 +437,8 @@ fn valid_name(part: &str) -> bool {
 /// The owner whose repositories a query reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
-    host: String,
-    owner: String,
+    pub(crate) host: String,
+    pub(crate) owner: String,
 }
 
 impl Owner {
@@ -606,6 +656,14 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             account,
             ..
         } => crate::missing::run(day.as_deref(), target.json, account.account.as_deref()),
+        // `--day` falls through to its usage error.
+        Verb::Refresh {
+            owner: Some(owner),
+            day: None,
+            target,
+            account,
+            ..
+        } => crate::refresh_owner::run(&owner, target.json, account.account.as_deref()),
         command => answer(command).map(|text| crate::print(Ok(text))),
     };
     match done {
@@ -650,11 +708,25 @@ pub(crate) fn copy_of(repository: &Repository) -> Result<Mirror, Failure> {
     }
 }
 
+/// Says on standard error that the refresh of a store no refresh ever filled
+/// is about to start: it reads the whole repository, with no other output.
+fn announce_first_sync(mirror: &Mirror) {
+    if matches!(mirror.is_refreshed(), Ok(false)) {
+        // The MCP server goes on when nobody reads its stderr.
+        let _ = writeln!(
+            std::io::stderr(),
+            "pinax: {}: first sync, this can take a while",
+            mirror.full_name()
+        );
+    }
+}
+
 /// Refreshes the store. A first refresh that fails leaves none behind.
 pub(crate) fn refresh(
     mut mirror: Mirror,
     options: &RefreshOptions,
 ) -> Result<(Mirror, pinax::Refresh), Failure> {
+    announce_first_sync(&mirror);
     match mirror.refresh_in(&Process, options) {
         Ok(done) => Ok((mirror, done)),
         Err(error) => {
@@ -725,18 +797,41 @@ fn is_false(value: &bool) -> bool {
 
 /// The store, refreshed first when it is older than `--max-age`. During an
 /// outage of GitHub it is the copy as it is, when there is one, and stderr says
-/// so; `repo` names the repository there, for a query over many.
+/// so; `repo` names the repository there, for a call that chose it.
 pub(crate) fn current(
-    mut mirror: Mirror,
+    mirror: Mirror,
     account: Option<String>,
     max_age: Option<u64>,
     repo: Option<&str>,
 ) -> Result<Current, Failure> {
+    let (current, said) = current_unsaid(mirror, account, max_age, repo)?;
+    say(said.as_deref());
+    Ok(current)
+}
+
+/// The lines of [`current_unsaid`] on standard error.
+fn say(said: Option<&str>) {
+    if let Some(text) = said {
+        // The MCP server goes on when nobody reads its stderr.
+        let _ = std::io::stderr().write_all(text.as_bytes());
+    }
+}
+
+/// [`current`], with the line of an answer from the copy returned instead of
+/// written.
+fn current_unsaid(
+    mut mirror: Mirror,
+    account: Option<String>,
+    max_age: Option<u64>,
+    repo: Option<&str>,
+) -> Result<(Current, Option<String>), Failure> {
+    announce_first_sync(&mirror);
     let Err(error) = mirror.refresh_by_age_in(&Process, account, max_age) else {
-        return Ok(Current {
+        let current = Current {
             mirror,
             stale: false,
-        });
+        };
+        return Ok((current, None));
     };
     if error.is_outage() {
         let status = mirror.status()?;
@@ -751,12 +846,11 @@ pub(crate) fn current(
                 &mut text,
                 &format!("answered from the copy of {time} ({age} old): {error}"),
             );
-            // The MCP server goes on when nobody reads its stderr.
-            let _ = std::io::stderr().write_all(text.as_bytes());
-            return Ok(Current {
+            let current = Current {
                 mirror,
                 stale: true,
-            });
+            };
+            return Ok((current, Some(text)));
         }
     }
     discard_unfilled(mirror);
@@ -820,7 +914,7 @@ pub(crate) fn ready_filter(
 fn ready_command(query: &Query, scope: Scope, options: ReadyOptions) -> Result<String, Failure> {
     let filter = ready_filter(options.labeled_ready, options.milestone, options.sort)?;
     match scope.owner {
-        Some(owner) => ready_of(&owner, query, &filter),
+        Some(owner) => print_ready(&owner, query, &filter),
         None => ready(query, &filter),
     }
 }
@@ -835,7 +929,23 @@ fn ready(query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
         }
         Ok(mirror.ready(filter)?)
     })?;
-    render(query.target.json, &answer, || summaries(&answer.result))
+    render(query.target.json, &answer, || {
+        or_say(summaries(&answer.result), "no ready issues")
+    })
+}
+
+/// `milestone` of one repository or of those of an owner.
+fn milestone_command(
+    query: &Query,
+    scope: Scope,
+    title: Option<&str>,
+    state: ListState,
+) -> Result<String, Failure> {
+    match (scope.owner, title) {
+        (Some(owner), title) => print_milestone(&owner, query, title, state),
+        (None, Some(title)) => milestone(query, title),
+        (None, None) => print_milestone_list(query, state),
+    }
 }
 
 /// `milestone <title>`: its fields, then its issues.
@@ -872,9 +982,21 @@ fn milestone(query: &Query, title: &str) -> Result<String, Failure> {
     })
 }
 
+/// The answer of `milestone` without a title and of the MCP tool.
+pub(crate) fn milestones(
+    mirror: &Mirror,
+    state: ListState,
+) -> Result<Answer<Vec<MilestoneInfo>>, Failure> {
+    let mut answer = mirror.milestones()?;
+    answer
+        .result
+        .retain(|milestone| state.holds(milestone.state));
+    Ok(answer)
+}
+
 /// `milestone` without a title.
-fn milestones(query: &Query) -> Result<String, Failure> {
-    let answer = asked(query, "milestone", |mirror| Ok(mirror.milestones()?))?;
+fn print_milestone_list(query: &Query, state: ListState) -> Result<String, Failure> {
+    let answer = asked(query, "milestone", |mirror| milestones(mirror, state))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for milestone in &answer.result {
@@ -890,7 +1012,7 @@ fn milestones(query: &Query) -> Result<String, Failure> {
                 ),
             );
         }
-        text
+        or_say(text, "no milestones")
     })
 }
 
@@ -913,10 +1035,15 @@ pub(crate) fn issues(
     Ok(mirror.issues(filter)?)
 }
 
-/// `list` with its filter.
-fn list(query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
+/// `list` with its filter, of one repository or of those of an owner.
+fn list(query: &Query, scope: Scope, filter: &IssuesFilter) -> Result<String, Failure> {
+    if let Some(owner) = scope.owner {
+        return print_list(&owner, query, filter);
+    }
     let answer = asked(query, "list", |mirror| issues(mirror, filter))?;
-    render(query.target.json, &answer, || listed(&answer.result))
+    render(query.target.json, &answer, || {
+        or_say(listed(&answer.result), "no issues to list")
+    })
 }
 
 /// The answer of `prs` and of the MCP tool.
@@ -932,28 +1059,94 @@ pub(crate) fn prs(
     Ok(mirror.pull_requests(&filter)?)
 }
 
+/// `pr`: one pull request with all its fields.
+fn pr_command(query: &Query, nr: u64) -> Result<String, Failure> {
+    let mut own = String::new();
+    let answer = asked(query, "pr", |mirror| {
+        own = mirror.full_name();
+        found_pull_request(mirror, nr, mirror.pull_request(nr)?)
+    })?;
+    render(query.target.json, &answer, || {
+        pull_request_detail(&own, &answer.result)
+    })
+}
+
+/// The state of a pull request in a text; an open draft is `draft`.
+fn pull_request_state(pull_request: &PullRequest) -> &'static str {
+    match pull_request.state {
+        PullRequestState::Open if pull_request.is_draft => "draft",
+        PullRequestState::Open => "open",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Merged => "merged",
+    }
+}
+
+/// The text of `pr`; `own` is the `owner/repo` of the pull request.
+fn pull_request_detail(own: &str, pull_request: &PullRequest) -> String {
+    let or_none = |value: Option<&str>| value.unwrap_or("-").to_owned();
+    let list = |values: Vec<String>| {
+        if values.is_empty() {
+            "-".to_owned()
+        } else {
+            values.join(", ")
+        }
+    };
+    let labels = pull_request.labels.iter().map(|label| label.name.clone());
+    let closes = pull_request.closes.iter().map(|link| linked(own, link));
+    let mut text = String::new();
+    for row in [
+        format!("#{}  {}", pull_request.number, pull_request.title),
+        format!("state: {}", pull_request_state(pull_request)),
+        format!("head: {}", pull_request.head_ref_name),
+        format!("base: {}", pull_request.base_ref_name),
+        format!("author: {}", or_none(pull_request.author.as_deref())),
+        format!("labels: {}", list(labels.collect())),
+        format!(
+            "review decision: {}",
+            or_none(pull_request.review_decision.as_deref())
+        ),
+        format!("url: {}", pull_request.url),
+        format!("created: {}", pull_request.created_at),
+        format!("updated: {}", pull_request.updated_at),
+        format!("closed: {}", or_none(pull_request.closed_at.as_deref())),
+        format!("merged: {}", or_none(pull_request.merged_at.as_deref())),
+        format!("closes: {}", list(closes.collect())),
+    ] {
+        line(&mut text, &row);
+    }
+    text
+}
+
 /// `prs`: one line per pull request.
-fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<String, Failure> {
+fn prs_command(
+    query: &Query,
+    scope: Scope,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<String, Failure> {
+    if let Some(owner) = scope.owner {
+        return print_prs(&owner, query, state, limit);
+    }
     let answer = asked(query, "prs", |mirror| prs(mirror, state, limit))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for pull_request in &answer.result {
-            let name = match pull_request.state {
-                PullRequestState::Open if pull_request.is_draft => "draft",
-                PullRequestState::Open => "open",
-                PullRequestState::Closed => "closed",
-                PullRequestState::Merged => "merged",
-            };
-            line(
-                &mut text,
-                &format!(
-                    "#{}  {name}  {}  ({})",
-                    pull_request.number, pull_request.title, pull_request.head_ref_name
-                ),
-            );
+            pull_request_line(&mut text, pull_request);
         }
-        text
+        or_say(text, "no pull requests to list")
     })
+}
+
+/// `#n  state  title  (branch)`.
+fn pull_request_line(text: &mut String, pull_request: &PullRequest) {
+    let name = pull_request_state(pull_request);
+    line(
+        text,
+        &format!(
+            "#{}  {name}  {}  ({})",
+            pull_request.number, pull_request.title, pull_request.head_ref_name
+        ),
+    );
 }
 
 /// The answer of `search` and of the MCP tool: `terms` are plain words, or with
@@ -965,53 +1158,84 @@ pub(crate) fn search(
     fts: bool,
     state: ListState,
     limit: usize,
+    marked: bool,
 ) -> Result<Answer<Vec<SearchHit>>, Failure> {
     let filter = SearchFilter {
         state: state.into(),
         limit: Some(limit),
     };
-    let query = if fts {
-        terms.to_owned()
+    let query = fts_query(terms, fts)?;
+    let found = if marked {
+        mirror.search(&query, &filter)
     } else {
-        query_of_words(terms).ok_or_else(|| Failure::Usage("no word to search for".to_owned()))?
+        mirror.search_unmarked(&query, &filter)
     };
-    mirror.search(&query, &filter).map_err(|error| match error {
+    found.map_err(search_failure)
+}
+
+/// The FTS5 query for `terms`; plain words without one are a usage error.
+fn fts_query(terms: &str, fts: bool) -> Result<String, Failure> {
+    if fts {
+        return Ok(terms.to_owned());
+    }
+    query_of_words(terms).ok_or_else(|| Failure::Usage("no word to search for".to_owned()))
+}
+
+fn search_failure(error: pinax::Error) -> Failure {
+    match error {
         pinax::Error::InvalidQuery(_) => Failure::Usage(error.to_string()),
         error => error.into(),
-    })
+    }
 }
 
 /// `search`: one line per issue with its snippet below.
-fn search_command(
-    query: &Query,
-    terms: &[String],
-    fts: bool,
-    state: ListState,
-    limit: usize,
-) -> Result<String, Failure> {
+fn search_command(query: &Query, scope: Scope, sought: Sought<'_>) -> Result<String, Failure> {
+    if let Some(owner) = scope.owner {
+        return print_search(&owner, query, sought);
+    }
+    let Sought {
+        terms,
+        fts,
+        state,
+        limit,
+    } = sought;
     let answer = asked(query, "search", |mirror| {
-        search(mirror, &terms.join(" "), fts, state, limit)
+        // The marks are part of the JSON; the text has none.
+        let json = query.target.json;
+        search(mirror, terms, fts, state, limit, json)
     })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for hit in &answer.result {
-            summary(&mut text, hit.number, hit.state, &hit.title);
-            line(&mut text, &format!("    {}", hit.snippet));
+            hit_lines(&mut text, hit);
         }
-        text
+        or_say(text, "no issue matches")
     })
+}
+
+/// The line of a hit and its snippet below.
+fn hit_lines(text: &mut String, hit: &SearchHit) {
+    summary(text, hit.number, hit.state, &hit.title);
+    line(text, &format!("    {}", hit.snippet));
 }
 
 /// `blocked`, each issue with what blocks it.
 fn blocked(query: &Query) -> Result<String, Failure> {
-    let answer = asked(query, "blocked", |mirror| Ok(mirror.blocked()?))?;
+    let mut own = String::new();
+    let answer = asked(query, "blocked", |mirror| {
+        own = mirror.full_name();
+        Ok(mirror.blocked()?)
+    })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for blocked in &answer.result {
             let blockers: Vec<String> = blocked
                 .blockers
                 .iter()
-                .map(|blocker| format!("{} ({})", blocker.issue, state_name(blocker.state)))
+                .map(|blocker| {
+                    let name = short(&own, &blocker.issue);
+                    format!("{name} ({})", state_name(blocker.state))
+                })
                 .collect();
             line(
                 &mut text,
@@ -1023,50 +1247,13 @@ fn blocked(query: &Query) -> Result<String, Failure> {
                 ),
             );
         }
-        text
+        or_say(text, "no blocked issues")
     })
 }
 
-/// A repository of an owner that could not answer.
+/// The answer over the repositories of an owner, as `--json` prints it.
 #[derive(Debug, Serialize)]
-pub(crate) struct Failed {
-    repo: String,
-    error: String,
-}
-
-/// An item of one repository, in the answer over many.
-#[derive(Debug, Serialize)]
-pub(crate) struct InRepo<T> {
-    repo: String,
-    #[serde(flatten)]
-    item: T,
-}
-
-/// An open issue and what blocks it, with its repository.
-#[derive(Debug, Serialize)]
-pub(crate) struct BlockedIn {
-    issue: InRepo<IssueSummary>,
-    blockers: Vec<Blocker>,
-}
-
-/// A milestone of the same title read in every repository that has one: the
-/// fields of the first, the counts of all, the issues of all.
-#[derive(Debug, Serialize)]
-pub(crate) struct MilestoneAcross {
-    title: String,
-    number: Option<u64>,
-    description: Option<String>,
-    state: Option<State>,
-    due_on: Option<String>,
-    html_url: Option<String>,
-    open_issues: Option<u64>,
-    closed_issues: Option<u64>,
-    issues: Vec<InRepo<IssueSummary>>,
-}
-
-/// The answer over the repositories of an owner.
-#[derive(Debug, Serialize)]
-pub(crate) struct Across<T> {
+pub(crate) struct Merged<T> {
     as_of: Option<String>,
     /// Whether [`Current::stale`] holds for at least one repository.
     #[serde(skip_serializing_if = "is_false")]
@@ -1076,36 +1263,70 @@ pub(crate) struct Across<T> {
     failed: Vec<Failed>,
 }
 
-/// What each repository of an owner answered.
-struct Gathered<T> {
-    parts: Vec<(String, T)>,
-    as_of: Option<String>,
-    stale: bool,
-    failed: Vec<Failed>,
+/// How many copies of an owner are refreshed at once: as many as one refresh
+/// reads blockers at once.
+const OWNER_REFRESHES: usize = 4;
+
+/// What [`current_unsaid`] returns for one store of an owner.
+type Unsaid = Result<(Current, Option<String>), Failure>;
+
+/// [`current_unsaid`] of each store, up to [`OWNER_REFRESHES`] at once, each
+/// with the name of its repository and in the order of `mirrors`.
+fn current_of_each(
+    mirrors: Vec<Mirror>,
+    account: Option<&str>,
+    max_age: Option<u64>,
+) -> Vec<(String, Unsaid)> {
+    let threads = mirrors.len().min(OWNER_REFRESHES);
+    // A store is not `Sync`: each goes to the one thread that takes it.
+    let queue = Mutex::new(mirrors.into_iter().enumerate());
+    let mut done: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        // The queue is free again before the refresh.
+                        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                        let Some((at, mirror)) = next else {
+                            return done;
+                        };
+                        let repo = mirror.full_name();
+                        let account = account.map(str::to_owned);
+                        let current = current_unsaid(mirror, account, max_age, Some(&repo));
+                        done.push((at, repo, current));
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_by_key(|&(at, ..)| at);
+    done.into_iter()
+        .map(|(_, repo, current)| (repo, current))
+        .collect()
 }
 
-impl<T> Gathered<T> {
-    fn into_answer<R>(self, merge: impl FnOnce(Vec<(String, T)>) -> R) -> Across<R> {
-        Across {
-            as_of: self.as_of,
-            stale: self.stale,
-            result: merge(self.parts),
-            failed: self.failed,
-        }
-    }
-}
-
-/// Refreshes each store of `owner` by `max_age`, then asks it. Each answer is
-/// logged as `name`, asked through `interface`. A store that
-/// fails to refresh or to answer is listed as failed; `ask` returns `None` for
-/// a store with nothing to say.
-fn gather<T>(
+/// Refreshes each store of `owner` by `max_age`, several at once, then asks them
+/// together. Each
+/// answer is logged as `name`, asked through `interface`. A store that fails to
+/// refresh or to answer is listed as failed; an error of `ask` itself fails the
+/// whole query. Returns also whether no
+/// repository answered or failed.
+fn over<T>(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
     (interface, name): (Interface, &str),
-    ask: impl Fn(&Mirror) -> Result<Option<Answer<T>>, Failure>,
-) -> Result<Gathered<T>, Failure> {
+    ask: impl FnOnce(&[Mirror]) -> Result<Across<T>, Failure>,
+) -> Result<(Merged<T>, bool), Failure> {
     let mut mirrors = Mirror::all_of(&owner.host, &owner.owner)?;
     // One that was never refreshed is no copy. One that cannot be read stays,
     // to be listed as failed.
@@ -1115,181 +1336,99 @@ fn gather<T>(
             "no mirrored repository of {owner}: refresh one with --repo"
         )));
     }
-    let (mut parts, mut failed) = (Vec::new(), Vec::new());
-    let mut as_ofs = Vec::new();
-    let mut any_stale = false;
-    for mirror in mirrors {
-        let repo = mirror.full_name();
-        let account = account.map(str::to_owned);
-        let answered = current(mirror, account, max_age, Some(&repo)).and_then(|current| {
-            let answer = ask(&current.mirror)?;
-            if answer.is_some() {
-                current.mirror.log_query(interface, name);
+    let (mut copies, mut stale, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for (repo, current) in current_of_each(mirrors, account, max_age) {
+        match current {
+            Ok((current, said)) => {
+                // Here, not in the threads: in the order of the repositories.
+                say(said.as_deref());
+                if current.stale {
+                    stale.push(repo);
+                }
+                copies.push(current.mirror);
             }
-            // Also without an answer: the copy may lack what was added since.
-            any_stale |= current.stale;
-            Ok(answer)
-        });
-        match answered {
-            Ok(Some(answer)) => {
-                as_ofs.push(answer.as_of);
-                parts.push((repo, answer.result));
-            }
-            Ok(None) => {}
             Err(Failure::Usage(error) | Failure::Error(error)) => {
                 failed.push(Failed { repo, error });
             }
         }
     }
-    // RFC 3339 in UTC sorts as time does; one never refreshed makes it unknown.
-    let as_of = as_ofs
-        .into_iter()
-        .try_fold(None::<String>, |oldest, as_of| {
-            as_of.map(|as_of| Some(oldest.map_or(as_of.clone(), |oldest| oldest.min(as_of))))
-        });
-    Ok(Gathered {
-        parts,
-        as_of: as_of.flatten(),
-        stale: any_stale,
+    let answer = ask(&copies)?;
+    for mirror in &copies {
+        if answer.answered.contains(&mirror.full_name()) {
+            mirror.log_query(interface, name);
+        }
+    }
+    // Also without an answer: the copy may lack what was added since.
+    let stale = stale
+        .iter()
+        .any(|repo| !answer.failed.iter().any(|failed| failed.repo == *repo));
+    failed.extend(answer.failed);
+    // By name, as the stores are: those of the refresh and of the answer.
+    failed.sort_by(|a, b| a.repo.cmp(&b.repo));
+    let silent = answer.answered.is_empty() && failed.is_empty();
+    let merged = Merged {
+        as_of: answer.as_of,
+        stale,
+        result: answer.result,
         failed,
-    })
-}
-
-fn in_repo<T, U>(parts: Vec<(String, Vec<T>)>, wrap: impl Fn(String, T) -> U) -> Vec<U> {
-    parts
-        .into_iter()
-        .flat_map(|(repo, items)| {
-            items
-                .into_iter()
-                .map(|item| wrap(repo.clone(), item))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    };
+    Ok((merged, silent))
 }
 
 /// `ready` over the repositories of an owner; a repository without the
 /// milestone is left out, and no repository with it is an error.
-pub(crate) fn ready_across(
+pub(crate) fn ready_of_owner(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
     filter: &ReadyFilter,
-) -> Result<Across<Vec<InRepo<IssueSummary>>>, Failure> {
-    let milestone = filter.milestone.as_deref();
-    let gathered = gather(owner, account, max_age, (interface, "ready"), |mirror| {
-        if let Some(title) = milestone
-            && mirror.milestone(title)?.result.is_none()
-        {
-            return Ok(None);
-        }
-        Ok(Some(mirror.ready(filter)?))
+) -> Result<Merged<Vec<InRepo<IssueSummary>>>, Failure> {
+    let (answer, silent) = over(owner, account, max_age, (interface, "ready"), |mirrors| {
+        Ok(ready_across(mirrors, filter))
     })?;
-    if let Some(title) = milestone
-        && gathered.parts.is_empty()
-        && gathered.failed.is_empty()
-    {
-        return Err(Failure::Error(format!("no milestone {title:?}")));
+    match &filter.milestone {
+        Some(title) if silent => Err(Failure::Error(format!("no milestone {title:?}"))),
+        _ => Ok(answer),
     }
-    Ok(gathered.into_answer(|parts| {
-        let mut issues = in_repo(parts, |repo, item| InRepo { repo, item });
-        if filter.order == ReadyOrder::Unblocks {
-            // Stable: the same count and number stay by repository.
-            issues.sort_by_key(|issue| (Reverse(issue.item.unblocks), issue.item.number));
-        }
-        issues
-    }))
 }
 
 /// `blocked` over the repositories of an owner.
-pub(crate) fn blocked_across(
+pub(crate) fn blocked_of_owner(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
-) -> Result<Across<Vec<BlockedIn>>, Failure> {
-    let gathered = gather(owner, account, max_age, (interface, "blocked"), |mirror| {
-        Ok(Some(mirror.blocked()?))
+) -> Result<Merged<Vec<BlockedIn>>, Failure> {
+    let (answer, _) = over(owner, account, max_age, (interface, "blocked"), |mirrors| {
+        Ok(blocked_across(mirrors))
     })?;
-    Ok(gathered.into_answer(|parts| {
-        in_repo(parts, |repo, Blocked { issue, blockers }| BlockedIn {
-            issue: InRepo { repo, item: issue },
-            blockers,
-        })
-    }))
+    Ok(answer)
 }
 
 /// `milestone <title>` over the repositories of an owner.
-pub(crate) fn milestone_across(
+pub(crate) fn milestone_of_owner(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
     title: &str,
-) -> Result<Across<MilestoneAcross>, Failure> {
-    let gathered = gather(
+) -> Result<Merged<MilestoneAcross>, Failure> {
+    let (answer, silent) = over(
         owner,
         account,
         max_age,
         (interface, "milestone"),
-        |mirror| {
-            let Answer { as_of, result } = mirror.milestone(title)?;
-            Ok(result.map(|result| Answer { as_of, result }))
-        },
+        |mirrors| Ok(milestone_across(mirrors, title)),
     )?;
-    let missing = gathered.parts.is_empty() && gathered.failed.is_empty();
-    let mut merged: Option<MilestoneAcross> = None;
-    let answer = gathered.into_answer(|parts| {
-        for (repo, milestone) in parts {
-            let Milestone {
-                title,
-                number,
-                description,
-                state,
-                due_on,
-                html_url,
-                open_issues,
-                closed_issues,
-                issues,
-            } = milestone;
-            let issues = issues.into_iter().map(|item| InRepo {
-                repo: repo.clone(),
-                item,
-            });
-            match &mut merged {
-                None => {
-                    merged = Some(MilestoneAcross {
-                        title,
-                        number,
-                        description,
-                        state,
-                        due_on,
-                        html_url,
-                        open_issues,
-                        closed_issues,
-                        issues: issues.collect(),
-                    });
-                }
-                Some(first) => {
-                    let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
-                        (Some(a), Some(b)) => Some(a + b),
-                        (a, b) => a.or(b),
-                    };
-                    first.open_issues = sum(first.open_issues, open_issues);
-                    first.closed_issues = sum(first.closed_issues, closed_issues);
-                    first.issues.extend(issues);
-                }
-            }
-        }
-    });
-    match merged {
-        Some(result) => Ok(Across {
+    match answer.result {
+        Some(result) => Ok(Merged {
             as_of: answer.as_of,
             stale: answer.stale,
             result,
             failed: answer.failed,
         }),
-        None if missing => Err(Failure::Error(format!("no milestone {title:?}"))),
+        None if silent => Err(Failure::Error(format!("no milestone {title:?}"))),
         // Every repository that has it failed: there is nothing to merge.
         None => Err(Failure::Error(format!(
             "no milestone {title:?} answered: {}",
@@ -1299,20 +1438,162 @@ pub(crate) fn milestone_across(
 }
 
 /// `milestone` without a title over the repositories of an owner.
-pub(crate) fn milestones_across(
+pub(crate) fn milestones_of_owner(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
-) -> Result<Across<Vec<InRepo<MilestoneInfo>>>, Failure> {
-    let gathered = gather(
+    state: ListState,
+) -> Result<Merged<Vec<InRepo<MilestoneInfo>>>, Failure> {
+    let (mut answer, _) = over(
         owner,
         account,
         max_age,
         (interface, "milestone"),
-        |mirror| Ok(Some(mirror.milestones()?)),
+        |mirrors| Ok(milestones_across(mirrors)),
     )?;
-    Ok(gathered.into_answer(|parts| in_repo(parts, |repo, item| InRepo { repo, item })))
+    answer
+        .result
+        .retain(|milestone| state.holds(milestone.item.state));
+    Ok(answer)
+}
+
+/// `list` over the repositories of an owner; a repository without the
+/// milestone is left out, and no repository with it is an error.
+pub(crate) fn issues_of_owner(
+    owner: &Owner,
+    account: Option<&str>,
+    max_age: Option<u64>,
+    interface: Interface,
+    filter: &IssuesFilter,
+) -> Result<Merged<Vec<InRepo<ListedIssue>>>, Failure> {
+    let (answer, silent) = over(owner, account, max_age, (interface, "list"), |mirrors| {
+        Ok(issues_across(mirrors, filter))
+    })?;
+    match &filter.milestone {
+        Some(title) if silent => Err(Failure::Error(format!("no milestone {title:?}"))),
+        _ => Ok(answer),
+    }
+}
+
+/// `prs` over the repositories of an owner.
+pub(crate) fn prs_of_owner(
+    owner: &Owner,
+    account: Option<&str>,
+    max_age: Option<u64>,
+    interface: Interface,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<Merged<Vec<InRepo<PullRequest>>>, Failure> {
+    let filter = PullRequestsFilter {
+        state: state.into(),
+        limit,
+    };
+    let (answer, _) = over(owner, account, max_age, (interface, "prs"), |mirrors| {
+        Ok(pull_requests_across(mirrors, &filter))
+    })?;
+    Ok(answer)
+}
+
+/// What `search` asks, of one repository or of those of an owner.
+#[derive(Clone, Copy)]
+pub(crate) struct Sought<'a> {
+    pub(crate) terms: &'a str,
+    pub(crate) fts: bool,
+    pub(crate) state: ListState,
+    pub(crate) limit: usize,
+}
+
+/// `search` over the repositories of an owner.
+pub(crate) fn search_of_owner(
+    owner: &Owner,
+    account: Option<&str>,
+    max_age: Option<u64>,
+    interface: Interface,
+    sought: Sought<'_>,
+    marked: bool,
+) -> Result<Merged<Vec<InRepo<SearchHit>>>, Failure> {
+    // Before any refresh: without a word there is nothing to ask.
+    let query = fts_query(sought.terms, sought.fts)?;
+    let filter = SearchFilter {
+        state: sought.state.into(),
+        limit: Some(sought.limit),
+    };
+    let (answer, _) = over(owner, account, max_age, (interface, "search"), |mirrors| {
+        let found = if marked {
+            search_across(mirrors, &query, &filter)
+        } else {
+            search_across_unmarked(mirrors, &query, &filter)
+        };
+        found.map_err(search_failure)
+    })?;
+    Ok(answer)
+}
+
+fn print_list(owner: &Owner, query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
+    let answer = issues_of_owner(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+        filter,
+    )?;
+    report_failed(&answer.failed);
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for InRepo { repo, item } in &answer.result {
+            // `repo#n`: the line of one repository starts with the `#`.
+            text.push_str(repo);
+            listed_line(&mut text, item);
+        }
+        or_say_across(text, "no issues to list", &answer.failed)
+    })
+}
+
+fn print_prs(
+    owner: &Owner,
+    query: &Query,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<String, Failure> {
+    let answer = prs_of_owner(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+        state,
+        limit,
+    )?;
+    report_failed(&answer.failed);
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for InRepo { repo, item } in &answer.result {
+            text.push_str(repo);
+            pull_request_line(&mut text, item);
+        }
+        or_say_across(text, "no pull requests to list", &answer.failed)
+    })
+}
+
+fn print_search(owner: &Owner, query: &Query, sought: Sought<'_>) -> Result<String, Failure> {
+    let answer = search_of_owner(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+        sought,
+        // The marks are part of the JSON; the text has none.
+        query.target.json,
+    )?;
+    report_failed(&answer.failed);
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for InRepo { repo, item } in &answer.result {
+            text.push_str(repo);
+            hit_lines(&mut text, item);
+        }
+        or_say_across(text, "no issue matches", &answer.failed)
+    })
 }
 
 fn failed_names(failed: &[Failed]) -> String {
@@ -1354,8 +1635,8 @@ fn in_repo_summaries(issues: &[InRepo<IssueSummary>]) -> String {
     text
 }
 
-fn ready_of(owner: &Owner, query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
-    let answer = ready_across(
+fn print_ready(owner: &Owner, query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
+    let answer = ready_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
@@ -1364,12 +1645,13 @@ fn ready_of(owner: &Owner, query: &Query, filter: &ReadyFilter) -> Result<String
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
-        in_repo_summaries(&answer.result)
+        let text = in_repo_summaries(&answer.result);
+        or_say_across(text, "no ready issues", &answer.failed)
     })
 }
 
-fn blocked_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
-    let answer = blocked_across(
+fn print_blocked(owner: &Owner, query: &Query) -> Result<String, Failure> {
+    let answer = blocked_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
@@ -1395,16 +1677,21 @@ fn blocked_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
                 ),
             );
         }
-        text
+        or_say_across(text, "no blocked issues", &answer.failed)
     })
 }
 
 /// `milestone` over an owner, with or without a title.
-fn milestone_of(owner: &Owner, query: &Query, title: Option<&str>) -> Result<String, Failure> {
+fn print_milestone(
+    owner: &Owner,
+    query: &Query,
+    title: Option<&str>,
+    state: ListState,
+) -> Result<String, Failure> {
     let Some(title) = title else {
-        return milestones_of(owner, query);
+        return print_milestones(owner, query, state);
     };
-    let answer = milestone_across(
+    let answer = milestone_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
@@ -1436,12 +1723,13 @@ fn milestone_of(owner: &Owner, query: &Query, title: Option<&str>) -> Result<Str
     })
 }
 
-fn milestones_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
-    let answer = milestones_across(
+fn print_milestones(owner: &Owner, query: &Query, state: ListState) -> Result<String, Failure> {
+    let answer = milestones_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
         Interface::Cli,
+        state,
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
@@ -1459,21 +1747,17 @@ fn milestones_of(owner: &Owner, query: &Query) -> Result<String, Failure> {
                 ),
             );
         }
-        text
+        or_say_across(text, "no milestones", &answer.failed)
     })
 }
 
-/// `graph`; without a dependency it says so on standard error and prints
-/// nothing. An unknown milestone or parent is an error.
-fn graph(options: GraphOptions) -> Result<String, Failure> {
-    let GraphOptions {
-        milestone,
-        parent,
-        repo,
-        account,
-        max_age,
-    } = options;
-    let mirror = current(open(repo.as_ref())?, account.account, max_age, None)?.mirror;
+/// The answer of `graph` and of the MCP tool; an unknown milestone or parent
+/// is an error.
+pub(crate) fn dependencies(
+    mirror: &Mirror,
+    milestone: Option<String>,
+    parent: Option<u64>,
+) -> Result<Answer<Graph>, Failure> {
     if let Some(title) = &milestone {
         found(mirror.milestone(title)?, || {
             format!("no milestone {title:?}")
@@ -1489,11 +1773,25 @@ fn graph(options: GraphOptions) -> Result<String, Failure> {
         parent,
         ready: ready_filter(false, None, ReadySort::Number)?,
     };
-    let graph = mirror.graph(&filter)?.result;
+    Ok(mirror.graph(&filter)?)
+}
+
+/// `graph`; without a dependency it says so on standard error and prints
+/// nothing. An unknown milestone or parent is an error.
+fn graph(options: GraphOptions) -> Result<String, Failure> {
+    let GraphOptions {
+        milestone,
+        parent,
+        repo,
+        account,
+        max_age,
+    } = options;
+    let mirror = current(open(repo.as_ref())?, account.account, max_age, None)?.mirror;
+    let graph = dependencies(&mirror, milestone, parent)?.result;
     mirror.log_query(Interface::Cli, "graph");
     if graph.edges.is_empty() {
-        eprintln!("pinax: no dependencies between open issues");
-        return Ok(String::new());
+        let none = "no dependencies between open issues";
+        return Ok(or_say(String::new(), none));
     }
     Ok(flowchart(&graph))
 }
@@ -1562,21 +1860,33 @@ fn label(text: &str) -> String {
 }
 
 fn show(query: &Query, nr: u64) -> Result<String, Failure> {
+    let mut own = String::new();
     let answer = asked(query, "show", |mirror| {
-        found(mirror.show(nr)?, || format!("no issue #{nr}"))
+        own = mirror.full_name();
+        found_issue(mirror, nr, mirror.show(nr)?)
     })?;
-    render(query.target.json, &answer, || detail(&answer.result))
+    render(query.target.json, &answer, || detail(&own, &answer.result))
 }
 
 fn tree(query: &Query, nr: u64) -> Result<String, Failure> {
+    let mut own = String::new();
     let answer = asked(query, "tree", |mirror| {
-        found(mirror.tree(nr)?, || format!("no issue #{nr}"))
+        own = mirror.full_name();
+        found_issue(mirror, nr, mirror.tree(nr)?)
     })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
-        node(&mut text, &answer.result, 0);
+        node(&mut text, &own, &answer.result, 0);
         text
     })
+}
+
+/// `blocked`, over one repository or an owner.
+fn blocked_command(query: &Query, scope: Scope) -> Result<String, Failure> {
+    match scope.owner {
+        Some(owner) => print_blocked(&owner, query),
+        None => blocked(query),
+    }
 }
 
 /// The text a command prints.
@@ -1587,10 +1897,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
             limit,
             status,
             narrow,
+            scope,
             query,
-        } => list(
-            &query,
-            &IssuesFilter {
+        } => {
+            let filter = IssuesFilter {
                 state: state.into(),
                 status,
                 labels: narrow.labels,
@@ -1599,41 +1909,47 @@ fn answer(command: Verb) -> Result<String, Failure> {
                 parent: narrow.parent,
                 updated_since: narrow.updated_since,
                 limit,
-            },
-        ),
+            };
+            list(&query, scope, &filter)
+        }
         Verb::Ready {
             options,
             scope,
             query,
         } => ready_command(&query, scope, options),
-        Verb::Blocked { scope, query } => match scope.owner {
-            Some(owner) => blocked_of(&owner, &query),
-            None => blocked(&query),
-        },
+        Verb::Blocked { scope, query } => blocked_command(&query, scope),
         Verb::Show { nr, query } => show(&query, nr),
         Verb::Tree { nr, query } => tree(&query, nr),
         Verb::Graph(options) => graph(options),
         Verb::Milestone {
             title,
+            state,
             scope,
             query,
-        } => match (scope.owner, title) {
-            (Some(owner), title) => milestone_of(&owner, &query, title.as_deref()),
-            (None, Some(title)) => milestone(&query, &title),
-            (None, None) => milestones(&query),
-        },
+        } => milestone_command(&query, scope, title.as_deref(), state),
         Verb::Search {
             terms,
             fts,
             state,
             limit,
+            scope,
             query,
-        } => search_command(&query, &terms, fts, state, limit),
+        } => {
+            let sought = Sought {
+                terms: &terms.join(" "),
+                fts,
+                state,
+                limit,
+            };
+            search_command(&query, scope, sought)
+        }
+        Verb::Pr { nr, query } => pr_command(&query, nr),
         Verb::Prs {
             state,
             limit,
+            scope,
             query,
-        } => prs_command(&query, state, limit),
+        } => prs_command(&query, scope, state, limit),
         Verb::Refresh {
             full,
             day,
@@ -1641,7 +1957,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
             account,
             ..
         } => refresh_command(full, day.as_deref(), &target, account),
-        Verb::Status(target) => status_command(&target),
+        Verb::Status { target, owner } => match owner {
+            Some(owner) => status_of_owner(&owner, target.json),
+            None => status_command(&target),
+        },
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
@@ -1672,7 +1991,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
     }
 }
 
-/// `refresh` of one repository; `--missing` runs apart, see [`run`].
+/// `refresh` of one repository; `--missing` and `--owner` run apart, see [`run`].
 fn refresh_command(
     full: bool,
     day: Option<&str>,
@@ -1791,6 +2110,36 @@ pub(crate) fn found<T>(
     }
 }
 
+/// [`found`] for `show` and `tree` of `nr`: the number of a pull request of the
+/// copy is named as one, with the command that lists it in every state.
+pub(crate) fn found_issue<T>(
+    mirror: &Mirror,
+    nr: u64,
+    answer: Answer<Option<T>>,
+) -> Result<Answer<T>, Failure> {
+    if answer.result.is_none() && mirror.pull_request(nr)?.result.is_some() {
+        return Err(Failure::Error(format!(
+            "#{nr} is a pull request, not an issue: see `pinax prs --state all`"
+        )));
+    }
+    found(answer, || format!("no issue #{nr}"))
+}
+
+/// [`found`] for `pr` of `nr`: the number of an issue of the copy is named as
+/// one, with the command that shows it.
+pub(crate) fn found_pull_request(
+    mirror: &Mirror,
+    nr: u64,
+    answer: Answer<Option<PullRequest>>,
+) -> Result<Answer<PullRequest>, Failure> {
+    if answer.result.is_none() && mirror.show(nr)?.result.is_some() {
+        return Err(Failure::Error(format!(
+            "#{nr} is an issue, not a pull request: see `pinax show {nr}`"
+        )));
+    }
+    found(answer, || format!("no pull request #{nr}"))
+}
+
 pub(crate) fn render(
     json: bool,
     value: &impl Serialize,
@@ -1862,14 +2211,19 @@ fn closing(pull_requests: &[pinax::ClosingPullRequest]) -> String {
 fn listed(issues: &[ListedIssue]) -> String {
     let mut text = String::new();
     for issue in issues {
-        let mut title = issue.title.clone();
-        if !issue.project_items.is_empty() {
-            // Writing to a String cannot fail.
-            let _ = write!(title, "  ({})", statuses(&issue.project_items));
-        }
-        summary(&mut text, issue.number, issue.state, &title);
+        listed_line(&mut text, issue);
     }
     text
+}
+
+/// The line of one issue of `list`.
+fn listed_line(text: &mut String, issue: &ListedIssue) {
+    let mut title = issue.title.clone();
+    if !issue.project_items.is_empty() {
+        // Writing to a String cannot fail.
+        let _ = write!(title, "  ({})", statuses(&issue.project_items));
+    }
+    summary(text, issue.number, issue.state, &title);
 }
 
 /// `owner/17: Todo, owner/18: -`, `-` for an item without a Status.
@@ -1884,6 +2238,42 @@ fn statuses(items: &[pinax::ProjectItem]) -> String {
     names.join(", ")
 }
 
+/// `issue`, an `owner/repo#n`, as the text names it: `#n` for one of the
+/// repository `own`. GitHub ignores the case of the names.
+fn short<'a>(own: &str, issue: &'a str) -> &'a str {
+    match issue.find('#') {
+        Some(at) if issue[..at].eq_ignore_ascii_case(own) => &issue[at..],
+        _ => issue,
+    }
+}
+
+/// [`short`] for a link, whose `repo` lacks the owner when it is that of `own`.
+fn linked(own: &str, link: &pinax::IssueRef) -> String {
+    let pinax::IssueRef { repo, number } = link;
+    let name = match own.split_once('/') {
+        Some((owner, _)) if !repo.contains('/') => format!("{owner}/{repo}#{number}"),
+        _ => format!("{repo}#{number}"),
+    };
+    short(own, &name).to_owned()
+}
+
+/// `text`, and when it is empty one sentence on standard error that says so.
+fn or_say(text: String, none: &str) -> String {
+    if text.is_empty() {
+        eprintln!("pinax: {none}");
+    }
+    text
+}
+
+/// [`or_say`] over an owner: a failed repository may hold what is missing.
+fn or_say_across(text: String, none: &str, failed: &[Failed]) -> String {
+    if failed.is_empty() {
+        or_say(text, none)
+    } else {
+        or_say(text, &format!("{none} in the repositories that answered"))
+    }
+}
+
 /// The line of one issue in a list.
 fn summary(text: &mut String, number: u64, state: State, title: &str) {
     line(
@@ -1892,11 +2282,11 @@ fn summary(text: &mut String, number: u64, state: State, title: &str) {
     );
 }
 
-fn node(text: &mut String, tree: &TreeNode, depth: usize) {
+fn node(text: &mut String, own: &str, tree: &TreeNode, depth: usize) {
     let mut row = format!(
         "{}{}  {}",
         "  ".repeat(depth),
-        tree.issue,
+        short(own, &tree.issue),
         state_name(tree.state)
     );
     if let Some(title) = &tree.title {
@@ -1905,11 +2295,12 @@ fn node(text: &mut String, tree: &TreeNode, depth: usize) {
     }
     line(text, &row);
     for child in &tree.sub_issues {
-        node(text, child, depth + 1);
+        node(text, own, child, depth + 1);
     }
 }
 
-fn detail(detail: &IssueDetail) -> String {
+/// The text of `show`; `own` is the `owner/repo` of the issue.
+fn detail(own: &str, detail: &IssueDetail) -> String {
     let issue = &detail.issue;
     let or_none = |value: Option<&str>| value.unwrap_or("-").to_owned();
     let list = |values: &[String]| {
@@ -1923,7 +2314,7 @@ fn detail(detail: &IssueDetail) -> String {
         list(
             &links
                 .iter()
-                .map(|link| format!("{}#{}", link.repo, link.number))
+                .map(|link| linked(own, link))
                 .collect::<Vec<_>>(),
         )
     };
@@ -2005,6 +2396,60 @@ fn status_command(target: &Target) -> Result<String, Failure> {
             line(&mut text, SCOPE_NOTICE);
         }
         text
+    })
+}
+
+/// The state of every copy of an owner, as `status --owner --json` prints it.
+#[derive(Debug, Serialize)]
+pub(crate) struct Statuses {
+    /// `host/owner`.
+    owner: String,
+    /// By repository name.
+    copies: Vec<Status>,
+    /// The repositories whose store cannot be read, by name.
+    failed: Vec<Failed>,
+}
+
+/// The state of every copy of `owner`. Asks GitHub nothing. A store that was
+/// never refreshed is no copy, and is left where it is.
+pub(crate) fn status_across(owner: &Owner, account: Option<&str>) -> Result<Statuses, Failure> {
+    let (mut copies, mut failed) = (Vec::new(), Vec::new());
+    for (repo, opened) in Mirror::each_of(&owner.host, &owner.owner)? {
+        let read = opened.and_then(|mirror| {
+            if mirror.is_refreshed()? {
+                mirror.status().map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        match read {
+            Ok(Some(mut status)) => {
+                status.read_rate_limit_in(&Process, account);
+                copies.push(status);
+            }
+            Ok(None) => {}
+            Err(error) => failed.push(Failed {
+                repo,
+                error: error.to_string(),
+            }),
+        }
+    }
+    Ok(Statuses {
+        // As the copies name it.
+        owner: owner.to_string().to_ascii_lowercase(),
+        copies,
+        failed,
+    })
+}
+
+/// `status --owner`: the block of each copy, an empty line between two. The
+/// notice of a missing scope is left out: saying it once is a write to the copy.
+fn status_of_owner(owner: &Owner, json: bool) -> Result<String, Failure> {
+    let answer = status_across(owner, None)?;
+    report_failed(&answer.failed);
+    render(json, &answer, || {
+        let blocks: Vec<String> = answer.copies.iter().map(status_table).collect();
+        blocks.join("\n")
     })
 }
 

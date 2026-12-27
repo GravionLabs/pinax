@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/statuses.schema.json",
+  "title": "pinax status --owner --json",
+  "description": "The state of every local copy of an owner.",
+  "type": "object",
+  "required": [
+    "owner",
+    "copies",
+    "failed"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "owner": {
+      "type": "string",
+      "description": "host/owner"
+    },
+    "copies": {
+      "type": "array",
+      "description": "By repository name.",
+      "items": {
+        "$ref": "#/$defs/status"
+      }
+    },
+    "failed": {
+      "type": "array",
+      "description": "The repositories whose store cannot be read.",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "owner/name"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "status": {
+      "type": "object",
+      "required": [
+        "repository",
+        "store",
+        "last_refresh",
+        "age_seconds",
+        "last_full_resync",
+        "last_cost",
+        "project_scope_missing",
+        "rate_limited_until",
+        "last_failure_at",
+        "last_failure_reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "host/owner/repo"
+        },
+        "store": {
+          "type": "string"
+        },
+        "last_refresh": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "age_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "last_full_resync": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_cost": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "time",
+            "rest_calls",
+            "graphql_points",
+            "core",
+            "graphql"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "time": {
+              "type": "string"
+            },
+            "rest_calls": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "graphql_points": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "core": {
+              "description": "The REST resource core as GitHub counted it. null without an answer that stated it, and for a refresh of an older pinax.",
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/quota"
+                }
+              ]
+            },
+            "graphql": {
+              "description": "The GraphQL resource, likewise.",
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/quota"
+                }
+              ]
+            }
+          }
+        },
+        "project_scope_missing": {
+          "type": "boolean",
+          "description": "The token of the last refresh that read issues lacks the scope read:project, so their Project Status is not known."
+        },
+        "rate_limited_until": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "RFC 3339: the time before which no refresh with the token it would use asks GitHub, after a rate-limit answer. null without a wait."
+        },
+        "last_failure_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "RFC 3339: when the last refresh failed. null without a record."
+        },
+        "last_failure_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the last refresh failed, without the token and without URL parameters. null without a record."
+        }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "description": "One quota of the token: it holds for one window and counts every user of the token.",
+      "required": [
+        "limit",
+        "used",
+        "remaining",
+        "reset"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "used": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remaining": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reset": {
+          "type": "string",
+          "description": "RFC 3339: when the window ends."
+        }
+      }
+    }
+  }
+}

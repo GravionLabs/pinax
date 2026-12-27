@@ -84,6 +84,19 @@ pub(super) enum Page {
     },
 }
 
+/// The newest `updatedAt` of an issue, asked beside a page of a full resync.
+const NEWEST: &str = "newest: issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
+  nodes { updatedAt }
+}";
+
+/// The answer to [`Client::all_pull_requests`].
+pub(super) struct AllPullRequests {
+    pub(super) pull_requests: Vec<PullRequest>,
+    /// The newest `updatedAt` of an issue when the first page was answered;
+    /// `None` without one.
+    pub(super) newest: Option<String>,
+}
+
 /// The answer to [`Client::all_issues`].
 pub(super) struct AllIssues {
     pub(super) issues: Vec<Issue>,
@@ -368,6 +381,39 @@ impl<'a> Client<'a> {
         }
     }
 
+    /// `error`, and for a `301` of a list of the repository one that says the
+    /// repository moved. The redirect is not followed, and its `Location`
+    /// names an id only: the new name is asked of GraphQL at the API of the
+    /// host, which follows a rename. Without an answer the error has no name.
+    pub(super) fn name_move(&mut self, error: Error) -> Error {
+        let Error::Http {
+            status: 301, url, ..
+        } = error
+        else {
+            return error;
+        };
+        let query = "query($owner: String!, $repo: String!) {
+              rateLimit { cost }
+              repository(owner: $owner, name: $repo) { nameWithOwner }
+            }";
+        let variables = json!({ "owner": self.owner, "repo": self.repo });
+        let old = format!("{}/{}", self.owner, self.repo);
+        let new = self
+            .graphql(query, &variables)
+            .ok()
+            .and_then(|(data, _)| text(&data["repository"], "nameWithOwner"))
+            .filter(|new| !new.eq_ignore_ascii_case(&old));
+        let mut message = "the repository was renamed or transferred".to_owned();
+        if let Some(new) = new {
+            message = format!("{message} to {new}");
+        }
+        Error::Http {
+            status: 301,
+            url,
+            message,
+        }
+    }
+
     /// The state of the issue `blocker`, asked with the `ETag` of `previous`;
     /// `None` when the token cannot read it, or it is no longer there.
     pub(super) fn blocker_state(
@@ -526,9 +572,7 @@ impl<'a> Client<'a> {
                   rateLimit {{ cost }}
                   repository(owner: $owner, name: $repo) {{
                     {REPOSITORY}
-                    newest: issues(first: 1, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
-                      nodes {{ updatedAt }}
-                    }}
+                    {NEWEST}
                     issues(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
                       nodes {{ {fields} }}
                       pageInfo {{ hasNextPage endCursor }}
@@ -551,9 +595,7 @@ impl<'a> Client<'a> {
             }
             let repository = &data["repository"];
             if after.is_none() {
-                newest = repository["newest"]["nodes"][0]["updatedAt"]
-                    .as_str()
-                    .map(str::to_owned);
+                newest = newest_of(repository);
                 info = repository_info(repository);
             }
             for node in nodes(&repository["issues"])? {
@@ -570,7 +612,27 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// The issues `numbers`; a number GitHub no longer has is left out.
+    /// Whether GitHub says that the repository no longer has the issue or pull
+    /// request `number`: REST answers `410` for a deleted and `301` for a
+    /// transferred one. `404` also is the answer for a number GitHub never had,
+    /// so it says nothing.
+    pub(super) fn is_gone(&mut self, number: u64) -> Result<bool> {
+        let url = self.repository_url(&format!("issues/{number}"));
+        let response = self.request(Route::Issues, &url, None)?;
+        let status = response.status().as_u16();
+        match status {
+            301 | 410 => Ok(true),
+            200 | 404 | 451 => Ok(false),
+            _ => match self.read(&url, status, response) {
+                // As for a blocker: a missing permission tells nothing, a spent
+                // quota is a failure of the refresh.
+                Err(error @ Error::Http { status: 403, .. }) if !error.is_outage() => Ok(false),
+                answer => answer.map(|_| false),
+            },
+        }
+    }
+
+    /// The issues `numbers`; a number GraphQL does not know is left out.
     pub(super) fn issues(&mut self, numbers: &[u64]) -> Result<Vec<Issue>> {
         let mut issues = Vec::new();
         for batch in numbers.chunks(BATCH) {
@@ -656,12 +718,14 @@ impl<'a> Client<'a> {
         })
     }
 
-    /// All pull requests with the issues they close.
-    pub(super) fn all_pull_requests(&mut self) -> Result<Vec<PullRequest>> {
+    /// All pull requests with the issues they close, and the newest
+    /// `updatedAt` of an issue at the start.
+    pub(super) fn all_pull_requests(&mut self) -> Result<AllPullRequests> {
         let query = format!(
             "query($owner: String!, $repo: String!, $after: String) {{
               rateLimit {{ cost }}
               repository(owner: $owner, name: $repo) {{
+                {NEWEST}
                 pullRequests(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
                   nodes {{ {} }}
                   pageInfo {{ hasNextPage endCursor }}
@@ -671,6 +735,7 @@ impl<'a> Client<'a> {
             pull_request_fields()
         );
         let mut pull_requests = Vec::new();
+        let mut newest = None;
         let mut after: Option<String> = None;
         loop {
             let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
@@ -678,13 +743,19 @@ impl<'a> Client<'a> {
             if !errors.is_empty() {
                 return Err(self.graphql_error(&errors));
             }
+            if after.is_none() {
+                newest = newest_of(&data["repository"]);
+            }
             let connection = &data["repository"]["pullRequests"];
             for node in nodes(connection)? {
                 pull_requests.push(self.pull_request(node)?);
             }
             after = next_cursor(connection);
             if after.is_none() {
-                return Ok(pull_requests);
+                return Ok(AllPullRequests {
+                    pull_requests,
+                    newest,
+                });
             }
         }
     }
@@ -931,6 +1002,13 @@ fn pull_request_fields() -> String {
     fields
 }
 
+/// What [`NEWEST`] answered.
+fn newest_of(repository: &Value) -> Option<String> {
+    repository["newest"]["nodes"][0]["updatedAt"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn nodes(connection: &Value) -> Result<&Vec<Value>> {
     connection["nodes"]
         .as_array()
@@ -1118,4 +1196,22 @@ fn read_json(url: &str, status: u16, response: ureq::http::Response<ureq::Body>)
         });
     }
     json.map_err(|error| Error::Response(format!("{url} did not return JSON: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No test can bound from above how long a connection took on a loaded
+    /// machine, so the limit itself is checked.
+    #[test]
+    fn a_connection_has_5_s_to_be_established() {
+        let api = Api::for_host("github.com");
+        let client = Client::new(api, Token::new("secret-token"), "o", "r", false);
+
+        let timeouts = client.agent.config().timeouts();
+
+        assert_eq!(timeouts.connect, Some(Duration::from_secs(5)));
+        assert_eq!(timeouts.resolve, Some(Duration::from_secs(5)));
+    }
 }

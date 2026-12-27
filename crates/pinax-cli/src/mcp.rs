@@ -14,9 +14,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
-    copy_of, current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
-    ready_filter, refresh, search, status_of,
+    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, Sought,
+    blocked_of_owner, copy_of, current, dependencies, found, found_issue, found_pull_request,
+    issues, issues_of_owner, milestone_of_owner, milestones, milestones_of_owner, open, prs,
+    prs_of_owner, ready_filter, ready_of_owner, refresh, search, search_of_owner, status_across,
+    status_of,
 };
 use crate::since;
 
@@ -31,18 +33,59 @@ const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
+/// One argument of a tool.
+struct Argument {
+    name: &'static str,
+    kind: &'static str,
+    required: bool,
+    description: &'static str,
+}
+
+const fn optional(name: &'static str, kind: &'static str, description: &'static str) -> Argument {
+    Argument {
+        name,
+        kind,
+        required: false,
+        description,
+    }
+}
+
+const fn required(name: &'static str, kind: &'static str, description: &'static str) -> Argument {
+    Argument {
+        required: true,
+        ..optional(name, kind, description)
+    }
+}
+
+const OWNER: Argument = optional(
+    "owner",
+    "string",
+    "A user or organization on the host of the server: answer over every mirrored \
+     repository of it; not together with repo",
+);
+
+const NUMBER: Argument = required("nr", "integer", "The number of the issue");
+
+const STATE: Argument = optional(
+    "state",
+    "string",
+    "Which issues by their state; open when left out",
+);
+
 struct Tool {
     name: &'static str,
     description: &'static str,
-    /// Its arguments with type and whether each is required.
-    arguments: &'static [(&'static str, &'static str, bool)],
+    /// Its arguments beside `repo`.
+    arguments: &'static [Argument],
     /// The file of `schema/` its answer follows.
     schema: &'static str,
     /// The schema of its other form, when its `result` may also be that.
     other: Option<&'static str>,
+    /// The schema of the answer with `owner`, when that is another object.
+    across: Option<&'static str>,
 }
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 12] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
@@ -50,103 +93,232 @@ const TOOLS: [Tool; 10] = [
                       open issues wait for first; replaces `gh issue list --label ready` \
                       and a read of each blocker",
         arguments: &[
-            ("labeled_ready", "boolean", false),
-            ("milestone", "string", false),
-            ("owner", "string", false),
-            ("sort", "string", false),
+            optional(
+                "labeled_ready",
+                "boolean",
+                "Only the issues with the label ready",
+            ),
+            optional(
+                "milestone",
+                "string",
+                "Only the issues of this milestone (title, M<n> or version) and those below its open Features",
+            ),
+            OWNER,
+            optional(
+                "sort",
+                "string",
+                "number (default), or unblocks: what most open issues wait for first",
+            ),
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "blocked",
         description: "Open issues with an open or unknown blocker; replaces `gh issue list` and \
                       a read of each blocker",
-        arguments: &[("owner", "string", false)],
+        arguments: &[OWNER],
         schema: include_str!("../../../schema/blocked.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "show",
         description: "One issue with body, links and comments; replaces `gh issue view`",
-        arguments: &[("nr", "integer", true)],
+        arguments: &[NUMBER],
         schema: include_str!("../../../schema/show.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "tree",
         description: "An issue and its sub-issues; replaces \
                       `gh api repos/{owner}/{repo}/issues/{nr}/sub_issues`",
-        arguments: &[("nr", "integer", true)],
+        arguments: &[NUMBER],
         schema: include_str!("../../../schema/tree.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "milestone",
         description: "The fields and issues of a milestone, found by title, M<n> or version; \
-                      all milestones without a title; replaces \
+                      all milestones by title without one, \
+                      state is all unless named; replaces \
                       `gh api repos/{owner}/{repo}/milestones`",
-        arguments: &[("title", "string", false), ("owner", "string", false)],
+        arguments: &[
+            optional(
+                "title",
+                "string",
+                "The title, M<n> or version of the milestone; all milestones when left out",
+            ),
+            optional(
+                "state",
+                "string",
+                "Which milestones of the list by their state; all when left out; not with title",
+            ),
+            OWNER,
+        ],
         schema: include_str!("../../../schema/milestone.schema.json"),
         other: Some(include_str!("../../../schema/milestones.schema.json")),
+        across: None,
     },
     Tool {
         name: "refresh",
         description: "Bring the local copy up to date now; full reads all issues again; replaces \
                       reading them anew with `gh issue list`",
-        arguments: &[("full", "boolean", false)],
+        arguments: &[optional(
+            "full",
+            "boolean",
+            "Read all issues and comments again",
+        )],
         schema: include_str!("../../../schema/refresh.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "status",
         description: "Store path, age, last full resync, last quota cost and rate-limit wait; \
-                      replaces `gh api rate_limit`",
-        arguments: &[],
+                      with owner those of every copy of the owner; replaces `gh api rate_limit`",
+        arguments: &[OWNER],
         schema: include_str!("../../../schema/status.schema.json"),
         other: None,
+        across: Some(include_str!("../../../schema/statuses.schema.json")),
     },
     Tool {
         name: "list",
         description: "All issues with parent and blockers, the most recently updated first; \
-                      state is open unless named; only those with every one of the labels, \
-                      the milestone, the assignee, the parent issue and a change since \
+                      state is open unless named; only those with the Project Status, every \
+                      one of the labels, the milestone, the assignee, the parent issue and a change since \
                       updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339); \
+                      with owner those of every copy of the owner, without parent; \
                       replaces `gh issue list`",
         arguments: &[
-            ("state", "string", false),
-            ("limit", "integer", false),
-            ("labels", "array", false),
-            ("milestone", "string", false),
-            ("assignee", "string", false),
-            ("parent", "integer", false),
-            ("updated_since", "string", false),
+            STATE,
+            optional(
+                "status",
+                "string",
+                "Only issues with this Project Status, in any case and any Project",
+            ),
+            optional(
+                "limit",
+                "integer",
+                "At most this many, the most recently updated; all when left out",
+            ),
+            optional(
+                "labels",
+                "array",
+                "Only issues with every one of these labels, in any case",
+            ),
+            optional(
+                "milestone",
+                "string",
+                "Only issues that have this milestone themselves (title, M<n> or version)",
+            ),
+            optional(
+                "assignee",
+                "string",
+                "Only issues assigned to this login, in any case",
+            ),
+            optional(
+                "parent",
+                "integer",
+                "Only the direct sub-issues of this issue",
+            ),
+            optional(
+                "updated_since",
+                "string",
+                "Only issues updated since: <n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339",
+            ),
+            OWNER,
         ],
         schema: include_str!("../../../schema/list.schema.json"),
         other: None,
+        across: None,
+    },
+    Tool {
+        name: "graph",
+        description: "Which open issue blocks which: the nodes and the edges, an edge as \
+                      indexes into the nodes; replaces a read of the blockers of each \
+                      issue of `gh issue list`",
+        arguments: &[
+            optional(
+                "milestone",
+                "string",
+                "Only what blocks the issues of this milestone (title, M<n> or version) \
+                 and those below its open Features",
+            ),
+            optional(
+                "parent",
+                "integer",
+                "Only what blocks the issues below this one, at any depth",
+            ),
+        ],
+        schema: include_str!("../../../schema/graph.schema.json"),
+        other: None,
+        across: None,
     },
     Tool {
         name: "search",
         description: "Issues whose title, body or comments match the query, the best first; \
                       the query is plain words, all of which must occur; with fts true it is \
                       FTS5 query syntax: \"phrases\", OR, NOT, prefixes word*; \
-                      state is open unless named, limit 20 unless named; replaces `gh search issues`",
+                      state is open unless named, limit 20 unless named; with owner over every \
+                      copy of the owner, the most recently updated first; \
+                      replaces `gh search issues`",
         arguments: &[
-            ("query", "string", true),
-            ("fts", "boolean", false),
-            ("state", "string", false),
-            ("limit", "integer", false),
+            required(
+                "query",
+                "string",
+                "What to search for: plain words, all of which must occur, unless fts is true",
+            ),
+            optional(
+                "fts",
+                "boolean",
+                "Read query as FTS5 query syntax: phrases, OR, NOT, prefixes word*",
+            ),
+            STATE,
+            optional(
+                "limit",
+                "integer",
+                "At most this many, the best; 20 when left out",
+            ),
+            OWNER,
         ],
         schema: include_str!("../../../schema/search.schema.json"),
         other: None,
+        across: None,
     },
     Tool {
         name: "prs",
         description: "Pull requests with the issues they close, the most recently updated \
-                      first; state is open unless named; replaces `gh pr list`",
-        arguments: &[("state", "string", false), ("limit", "integer", false)],
+                      first; state is open unless named; with owner those of every copy of \
+                      the owner; replaces `gh pr list`",
+        arguments: &[
+            optional(
+                "state",
+                "string",
+                "Which pull requests by their state; open when left out",
+            ),
+            optional(
+                "limit",
+                "integer",
+                "At most this many, the most recently updated; all when left out",
+            ),
+            OWNER,
+        ],
         schema: include_str!("../../../schema/prs.schema.json"),
         other: None,
+        across: None,
+    },
+    Tool {
+        name: "pr",
+        description: "One pull request with the issues it closes; replaces `gh pr view`, \
+                      but without comments, reviews, checks and files",
+        arguments: &[required("nr", "integer", "The number of the pull request")],
+        schema: include_str!("../../../schema/pr.schema.json"),
+        other: None,
+        across: None,
     },
 ];
 
@@ -155,8 +327,14 @@ impl Tool {
     fn definition(&self) -> Result<Value, serde_json::Error> {
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
-        for &(name, kind, needed) in self.arguments {
-            let mut property = json!({ "type": kind });
+        for &Argument {
+            name,
+            kind,
+            required: needed,
+            description,
+        } in self.arguments
+        {
+            let mut property = json!({ "type": kind, "description": description });
             if kind == "integer" {
                 property["minimum"] = json!(0);
             }
@@ -207,6 +385,9 @@ impl Tool {
                 required.push("as_of".into());
             }
         }
+        if let Some(across) = self.across {
+            output = either(output, serde_json::from_str(across)?);
+        }
         Ok(json!({
             "name": self.name,
             "description": self.description,
@@ -222,9 +403,21 @@ impl Tool {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoArguments {}
+/// The schema of an answer that follows `one` or `other`. Their references
+/// stay valid: the `$defs` of both move to the root.
+fn either(mut one: Value, mut other: Value) -> Value {
+    let mut definitions = serde_json::Map::new();
+    for schema in [&mut one, &mut other] {
+        if let Some(schema) = schema.as_object_mut() {
+            schema.remove("$schema");
+            schema.remove("$id");
+            if let Some(Value::Object(more)) = schema.remove("$defs") {
+                definitions.extend(more);
+            }
+        }
+    }
+    json!({ "type": "object", "anyOf": [one, other], "$defs": definitions })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,6 +447,7 @@ struct OwnerArguments {
 struct ListArguments {
     #[serde(default)]
     state: ListState,
+    status: Option<String>,
     limit: Option<usize>,
     #[serde(default)]
     labels: Vec<String>,
@@ -261,6 +455,7 @@ struct ListArguments {
     assignee: Option<String>,
     parent: Option<u64>,
     updated_since: Option<String>,
+    owner: Option<String>,
 }
 
 impl ListArguments {
@@ -272,7 +467,7 @@ impl ListArguments {
             .map_err(|reason| Failure::Usage(format!("invalid updated_since: {reason}")))?;
         Ok(IssuesFilter {
             state: self.state.into(),
-            status: None,
+            status: self.status,
             labels: self.labels,
             milestone: self.milestone,
             assignee: self.assignee,
@@ -285,10 +480,18 @@ impl ListArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GraphArguments {
+    milestone: Option<String>,
+    parent: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrsArguments {
     #[serde(default)]
     state: PrState,
     limit: Option<usize>,
+    owner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +504,7 @@ struct SearchArguments {
     state: ListState,
     #[serde(default = "default_search_limit")]
     limit: usize,
+    owner: Option<String>,
 }
 
 /// As on the command line.
@@ -310,8 +514,9 @@ fn default_search_limit() -> usize {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Title {
+struct MilestoneArguments {
     title: Option<String>,
+    state: Option<ListState>,
     owner: Option<String>,
 }
 
@@ -341,13 +546,17 @@ impl Server {
         };
         let repo = repo.as_ref();
         Some(match name {
-            "list" => arguments_of(arguments)
-                .and_then(ListArguments::filter)
-                .and_then(|filter| {
-                    self.asked(name, repo, |mirror| value(&issues(mirror, &filter)?))
-                }),
-            "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
-                self.asked(name, repo, |mirror| value(&prs(mirror, state, limit)?))
+            "list" => arguments_of(arguments).and_then(|asked| self.list(repo, asked)),
+            "prs" => arguments_of(arguments).and_then(|asked| self.prs(repo, &asked)),
+            "pr" => arguments_of(arguments).and_then(|Number { nr }| {
+                self.asked(name, repo, |mirror| {
+                    value(&found_pull_request(mirror, nr, mirror.pull_request(nr)?)?)
+                })
+            }),
+            "graph" => arguments_of(arguments).and_then(|GraphArguments { milestone, parent }| {
+                self.asked(name, repo, |mirror| {
+                    value(&dependencies(mirror, milestone, parent)?)
+                })
             }),
             "search" => arguments_of(arguments).and_then(|asked| self.search(repo, &asked)),
             "ready" => arguments_of(arguments).and_then(
@@ -359,7 +568,7 @@ impl Server {
                  }| {
                     let filter = ready_filter(labeled_ready, milestone, sort)?;
                     if let Some(owner) = owner {
-                        return value(&ready_across(
+                        return value(&ready_of_owner(
                             &self.owner(&owner)?,
                             self.account.as_deref(),
                             None,
@@ -378,7 +587,7 @@ impl Server {
                 },
             ),
             "blocked" => arguments_of(arguments).and_then(|OwnerArguments { owner }| match owner {
-                Some(owner) => value(&blocked_across(
+                Some(owner) => value(&blocked_of_owner(
                     &self.owner(&owner)?,
                     self.account.as_deref(),
                     None,
@@ -388,49 +597,124 @@ impl Server {
             }),
             "show" => arguments_of(arguments).and_then(|Number { nr }| {
                 self.asked(name, repo, |mirror| {
-                    value(&found(mirror.show(nr)?, || format!("no issue #{nr}"))?)
+                    value(&found_issue(mirror, nr, mirror.show(nr)?)?)
                 })
             }),
             "tree" => arguments_of(arguments).and_then(|Number { nr }| {
                 self.asked(name, repo, |mirror| {
-                    value(&found(mirror.tree(nr)?, || format!("no issue #{nr}"))?)
+                    value(&found_issue(mirror, nr, mirror.tree(nr)?)?)
                 })
             }),
-            "milestone" => arguments_of(arguments).and_then(|Title { title, owner }| {
-                if let Some(owner) = owner {
-                    let (owner, account) = (self.owner(&owner)?, self.account.as_deref());
-                    return match title {
-                        Some(title) => value(&milestone_across(
-                            &owner,
-                            account,
-                            None,
-                            Interface::Mcp,
-                            &title,
-                        )?),
-                        None => value(&milestones_across(&owner, account, None, Interface::Mcp)?),
-                    };
-                }
-                self.asked(name, repo, |mirror| match title {
-                    Some(title) => value(&found(mirror.milestone(&title)?, || {
-                        format!("no milestone {title:?}")
-                    })?),
-                    None => value(&mirror.milestones()?),
-                })
-            }),
+            "milestone" => arguments_of(arguments).and_then(|asked| self.milestone(repo, asked)),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(repo, full)),
-            "status" => arguments_of(arguments).and_then(|NoArguments {}| {
-                let repository = match repo {
-                    // Says so when there is none, and creates nothing.
-                    Some(repo) => copy_of(repo).map(|_| repo)?,
-                    None => self.own()?,
-                };
-                let (status, _) = status_of(Some(repository), self.account.as_deref())?;
-                let mut answer = value(&status)?;
-                answer["as_of"] = json!(status.last_refresh);
-                Ok(answer)
-            }),
+            "status" => arguments_of(arguments)
+                .and_then(|OwnerArguments { owner }| self.status(repo, owner.as_deref())),
             _ => return None,
         })
+    }
+
+    /// The tool `milestone`: one milestone, or without a title the list.
+    fn milestone(
+        &self,
+        repo: Option<&Repository>,
+        MilestoneArguments {
+            title,
+            state,
+            owner,
+        }: MilestoneArguments,
+    ) -> Result<Value, Failure> {
+        // As on the command line: it narrows the list only.
+        if title.is_some() && state.is_some() {
+            return Err(Failure::Usage(
+                "state narrows the list of milestones: leave out title".to_owned(),
+            ));
+        }
+        let state = state.unwrap_or(ListState::All);
+        if let Some(owner) = owner {
+            let (owner, account) = (self.owner(&owner)?, self.account.as_deref());
+            return match title {
+                Some(title) => value(&milestone_of_owner(
+                    &owner,
+                    account,
+                    None,
+                    Interface::Mcp,
+                    &title,
+                )?),
+                None => value(&milestones_of_owner(
+                    &owner,
+                    account,
+                    None,
+                    Interface::Mcp,
+                    state,
+                )?),
+            };
+        }
+        self.asked("milestone", repo, |mirror| match title {
+            Some(title) => value(&found(mirror.milestone(&title)?, || {
+                format!("no milestone {title:?}")
+            })?),
+            None => value(&milestones(mirror, state)?),
+        })
+    }
+
+    /// The state of one copy, or with `owner` of every copy of the owner.
+    fn status(&self, repo: Option<&Repository>, owner: Option<&str>) -> Result<Value, Failure> {
+        let account = self.account.as_deref();
+        if let Some(owner) = owner {
+            return value(&status_across(&self.owner(owner)?, account)?);
+        }
+        let repository = match repo {
+            // Says so when there is none, and creates nothing.
+            Some(repo) => copy_of(repo).map(|_| repo)?,
+            None => self.own()?,
+        };
+        let (status, _) = status_of(Some(repository), account)?;
+        let mut answer = value(&status)?;
+        answer["as_of"] = json!(status.last_refresh);
+        Ok(answer)
+    }
+
+    fn list(
+        &self,
+        repo: Option<&Repository>,
+        mut arguments: ListArguments,
+    ) -> Result<Value, Failure> {
+        let owner = arguments.owner.take();
+        if owner.is_some() && arguments.parent.is_some() {
+            return Err(Failure::Usage(
+                "invalid arguments: name either `parent` or `owner`".to_owned(),
+            ));
+        }
+        let filter = arguments.filter()?;
+        if let Some(owner) = owner {
+            return value(&issues_of_owner(
+                &self.owner(&owner)?,
+                self.account.as_deref(),
+                None,
+                Interface::Mcp,
+                &filter,
+            )?);
+        }
+        self.asked("list", repo, |mirror| value(&issues(mirror, &filter)?))
+    }
+
+    fn prs(&self, repo: Option<&Repository>, arguments: &PrsArguments) -> Result<Value, Failure> {
+        let &PrsArguments {
+            state,
+            limit,
+            ref owner,
+        } = arguments;
+        if let Some(owner) = owner {
+            return value(&prs_of_owner(
+                &self.owner(owner)?,
+                self.account.as_deref(),
+                None,
+                Interface::Mcp,
+                state,
+                limit,
+            )?);
+        }
+        self.asked("prs", repo, |mirror| value(&prs(mirror, state, limit)?))
     }
 
     fn search(
@@ -443,9 +727,26 @@ impl Server {
             fts,
             state,
             limit,
+            ref owner,
         } = arguments;
+        if let Some(owner) = owner {
+            let sought = Sought {
+                terms: query,
+                fts,
+                state,
+                limit,
+            };
+            return value(&search_of_owner(
+                &self.owner(owner)?,
+                self.account.as_deref(),
+                None,
+                Interface::Mcp,
+                sought,
+                true,
+            )?);
+        }
         self.asked("search", repo, |mirror| {
-            value(&search(mirror, query, fts, state, limit)?)
+            value(&search(mirror, query, fts, state, limit, true)?)
         })
     }
 

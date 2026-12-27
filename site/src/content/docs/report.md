@@ -7,7 +7,7 @@ description: Who uses the GitHub quota on one day.
 pinax report [--day <YYYY-MM-DD>] [--json]   # default: today, UTC
 ```
 
-The report reads three logs: the call log of the [gh wrapper](/gh-wrapper#log), the cost log of the [refreshes](/refresh#cost) of the mirror and the [query log](#what-the-mirror-answered). It asks GitHub nothing.
+The report reads three logs: the call log of the [gh wrapper](/gh-wrapper#log), the cost log of the [refreshes](/refresh#cost) of the mirror and the [query log](#what-the-mirror-answered), and the [`errors.log`](#writes-not-marked-stale) of the wrapper. It asks GitHub nothing.
 
 Per UTC hour it shows:
 
@@ -26,7 +26,7 @@ mirror: 212 answers (gh 69, cli 120, mcp 23) for REST calls 576 (502 free), Grap
 
 `gh` are the calls the wrapper answered from the mirror (cache result `mirror`; a view [confirmed by a read of its issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) is a `hit` or `miss` and not among them), `cli` the queries of the command line and `mcp` the tool calls of the MCP server. An hour or day with neither an answer nor a refresh has no such line. `--json` has the counts as `answers` (`gh`, `cli`, `mcp`, `total`).
 
-The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is). Each `list`, `ready`, `blocked`, `show`, `tree`, `milestone`, `search` and `prs` of the command line, and each call of the MCP tool of the same name, that gets an answer appends one line: time, `host/owner/repo`, `cli` or `mcp`, name of the query. With `--owner`, each repository that answered has its line. No argument, title or search text is logged, and a log that cannot be written never fails a query. Programs that embed the library are not counted.
+The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is). Each `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search`, `pr` and `prs` of the command line, and each call of the MCP tool of the same name, that gets an answer appends one line: time, `host/owner/repo`, `cli` or `mcp`, name of the query. With `--owner`, each repository that answered has its line. No argument, title or search text is logged, and a log that cannot be written never fails a query. Programs that embed the library are not counted.
 
 ## Reads not answered from the mirror
 
@@ -42,13 +42,25 @@ The reasons are those of the [call log](/gh-wrapper#log), ordered by number of c
 
 ## Reads not answered from the cache
 
-In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache):
+In a line of its own under those, again only for the whole day, the report says why `gh api` GETs were not answered from the [`ETag` cache](/gh-wrapper#cache), including the [errors of GitHub](/gh-wrapper#cache) the wrapper passed on (`status:<code>`):
 
 ```text
-not from the cache: 1012 calls: flag:--paginate 954, status:404 31, jq 20, off 7
+not from the cache: 1012 calls: paged 954, status:404 31, jq 20, off 7
 ```
 
 The reasons are those of the [call log](/gh-wrapper#log), the most frequent first, then by name. A reason on an `api` line counts here, any other for the mirror. A `gh api` GET an older pinax logged without a reason counts for neither. A day without such reasons has no such line. `--json` has the same as `not_cached`: `calls` and `reasons` (`reason`, `calls`), with an empty list on such a day.
+
+## Writes not marked stale
+
+After a write through the wrapper, the written issues are [marked stale](/gh-wrapper#writes-mark-the-mirror-stale) so that the next refresh reads them again. When that fails, the copy answers with the state before the write until it is older than `max-age`. The wrapper notes each failure in `gh-calls/errors.log`, and under those lines of the day the report counts them by repository and reason, the most frequent first:
+
+```text
+not marked stale: 43 writes
+    42  github.com/GravionLabs/pinax: the store has schema version 10, this pinax supports up to version 7; update pinax
+     1  no repository for a gh call
+```
+
+A `gh` call that writes to several repositories counts once for each that failed. A failure without a named repository has its reason only. A day without such a failure has no such lines. `--json` has the same as `not_marked`: `writes` and `groups` (`repo`, `null` without a named repository, `reason`, `writes`), with an empty list on such a day.
 
 ## Estimated quota
 
@@ -97,4 +109,4 @@ The refreshes of the mirror, with their REST calls and GraphQL points, are a row
 
 `--json` follows [`schema/report.schema.json`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json).
 
-Each run removes the files of the three logs that are older than 14 days.
+Each run removes the files of the three logs that are older than 14 days. `errors.log` stays one file; each run removes its lines that are older than 14 days, by the time at their start.
