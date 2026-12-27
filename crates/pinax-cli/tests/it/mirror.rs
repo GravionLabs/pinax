@@ -1117,6 +1117,9 @@ fn a_query_over_an_owner_without_a_result_says_so_on_stderr() -> TestResult {
         (none_ready, "no ready issues"),
         (&["blocked"], "no blocked issues"),
         (&["milestone"], "no milestones"),
+        (&["list", "--label", "nope"], "no issues to list"),
+        (&["search", "nowhere"], "no issue matches"),
+        (&["prs", "--limit", "0"], "no pull requests to list"),
     ] {
         let args = [args, &["--owner", "o"]].concat();
         assert_says(&fixture, &args, sentence)?;
@@ -1852,7 +1855,12 @@ fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() ->
         &["blocked", "--owner", "o", "--repo", "o/r"],
         &["milestone", "--owner", "o", "--repo", "o/r"],
         &["ready", "--owner", "a/b/c"],
-        &["list", "--owner", "o"],
+        &["list", "--owner", "o", "--repo", "o/r"],
+        &["list", "--owner", "o", "--parent", "1"],
+        &["search", "comment", "--owner", "o", "--repo", "o/r"],
+        &["search", "\"", "--fts", "--owner", "o"],
+        &["search", "-", "--owner", "o"],
+        &["prs", "--owner", "o", "--repo", "o/r"],
     ] {
         let out = fixture.pinax(args)?;
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -1860,6 +1868,8 @@ fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() ->
     for args in [
         &["ready", "--owner", "nobody"][..],
         &["ready", "--owner", "o", "--milestone", "M9"],
+        &["list", "--owner", "o", "--milestone", "M9"],
+        &["search", "comment", "--owner", "nobody"],
         &["milestone", "M9", "--owner", "o"],
     ] {
         let out = fixture.pinax(args)?;
@@ -1876,10 +1886,211 @@ fn without_owner_the_output_has_no_repo_and_no_failed() -> TestResult {
         ("ready", &["ready"][..]),
         ("blocked", &["blocked"]),
         ("milestone", &["milestone", "M1"]),
+        ("list", &["list"]),
+        ("search", &["search", "comment"]),
+        ("prs", &["prs"]),
     ] {
         let answer = fixture.json(name, args)?;
         assert!(answer.get("failed").is_none(), "{name}");
         assert!(!answer.to_string().contains("\"repo\":\"o/"), "{name}");
+    }
+    Ok(())
+}
+
+/// Sets when an issue or a pull request of the copy of `o/<repo>` was last
+/// updated, as `2026-12-<day>`.
+fn updated(fixture: &Fixture, repo: &str, table: &str, number: u32, day: u8) -> TestResult {
+    let file = fixture.root.join("pinax/github.com/o").join(repo);
+    let changed = rusqlite::Connection::open(file.join("store.db"))?.execute(
+        &format!("UPDATE {table} SET updated_at = ?1 WHERE number = ?2"),
+        rusqlite::params![format!("2026-12-{day:02}T00:00:00Z"), number],
+    )?;
+    assert_eq!(changed, 1, "{repo} {table} #{number}");
+    Ok(())
+}
+
+/// [`two_repositories`], the update times of the issues and the pull requests
+/// alternating between `o/r` and `o/r2`.
+fn interleaved() -> Result<Fixture, Box<dyn Error>> {
+    let fixture = two_repositories()?;
+    for (repo, table, number, day) in [
+        ("r", "issue", 1, 3),
+        ("r", "issue", 2, 9),
+        ("r", "issue", 3, 5),
+        ("r", "issue", 4, 1),
+        ("r2", "issue", 1, 8),
+        ("r2", "issue", 2, 4),
+        ("r2", "issue", 3, 10),
+        ("r2", "issue", 4, 2),
+        ("r", "pull_request", 10, 2),
+        ("r", "pull_request", 11, 4),
+        ("r2", "pull_request", 10, 3),
+        ("r2", "pull_request", 11, 1),
+    ] {
+        updated(&fixture, repo, table, number, day)?;
+    }
+    Ok(fixture)
+}
+
+fn in_order(expected: &[(&str, u64)]) -> Vec<(String, u64)> {
+    expected
+        .iter()
+        .map(|&(repo, number)| (repo.to_owned(), number))
+        .collect()
+}
+
+#[test]
+fn list_and_prs_over_an_owner_are_ordered_and_limited_over_all_repositories() -> TestResult {
+    let fixture = interleaved()?;
+
+    let listed = owner_json(&fixture, "list", &["list", "--owner", "o"])?;
+    let expected = in_order(&[
+        ("o/r2", 3),
+        ("o/r", 2),
+        ("o/r2", 1),
+        ("o/r", 3),
+        ("o/r2", 2),
+        ("o/r", 1),
+        ("o/r2", 4),
+        ("o/r", 4),
+    ]);
+    assert_eq!(pairs(&listed), expected);
+    assert_eq!(listed["failed"], json!([]));
+    assert!(listed["as_of"].is_string());
+    let limited = owner_json(&fixture, "list", &["list", "--owner", "o", "--limit", "3"])?;
+    assert_eq!(pairs(&limited), expected[..3]);
+
+    let prs = owner_json(&fixture, "prs", &["prs", "--owner", "o"])?;
+    let expected = in_order(&[("o/r", 11), ("o/r2", 10), ("o/r", 10), ("o/r2", 11)]);
+    assert_eq!(pairs(&prs), expected);
+    assert_eq!(prs["failed"], json!([]));
+    let limited = owner_json(&fixture, "prs", &["prs", "--owner", "o", "--limit", "2"])?;
+    assert_eq!(pairs(&limited), expected[..2]);
+
+    let text = fixture.text(&["list", "--owner", "o", "--limit", "2"])?;
+    assert_eq!(
+        text,
+        "o/r2#3  open  [PBI] three  (o/17: Todo)\no/r#2  open  [PBI] two  (o/17: Todo)\n"
+    );
+    let text = fixture.text(&["prs", "--owner", "o", "--limit", "1"])?;
+    assert_eq!(text, "o/r#11  draft  feat: pull request 11  (feat/11-x)\n");
+    Ok(())
+}
+
+#[test]
+fn list_over_an_owner_takes_the_filters_and_finds_the_milestone_in_each() -> TestResult {
+    let fixture = interleaved()?;
+    // Only `o/r` has the milestone under this title.
+    let file = fixture.root.join("pinax/github.com/o/r/store.db");
+    rusqlite::Connection::open(file)?.execute_batch(
+        "UPDATE milestone SET title = 'M007 own' WHERE title = 'M001 first';
+         UPDATE issue SET milestone = 'M007 own' WHERE milestone = 'M001 first';",
+    )?;
+    let list = |args: &[&str]| -> Result<Vec<(String, u64)>, Box<dyn Error>> {
+        let args = [&["list", "--owner", "o"][..], args].concat();
+        Ok(pairs(&owner_json(&fixture, "list", &args)?))
+    };
+    // Every filter answers as it does for each repository alone.
+    for args in [
+        &["--state", "closed"][..],
+        &["--state", "all"],
+        &["--label", "ready"],
+        &["--milestone", "M1"],
+        &["--milestone", "M7"],
+        &["--assignee", "nobody"],
+        &["--status", "todo"],
+        &["--updated-since", "2026-12-04"],
+    ] {
+        let mut expected = Vec::new();
+        for repo in ["o/r", "o/r2"] {
+            let out = fixture.pinax(&[&["list", "--repo", repo, "--json"][..], args].concat())?;
+            if out.status.success() {
+                let answer: Value = serde_json::from_slice(&out.stdout)?;
+                let numbers = numbers(&answer).into_iter();
+                expected.extend(numbers.map(|number| (repo.to_owned(), number)));
+            }
+        }
+        let mut all = list(args)?;
+        all.sort();
+        expected.sort();
+        assert_eq!(all, expected, "{args:?}");
+    }
+    let own = list(&["--milestone", "M7"])?;
+    assert_ne!(own, in_order(&[]));
+    assert!(own.iter().all(|(repo, _)| repo == "o/r"), "{own:?}");
+    Ok(())
+}
+
+#[test]
+fn search_over_an_owner_is_ordered_by_update_time_and_limited_over_all() -> TestResult {
+    let fixture = interleaved()?;
+    let search = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let args = [&["search", "body", "--owner", "o"][..], args].concat();
+        owner_json(&fixture, "search", &args)
+    };
+
+    let all = search(&[])?;
+    let expected = in_order(&[
+        ("o/r2", 3),
+        ("o/r", 2),
+        ("o/r2", 1),
+        ("o/r", 3),
+        ("o/r2", 2),
+        ("o/r", 1),
+        ("o/r2", 4),
+        ("o/r", 4),
+    ]);
+    assert_eq!(pairs(&all), expected);
+    assert_eq!(all["failed"], json!([]));
+    assert!(
+        all["result"][0]["snippet"]
+            .as_str()
+            .is_some_and(|s| s.contains("**body**"))
+    );
+
+    // Each repository gives its best up to the limit; of those the newest stay.
+    let mut best = Vec::new();
+    for repo in ["o/r", "o/r2"] {
+        let args = ["search", "body", "--limit", "2", "--repo", repo, "--json"];
+        let answer: Value = serde_json::from_str(&fixture.text(&args)?)?;
+        let numbers = numbers(&answer).into_iter();
+        best.extend(numbers.map(|number| (repo.to_owned(), number)));
+    }
+    let mut expected_best = expected;
+    expected_best.retain(|hit| best.contains(hit));
+    expected_best.truncate(2);
+    assert_eq!(pairs(&search(&["--limit", "2"])?), expected_best);
+
+    let text = fixture.text(&["search", "body", "--owner", "o", "--limit", "1"])?;
+    assert!(text.starts_with("o/r"), "{text}");
+    // The marks are part of the JSON; the text has none.
+    assert!(!text.contains("**"), "{text}");
+    assert!(text.contains("\n    "), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_repository_that_fails_shows_in_failed_of_list_search_and_prs() -> TestResult {
+    let fixture = two_repositories()?;
+    fs::write(fixture.root.join("broken"), "r2 404\n")?;
+    for (name, args) in [
+        ("list", &["list"][..]),
+        ("search", &["search", "body"]),
+        ("prs", &["prs"]),
+    ] {
+        let args = [args, &["--owner", "o", "--max-age", "0", "--json"]].concat();
+        let out = fixture.pinax(&args)?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout)?;
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schema")
+            .join(format!("{name}.schema.json"));
+        check(&answer, &serde_json::from_str(&fs::read_to_string(file)?)?)?;
+        let repos: Vec<String> = pairs(&answer).into_iter().map(|(repo, _)| repo).collect();
+        assert!(!repos.is_empty(), "{name}");
+        assert!(repos.iter().all(|repo| repo == "o/r"), "{name}: {repos:?}");
+        assert_eq!(answer["failed"][0]["repo"], "o/r2", "{name}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("o/r2: "));
     }
     Ok(())
 }
@@ -1964,6 +2175,9 @@ fn a_query_over_an_owner_appends_a_line_per_repository_that_answered() -> TestRe
         &["blocked"],
         &["milestone", "M1"],
         &["milestone"],
+        &["list"],
+        &["search", "comment"],
+        &["prs"],
     ] {
         fixture.text(&[args, &["--owner", "o"]].concat())?;
     }
@@ -1971,10 +2185,18 @@ fn a_query_over_an_owner_appends_a_line_per_repository_that_answered() -> TestRe
     let out = fixture.pinax(&["ready", "--owner", "o", "--max-age", "0"])?;
     assert_eq!(out.status.code(), Some(0));
 
-    let mut expected: Vec<String> = ["ready", "blocked", "milestone", "milestone"]
-        .iter()
-        .flat_map(|name| ["r", "r2"].map(|repo| format!("github.com/o/{repo}\tcli\t{name}")))
-        .collect();
+    let mut expected: Vec<String> = [
+        "ready",
+        "blocked",
+        "milestone",
+        "milestone",
+        "list",
+        "search",
+        "prs",
+    ]
+    .iter()
+    .flat_map(|name| ["r", "r2"].map(|repo| format!("github.com/o/{repo}\tcli\t{name}")))
+    .collect();
     expected.push("github.com/o/r\tcli\tready".to_owned());
     assert_eq!(query_log(&fixture)?, expected);
     Ok(())

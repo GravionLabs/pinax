@@ -14,10 +14,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository,
-    blocked_of_owner, copy_of, current, found, found_issue, issues, milestone_of_owner,
-    milestones_of_owner, open, prs, ready_filter, ready_of_owner, refresh, search, status_across,
-    status_of,
+    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, Sought,
+    blocked_of_owner, copy_of, current, found, found_issue, issues, issues_of_owner,
+    milestone_of_owner, milestones_of_owner, open, prs, prs_of_owner, ready_filter, ready_of_owner,
+    refresh, search, search_of_owner, status_across, status_of,
 };
 use crate::since;
 
@@ -122,6 +122,7 @@ const TOOLS: [Tool; 10] = [
                       state is open unless named; only those with every one of the labels, \
                       the milestone, the assignee, the parent issue and a change since \
                       updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339); \
+                      with owner those of every copy of the owner, without parent; \
                       replaces `gh issue list`",
         arguments: &[
             ("state", "string", false),
@@ -131,6 +132,7 @@ const TOOLS: [Tool; 10] = [
             ("assignee", "string", false),
             ("parent", "integer", false),
             ("updated_since", "string", false),
+            ("owner", "string", false),
         ],
         schema: include_str!("../../../schema/list.schema.json"),
         other: None,
@@ -141,12 +143,15 @@ const TOOLS: [Tool; 10] = [
         description: "Issues whose title, body or comments match the query, the best first; \
                       the query is plain words, all of which must occur; with fts true it is \
                       FTS5 query syntax: \"phrases\", OR, NOT, prefixes word*; \
-                      state is open unless named, limit 20 unless named; replaces `gh search issues`",
+                      state is open unless named, limit 20 unless named; with owner over every \
+                      copy of the owner, the most recently updated first; \
+                      replaces `gh search issues`",
         arguments: &[
             ("query", "string", true),
             ("fts", "boolean", false),
             ("state", "string", false),
             ("limit", "integer", false),
+            ("owner", "string", false),
         ],
         schema: include_str!("../../../schema/search.schema.json"),
         other: None,
@@ -155,8 +160,13 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "prs",
         description: "Pull requests with the issues they close, the most recently updated \
-                      first; state is open unless named; replaces `gh pr list`",
-        arguments: &[("state", "string", false), ("limit", "integer", false)],
+                      first; state is open unless named; with owner those of every copy of \
+                      the owner; replaces `gh pr list`",
+        arguments: &[
+            ("state", "string", false),
+            ("limit", "integer", false),
+            ("owner", "string", false),
+        ],
         schema: include_str!("../../../schema/prs.schema.json"),
         other: None,
         across: None,
@@ -289,6 +299,7 @@ struct ListArguments {
     assignee: Option<String>,
     parent: Option<u64>,
     updated_since: Option<String>,
+    owner: Option<String>,
 }
 
 impl ListArguments {
@@ -317,6 +328,7 @@ struct PrsArguments {
     #[serde(default)]
     state: PrState,
     limit: Option<usize>,
+    owner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -329,6 +341,7 @@ struct SearchArguments {
     state: ListState,
     #[serde(default = "default_search_limit")]
     limit: usize,
+    owner: Option<String>,
 }
 
 /// As on the command line.
@@ -369,14 +382,8 @@ impl Server {
         };
         let repo = repo.as_ref();
         Some(match name {
-            "list" => arguments_of(arguments)
-                .and_then(ListArguments::filter)
-                .and_then(|filter| {
-                    self.asked(name, repo, |mirror| value(&issues(mirror, &filter)?))
-                }),
-            "prs" => arguments_of(arguments).and_then(|PrsArguments { state, limit }| {
-                self.asked(name, repo, |mirror| value(&prs(mirror, state, limit)?))
-            }),
+            "list" => arguments_of(arguments).and_then(|asked| self.list(repo, asked)),
+            "prs" => arguments_of(arguments).and_then(|asked| self.prs(repo, &asked)),
             "search" => arguments_of(arguments).and_then(|asked| self.search(repo, &asked)),
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
@@ -469,6 +476,49 @@ impl Server {
         Ok(answer)
     }
 
+    fn list(
+        &self,
+        repo: Option<&Repository>,
+        mut arguments: ListArguments,
+    ) -> Result<Value, Failure> {
+        let owner = arguments.owner.take();
+        if owner.is_some() && arguments.parent.is_some() {
+            return Err(Failure::Usage(
+                "invalid arguments: name either `parent` or `owner`".to_owned(),
+            ));
+        }
+        let filter = arguments.filter()?;
+        if let Some(owner) = owner {
+            return value(&issues_of_owner(
+                &self.owner(&owner)?,
+                self.account.as_deref(),
+                None,
+                Interface::Mcp,
+                &filter,
+            )?);
+        }
+        self.asked("list", repo, |mirror| value(&issues(mirror, &filter)?))
+    }
+
+    fn prs(&self, repo: Option<&Repository>, arguments: &PrsArguments) -> Result<Value, Failure> {
+        let &PrsArguments {
+            state,
+            limit,
+            ref owner,
+        } = arguments;
+        if let Some(owner) = owner {
+            return value(&prs_of_owner(
+                &self.owner(owner)?,
+                self.account.as_deref(),
+                None,
+                Interface::Mcp,
+                state,
+                limit,
+            )?);
+        }
+        self.asked("prs", repo, |mirror| value(&prs(mirror, state, limit)?))
+    }
+
     fn search(
         &self,
         repo: Option<&Repository>,
@@ -479,7 +529,24 @@ impl Server {
             fts,
             state,
             limit,
+            ref owner,
         } = arguments;
+        if let Some(owner) = owner {
+            let sought = Sought {
+                terms: query,
+                fts,
+                state,
+                limit,
+            };
+            return value(&search_of_owner(
+                &self.owner(owner)?,
+                self.account.as_deref(),
+                None,
+                Interface::Mcp,
+                sought,
+                true,
+            )?);
+        }
         self.asked("search", repo, |mirror| {
             value(&search(mirror, query, fts, state, limit, true)?)
         })
