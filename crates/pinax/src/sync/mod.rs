@@ -507,16 +507,7 @@ impl Mirror {
         } else {
             self.fetch(&mut client, options.full, stale, now)
         };
-        let fetched = fetched.and_then(|(outcome, mut update)| {
-            update.blockers = self.read_blockers(&mut client, &update)?;
-            if update.replace_all {
-                let etags = &mut update.state.etags;
-                update.milestones = read_milestones(&mut client, &BTreeMap::new(), 0, etags)?;
-            }
-            Ok((outcome, update))
-        });
-        // Before the waits and the cost are read: it may ask GitHub once more.
-        let fetched = fetched.map_err(|error| client.name_move(error));
+        let fetched = self.complete(&mut client, fetched);
         // A record that cannot be written changes nothing else.
         let waits = client.waits();
         let answered = environment.now();
@@ -578,6 +569,26 @@ impl Mirror {
             outcome,
             cost: client.cost,
         })
+    }
+
+    /// Adds what every refresh reads after `fetched`, and says of a `301` that
+    /// the repository moved. That may ask GitHub once more, so the waits and
+    /// the cost of `client` are read afterwards.
+    fn complete(
+        &self,
+        client: &mut Client<'_>,
+        fetched: Result<(Outcome, Update)>,
+    ) -> Result<(Outcome, Update)> {
+        fetched
+            .and_then(|(outcome, mut update)| {
+                update.blockers = self.read_blockers(client, &update)?;
+                if update.replace_all {
+                    let etags = &mut update.state.etags;
+                    update.milestones = read_milestones(client, &BTreeMap::new(), 0, etags)?;
+                }
+                Ok((outcome, update))
+            })
+            .map_err(|error| client.name_move(error))
     }
 
     /// The refresh lock, waited for up to `wait`, of the store that is on disk:
