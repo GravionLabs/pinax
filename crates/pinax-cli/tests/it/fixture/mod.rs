@@ -306,6 +306,15 @@ pub fn milestone(number: u64, title: &str, open: u64) -> Value {
     })
 }
 
+/// Those of the repository; the file `milestones.json` in the fixture root
+/// replaces them.
+fn milestones(root: &Path) -> Value {
+    fs::read_to_string(root.join("milestones.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)]))
+}
+
 #[derive(Default)]
 struct Log {
     /// The method and path of each request.
@@ -457,13 +466,7 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         // Newest first, as GitHub answers.
         json!([comment(root, 12, 2), comment(root, 11, 1)])
     } else if request.contains("/milestones?") {
-        // The file `milestones.json` in the fixture root replaces them.
-        fs::read_to_string(root.join("milestones.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| {
-                json!([milestone(1, "M001 first", 3), milestone(3, "M003 empty", 0)])
-            })
+        milestones(root)
     } else {
         json!([])
     };
