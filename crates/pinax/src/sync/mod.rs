@@ -10,6 +10,10 @@
 //! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
+//!
+//! A deleted or transferred issue leaves the copy earlier when a refresh asks
+//! for its number: what GraphQL does not know of the numbers the store holds is
+//! confirmed over REST, and the issues linked to a removed one are read again.
 //! While less than a fifth of the quota is left, that daily read waits, for
 //! 72 hours after the last one at most, and the refresh is incremental.
 //!
@@ -630,11 +634,16 @@ impl Mirror {
     fn fetch_marked(&self, client: &mut Client<'_>, marks: Stale) -> Result<(Outcome, Update)> {
         let mut changed = Changed::default();
         self.add_marked(&marks, &mut changed)?;
-        let (issues, pull_requests) = self.read_with_closed(client, &changed, &marks)?;
+        let Read {
+            issues,
+            pull_requests,
+            removed,
+        } = self.read_with_closed(client, &changed, &marks)?;
         let update = Update {
             issues,
             comments: Vec::new(),
             pull_requests,
+            removed,
             milestones: None,
             repository: None,
             blockers: BTreeMap::new(),
@@ -665,13 +674,14 @@ impl Mirror {
     /// Reads the `changed` issues and pull requests, and the issues that a
     /// marked pull request that is merged closes: the merge of one the store
     /// did not have marks its number alone, the issues it closed are known just
-    /// now, and an event may not name them yet.
+    /// now, and an event may not name them yet. Also finds what GitHub no
+    /// longer has of them, and reads the issues linked to that.
     fn read_with_closed(
         &self,
         client: &mut Client<'_>,
         changed: &Changed,
         marks: &Stale,
-    ) -> Result<(Vec<Issue>, Vec<PullRequest>)> {
+    ) -> Result<Read> {
         let (mut issues, pull_requests) = read_listed(client, changed)?;
         let (_, _, repo) = self.names();
         let closed: BTreeSet<u64> = pull_requests
@@ -685,8 +695,45 @@ impl Mirror {
             })
             .map(|issue| issue.number)
             .collect();
-        issues.extend(client.issues(&closed.into_iter().collect::<Vec<_>>())?);
-        Ok((issues, pull_requests))
+        issues.extend(client.issues(&closed.iter().copied().collect::<Vec<_>>())?);
+
+        let mut asked: BTreeSet<u64> = closed;
+        asked.extend(&changed.issues);
+        asked.extend(&changed.pull_requests);
+        let read: BTreeSet<u64> = issues
+            .iter()
+            .map(|issue| issue.number)
+            .chain(pull_requests.iter().map(|pull| pull.number))
+            .collect();
+        let removed = self.find_removed(client, asked.difference(&read))?;
+        // Their links changed on GitHub, which may not have told otherwise.
+        let mut linked = self.linked_to(&removed)?;
+        linked.retain(|number| !removed.contains(number) && !read.contains(number));
+        issues.extend(client.issues(&linked.into_iter().collect::<Vec<_>>())?);
+        Ok(Read {
+            issues,
+            pull_requests,
+            removed,
+        })
+    }
+
+    /// Which of the `unread` numbers, which GraphQL did not know, the store
+    /// holds and GitHub no longer has. A number the store does not hold may be
+    /// a new one, and is not asked for.
+    fn find_removed<'a>(
+        &self,
+        client: &mut Client<'_>,
+        unread: impl Iterator<Item = &'a u64>,
+    ) -> Result<BTreeSet<u64>> {
+        let mut removed = BTreeSet::new();
+        for &number in unread {
+            let held = self.updated_at(number)?.is_some()
+                || self.pull_request_updated_at(number)?.is_some();
+            if held && client.is_gone(number)? {
+                removed.insert(number);
+            }
+        }
+        Ok(removed)
     }
 
     /// Reads what changed; writes nothing.
@@ -729,7 +776,11 @@ impl Mirror {
         self.add_differing(&lists.issues.items, &mut changed)?;
         // A marked number is read even when neither request names it.
         self.add_marked(&marks, &mut changed)?;
-        let (issues, pull_requests) = self.read_with_closed(client, &changed, &marks)?;
+        let Read {
+            issues,
+            pull_requests,
+            removed,
+        } = self.read_with_closed(client, &changed, &marks)?;
         let mut etags = lists.event_etags;
         etags.extend(lists.other_etags);
         // GraphQL may answer with an older state than the list had, or not
@@ -750,6 +801,7 @@ impl Mirror {
             issues,
             comments: lists.comments,
             pull_requests,
+            removed,
             milestones: lists.milestones,
             repository: None,
             blockers: BTreeMap::new(),
@@ -780,7 +832,12 @@ impl Mirror {
         let mut wanted = if update.replace_all {
             BTreeSet::new()
         } else {
-            let replaced = update.issues.iter().map(|issue| issue.number).collect();
+            let replaced = update
+                .issues
+                .iter()
+                .map(|issue| issue.number)
+                .chain(update.removed.iter().copied())
+                .collect();
             self.open_blockers(&replaced)?
         };
         wanted.extend(
@@ -895,6 +952,14 @@ fn removed() -> crate::store::Error {
 struct Changed {
     issues: BTreeSet<u64>,
     pull_requests: BTreeSet<u64>,
+}
+
+/// What [`Mirror::read_with_closed`] found.
+struct Read {
+    issues: Vec<Issue>,
+    pull_requests: Vec<PullRequest>,
+    /// Numbers the store holds and GitHub no longer has.
+    removed: BTreeSet<u64>,
 }
 
 /// An issue or pull request of the REST list.
@@ -1103,6 +1168,7 @@ fn fetch_all(
         issues: all.issues,
         comments,
         pull_requests,
+        removed: BTreeSet::new(),
         milestones: None,
         repository: all.repository,
         blockers: BTreeMap::new(),
