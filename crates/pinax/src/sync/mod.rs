@@ -10,17 +10,18 @@
 //! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
 //! these requests do not report (deletions, transfers and renamed labels).
+//! While less than a fifth of the quota is left, that daily read waits, for
+//! 72 hours after the last one at most, and the refresh is incremental.
 //!
 //! A deleted or transferred issue leaves the copy earlier when a refresh asks
 //! for its number: what GraphQL does not know of the numbers the store holds is
 //! confirmed over REST, and the issues linked to a removed one are read again.
-//! While less than a fifth of the quota is left, that daily read waits, for
-//! 72 hours after the last one at most, and the refresh is incremental.
 //!
-//! The four lists of an incremental refresh are asked at the same time, then
-//! the changed issues and the changed pull requests, and the blockers in other
-//! repositories up to [`BLOCKER_READS`] at once, all in threads that end before
-//! the refresh does.
+//! A full resync reads the issues, the pull requests and the comments at the
+//! same time, after the events. The four lists of an incremental refresh are
+//! asked at the same time, then the changed issues and the changed pull
+//! requests. The blockers in other repositories are asked for up to
+//! [`BLOCKER_READS`] at once. All these threads end before the refresh does.
 //!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
@@ -64,7 +65,7 @@ use serde_json::Value;
 pub use account::{Api, Environment, System, Token};
 pub(crate) use account::{LOGIN, gh_token_of, variable_kind};
 pub(crate) use failure::read as last_failure;
-use github::{Client, Page};
+use github::{AllIssues, AllPullRequests, Client, Page};
 pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
@@ -511,14 +512,7 @@ impl Mirror {
         } else {
             self.fetch(&mut client, options.full, stale, now)
         };
-        let fetched = fetched.and_then(|(outcome, mut update)| {
-            update.blockers = self.read_blockers(&mut client, &update)?;
-            if update.replace_all {
-                let etags = &mut update.state.etags;
-                update.milestones = read_milestones(&mut client, &BTreeMap::new(), 0, etags)?;
-            }
-            Ok((outcome, update))
-        });
+        let fetched = self.complete(&mut client, fetched);
         // A record that cannot be written changes nothing else.
         let waits = client.waits();
         let answered = environment.now();
@@ -580,6 +574,26 @@ impl Mirror {
             outcome,
             cost: client.cost,
         })
+    }
+
+    /// Adds what every refresh reads after `fetched`, and says of a `301` that
+    /// the repository moved. That may ask GitHub once more, so the waits and
+    /// the cost of `client` are read afterwards.
+    fn complete(
+        &self,
+        client: &mut Client<'_>,
+        fetched: Result<(Outcome, Update)>,
+    ) -> Result<(Outcome, Update)> {
+        fetched
+            .and_then(|(outcome, mut update)| {
+                update.blockers = self.read_blockers(client, &update)?;
+                if update.replace_all {
+                    let etags = &mut update.state.etags;
+                    update.milestones = read_milestones(client, &BTreeMap::new(), 0, etags)?;
+                }
+                Ok((outcome, update))
+            })
+            .map_err(|error| client.name_move(error))
     }
 
     /// The refresh lock, waited for up to `wait`, of the store that is on disk:
@@ -1161,13 +1175,20 @@ fn fetch_all(
     marks: Stale,
     now: SystemTime,
 ) -> Result<(Outcome, Update)> {
-    let all = client.all_issues()?;
-    let pull_requests = client.all_pull_requests()?;
-    let (comments, comments_since) = all_comments(client)?;
+    let All {
+        issues: all,
+        pull_requests,
+        comments,
+        comments_since,
+    } = read_all(client)?;
+    // The next refresh lists the pull requests with this watermark too, so it
+    // must not be newer than the start of their read. `None`, no issue yet, is
+    // the oldest.
+    let since = all.newest.min(pull_requests.newest);
     let update = Update {
         issues: all.issues,
         comments,
-        pull_requests,
+        pull_requests: pull_requests.pull_requests,
         removed: BTreeSet::new(),
         milestones: None,
         repository: all.repository,
@@ -1175,7 +1196,7 @@ fn fetch_all(
         replace_all: true,
         lists: true,
         state: SyncState {
-            since: all.newest,
+            since,
             etags,
             last_full_resync: Some(rfc3339(now)),
         },
@@ -1187,6 +1208,41 @@ fn fetch_all(
         stale: marks,
     };
     Ok((Outcome::Full, update))
+}
+
+/// What the three reads of a full resync answered.
+struct All {
+    issues: AllIssues,
+    pull_requests: AllPullRequests,
+    comments: Vec<Comment>,
+    comments_since: Option<String>,
+}
+
+/// Reads all issues, pull requests and comments at the same time. When some
+/// fail, all are waited for and the first error in this order is returned;
+/// `client` has the cost of all.
+fn read_all(client: &mut Client<'_>) -> Result<All> {
+    let mut pulls = client.sibling();
+    let mut others = client.sibling();
+    // The issues are read with `client` itself: it keeps what their queries
+    // learn about the scope for the Projects.
+    let (issues, pull_requests, comments) = thread::scope(|scope| {
+        let pull_requests = scope.spawn(|| pulls.all_pull_requests());
+        let comments = scope.spawn(|| all_comments(&mut others));
+        (client.all_issues(), joined(pull_requests), joined(comments))
+    });
+    // The cost of all counts, also when one of them failed.
+    client.join(&pulls);
+    client.join(&others);
+    let issues = issues?;
+    let pull_requests = pull_requests?;
+    let (comments, comments_since) = comments?;
+    Ok(All {
+        issues,
+        pull_requests,
+        comments,
+        comments_since,
+    })
 }
 
 /// Reads the events newer than `last_id`; for a full resync only the first

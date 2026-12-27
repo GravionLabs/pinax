@@ -22,6 +22,18 @@ describe('the command reference', () => {
   });
 });
 
+describe('the library page', () => {
+  it('shows the examples of the crate pinax, which cargo builds', () => {
+    // A checkout on Windows may end lines with CRLF.
+    const text = (path: string) => read(path).replaceAll('\r\n', '\n');
+    // Every Rust block, whatever its indent and attributes: one without an example file fails too.
+    const blocks = [...text('../src/content/docs/library.md').matchAll(/^ *```(?:rust|rs)\b.*\n([^]*?)^ *```$/gm)];
+    // The examples in the order of their blocks on the page.
+    const examples = ['ready', 'list'].map((name) => text(`../../crates/pinax/examples/${name}.rs`));
+    expect(blocks.map((block) => block[1])).toEqual(examples);
+  });
+});
+
 describe('the sidebar', () => {
   it('lists every page but the start page', () => {
     const config = read('../astro.config.mjs');

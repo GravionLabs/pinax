@@ -164,12 +164,20 @@ struct Data {
     poll_intervals: BTreeMap<&'static str, u64>,
     /// Replaces the `Link` header of the list with this route.
     next_link: Option<(&'static str, String)>,
+    /// The server the lists redirect to with `301`, as after a rename.
+    moved_to: Option<String>,
+    /// What GraphQL names the repository when asked for its name alone; `None`
+    /// when it does not know the old one.
+    new_name: Option<&'static str>,
     /// The lists that answer `500`, by their route.
     broken: Vec<&'static str>,
     /// Holds back some of the answers.
     pace: Option<Arc<Pace>>,
     /// Holds back requests until enough of them are there at once.
     meeting: Option<Arc<Meeting>>,
+    /// Made once, right after a page of all pull requests has its answer; the
+    /// pages of all issues are answered after it.
+    after_pull_requests: Option<fn(&mut Data)>,
     /// A request with this text in its path or body is answered this much later.
     slow_request: Option<(&'static str, Duration)>,
     requests: Vec<Request>,
@@ -430,6 +438,15 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         meeting.arrive()?;
     }
     let body = String::from_utf8_lossy(&body).into_owned();
+    if body.contains("issues(first: 100") {
+        let waited = Instant::now();
+        while locked().after_pull_requests.is_some() {
+            if waited.elapsed() > Duration::from_secs(5) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     let mut data = locked();
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     let if_none_match = headers.get("if-none-match").cloned();
@@ -460,6 +477,11 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         extra = format!("{extra}{}", quota_headers(resource, used));
     }
     extra.push_str(&data.headers);
+    if body.contains("pullRequests(first")
+        && let Some(change) = data.after_pull_requests.take()
+    {
+        change(&mut data);
+    }
     let slow_request = data
         .slow_request
         .filter(|slow| path.contains(slow.0) || body.contains(slow.0));
@@ -515,6 +537,10 @@ fn route(
     let (status, answer) = if let Some(refused) = refusal(data, path, body) {
         extra = refused.0;
         (refused.1, refused.2)
+    } else if method == "POST" && body.contains("{ nameWithOwner }") {
+        let repository = data.new_name.map(|name| json!({ "nameWithOwner": name }));
+        let answer = json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } });
+        (200, answer.to_string())
     } else if method == "POST" {
         (200, graphql(data, access, body.as_bytes()).to_string())
     } else if !access {
@@ -524,6 +550,9 @@ fn route(
             Some(answer) => (200, answer.to_string()),
             None => (404, json!({ "message": "Not Found" }).to_string()),
         }
+    } else if let (Some(_), Some(target)) = (list, &data.moved_to) {
+        extra = format!("Location: {target}/repositories/1/moved\r\n");
+        (301, json!({ "message": "Moved Permanently" }).to_string())
     } else if list.is_some_and(|list| data.broken.contains(&list)) {
         (500, json!({ "message": "broken" }).to_string())
     } else if path.contains("/issues/events") {
@@ -757,7 +786,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
         return json!({ "data": null, "errors": [insufficient_scopes()] });
     }
     let mut errors: Vec<_> = refusal.map(refusal_error).into_iter().collect();
-    let repository = if query.contains("newest:") {
+    let repository = if query.contains("issues(first: 100") {
         errors.extend(data.page_errors.iter().cloned());
         issue_page(data, query, variables)
     } else if query.contains("pullRequests(") {
@@ -766,7 +795,12 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .iter()
             .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
             .collect();
-        json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
+        let mut repository =
+            json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } });
+        if query.contains("newest:") {
+            repository["newest"] = newest(data);
+        }
+        repository
     } else if query.contains("page: ") {
         further_page(data, query, variables)
     } else {
@@ -804,6 +838,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
 }
 
+/// The newest `updatedAt` of an issue, as the queries of a full sync ask it.
+fn newest(data: &Data) -> Value {
+    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
+    let nodes: Vec<_> = newest
+        .map(|at| json!({ "updatedAt": at }))
+        .into_iter()
+        .collect();
+    json!({ "nodes": nodes })
+}
+
 /// A page of the full sync of issues.
 fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
     let after = cursor(variables);
@@ -814,9 +858,8 @@ fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
         .take(1)
         .map(|(number, issue)| node(data, *number, issue, query))
         .collect();
-    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
     let mut repository = json!({
-        "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
+        "newest": newest(data),
         "issues": {
             "nodes": nodes,
             "pageInfo": {
@@ -4069,6 +4112,182 @@ fn a_rate_limit_answer_to_one_of_the_parallel_blockers_starts_the_wait() -> Test
     Ok(())
 }
 
+/// The first request of each of the three lists of a full resync: the query for
+/// the issues, the one for the pull requests and the comments.
+fn is_full_read(method: &str, path: &str) -> bool {
+    method == "POST" || path.contains("/issues/comments?")
+}
+
+/// A synced repository with [`change_everything`], in which the issues and the
+/// comments have two pages or more, and the first requests of the three lists of
+/// a full resync are held until all three have arrived.
+fn changed_before_a_full_resync() -> Result<(Fixture, Arc<Meeting>), Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::synced()?;
+    let meeting = Meeting::new(3, is_full_read);
+    {
+        let mut data = fixture.server.data();
+        change_everything(&mut data);
+        data.comments.insert(2, fake_comment(2, 5));
+        data.comments_per_page = 1;
+        data.meeting = Some(Arc::clone(&meeting));
+    }
+    Ok((fixture, meeting))
+}
+
+fn full_resync(fixture: &Fixture) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+    let full = RefreshOptions {
+        full: true,
+        force: true,
+        ..RefreshOptions::default()
+    };
+    Ok(fixture.mirror()?.refresh_in(&fixture.environment, &full)?)
+}
+
+#[test]
+fn a_full_resync_reads_its_three_lists_at_the_same_time() -> TestResult {
+    let (fixture, meeting) = changed_before_a_full_resync()?;
+
+    let refresh = full_resync(&fixture)?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    // No list has two pages under way.
+    assert_eq!(meeting.most(), 3);
+    // The events, two pages of comments and the milestones; three pages of
+    // issues, their three further pages of labels and the pull requests.
+    assert_eq!(refresh.cost.rest_calls, 4);
+    assert_eq!(refresh.cost.graphql_points, 7);
+    assert_changed_but_comments(&fixture)?;
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4"]);
+    assert_eq!(bodies(&fixture, 2)?, ["comment 5"]);
+    Ok(())
+}
+
+/// The issues and milestones of [`change_everything`] are in the copy.
+fn assert_changed_but_comments(fixture: &Fixture) -> TestResult {
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(1)?.ok_or("no issue 1")?.body, "edited");
+    let parent = mirror.issue(2)?.ok_or("no issue 2")?;
+    assert_eq!(parent.sub_issues, [reference("r", 1)]);
+    assert_eq!(milestones(fixture)?, [(1, "M001".to_owned(), State::Open)]);
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_changed_during_a_full_resync_is_read_by_the_next_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests
+            .insert(7, fake_pull_request("2026-12-01T00:00:00Z"));
+        data.after_pull_requests = Some(|data| {
+            if let Some(pull_request) = data.pull_requests.get_mut(&7) {
+                pull_request.state = "CLOSED";
+                "2026-12-10T00:00:00Z".clone_into(&mut pull_request.updated_at);
+            }
+            update_issue(data, 1, "2026-12-10T00:00:01Z");
+        });
+    }
+    full_resync(&fixture)?;
+    // The page was answered before the change.
+    assert_eq!(pull_requests(&fixture)?, [(7, PullRequestState::Open)]);
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(pull_requests(&fixture)?, [(7, PullRequestState::Closed)]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_read_of_a_full_resync_waits_for_the_others_and_the_first_is_reported() -> TestResult {
+    let issues = Refused::new("issues(first: 100", 500, "", "no issues");
+    let pulls = Refused::new("pullRequests(", 500, "", "no pull requests");
+    let comments = Refused::new("/issues/comments?", 500, "", "no comments");
+    // The refused reads, the error that is returned, and the REST calls and
+    // GraphQL points of all of them: those that do not fail read all pages.
+    for (refused, message, calls, points) in [
+        (
+            vec![comments.clone(), pulls.clone(), issues.clone()],
+            "no issues",
+            2,
+            0,
+        ),
+        (
+            vec![comments.clone(), pulls.clone()],
+            "no pull requests",
+            2,
+            6,
+        ),
+        (vec![issues], "no issues", 3, 1),
+        (vec![pulls], "no pull requests", 3, 6),
+        (vec![comments], "no comments", 2, 7),
+    ] {
+        let (fixture, _) = changed_before_a_full_resync()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refused;
+            // The issues are answered last.
+            data.slow_request = Some(("issues(first: 100", Duration::from_millis(200)));
+        }
+        let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let mirror = fixture.mirror()?;
+            Ok((
+                mirror.sync_state()?,
+                mirror.issue(1)?,
+                mirror.issue(2)?,
+                bodies(&fixture, 1)?,
+                pull_requests(&fixture)?,
+            ))
+        };
+        let before = copy()?;
+
+        let Err(error) = full_resync(&fixture) else {
+            return Err("the refresh did not fail".into());
+        };
+
+        assert!(error.to_string().ends_with(message), "{error}");
+        assert_eq!(copy()?, before, "{message}");
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        let last = log.lines().last().ok_or("an empty log")?;
+        let columns: Vec<_> = last.split('\t').skip(2).take(2).collect();
+        assert_eq!(columns, [calls.to_string(), points.to_string()], "{log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_read_of_a_full_resync_stops_the_others() -> TestResult {
+    for refused in ["issues(first: 100", "pullRequests(", "/issues/comments?"] {
+        let (fixture, _) = changed_before_a_full_resync()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = vec![Refused::new(
+                refused,
+                429,
+                "retry-after: 600\r\n",
+                "slow down",
+            )];
+            // The others have their answers after the refusal, and further
+            // pages to read.
+            if refused != "issues(first: 100" {
+                data.slow_request = Some(("issues(first: 100", Duration::from_millis(200)));
+            }
+            if refused != "/issues/comments?" {
+                data.slow = Some(("comments", Duration::from_millis(200)));
+            }
+        }
+        fixture.server.take_requests();
+
+        assert!(full_resync(&fixture).is_err(), "{refused}");
+
+        // The events and the first page of each of the three.
+        assert_eq!(fixture.server.take_requests().len(), 4, "{refused}");
+        assert!(full_resync(&fixture).is_err(), "{refused}");
+        assert_eq!(fixture.server.take_requests().len(), 0, "{refused}");
+    }
+    Ok(())
+}
+
 fn fake_milestone(number: u64, title: &str) -> Value {
     json!({
         "number": number,
@@ -5714,6 +5933,53 @@ fn a_pause_that_cannot_be_recorded_does_not_change_the_error() -> TestResult {
     fixture.environment.wait(31);
     fail_once(&fixture, 502)?;
     paused_for(&fixture, 30)
+}
+
+#[test]
+fn a_moved_repository_fails_the_refresh_and_names_the_new_one() -> TestResult {
+    // GraphQL may answer with the new name, with none or with the old one.
+    for (new_name, hint) in [
+        (Some("new-owner/new-repo"), " to new-owner/new-repo"),
+        (None, ""),
+        (Some("O/R"), ""),
+    ] {
+        for full in [false, true] {
+            let fixture = Fixture::synced()?;
+            let target = FakeGitHub::start("secret-token")?;
+            {
+                let mut data = fixture.server.data();
+                data.moved_to = Some(target.url.clone());
+                data.new_name = new_name;
+            }
+            let before = fixture.mirror()?.sync_state()?;
+            fixture.environment.wait(31);
+            let options = RefreshOptions {
+                full,
+                ..RefreshOptions::default()
+            };
+
+            let error = fixture
+                .mirror()?
+                .refresh_in(&fixture.environment, &options)
+                .err()
+                .ok_or("the refresh succeeded")?;
+
+            assert!(!error.is_outage(), "{error}");
+            let reason = error.to_string();
+            let said = format!("answered 301 the repository was renamed or transferred{hint}");
+            assert!(reason.ends_with(&said), "{reason}");
+            let status = fixture.mirror()?.status()?;
+            // The record leaves out the parameters of the URL.
+            let recorded = status.last_failure_reason.ok_or("no reason")?;
+            assert!(recorded.ends_with(&said), "{recorded}");
+            assert_eq!(fixture.mirror()?.sync_state()?, before);
+            let requests = fixture.server.take_requests();
+            let asked = requests.iter().filter(|request| request.method == "POST");
+            assert_eq!(asked.count(), 1, "{requests:?}");
+            assert!(target.take_requests().is_empty());
+        }
+    }
+    Ok(())
 }
 
 /// The requests that confirm over REST whether the repository still has `number`.

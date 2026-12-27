@@ -2851,6 +2851,7 @@ mod live_pull {
             "closed_at": null,
             "merged_at": null,
             "merged": false,
+            "merge_commit_sha": "test-merge",
             "mergeable": true,
             "head": { "ref": "feat/10-x", "sha": head, "label": "O:feat/10-x" },
             "base": { "ref": "main", "sha": "b0", "label": "O:main" },
@@ -2905,6 +2906,72 @@ mod live_pull {
             let output = sandbox.gh(&states, &[("GH_REPO", "o/r")])?;
             assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_merge_commit_is_that_of_a_merged_pull_request_alone() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let at = json!("2026-12-06T00:00:00Z");
+        let closed = [("state", json!("closed")), ("closed_at", at.clone())];
+        let merged = [
+            &closed[..],
+            &[("merged_at", at), ("merge_commit_sha", json!("m1"))],
+        ]
+        .concat();
+        let alone = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let fields = "state,mergedAt,mergeCommit";
+        let among = ["pr", "view", "10", "--json", fields, "-R", "o/r"];
+        for (etag, changes, only, others) in [
+            (
+                "W/\"open\"",
+                &[][..],
+                r#"{"mergeCommit":null}"#,
+                r#"{"mergeCommit":null,"mergedAt":null,"state":"OPEN"}"#,
+            ),
+            (
+                "W/\"closed\"",
+                &closed[..],
+                r#"{"mergeCommit":null}"#,
+                r#"{"mergeCommit":null,"mergedAt":null,"state":"CLOSED"}"#,
+            ),
+            (
+                "W/\"merged\"",
+                &merged[..],
+                r#"{"mergeCommit":{"oid":"m1"}}"#,
+                r#"{"mergeCommit":{"oid":"m1"},"mergedAt":"2026-12-06T00:00:00Z","state":"MERGED"}"#,
+            ),
+        ] {
+            sandbox.upstream(ROUTE, etag, &with(changes));
+            for (args, expected, outcome) in [
+                (alone, only, "miss"),
+                (alone, only, "hit"),
+                (among, others, "hit"),
+            ] {
+                let output = sandbox.gh(&args, &[])?;
+                assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
+                assert_eq!(sandbox.outcome(), outcome, "{etag}");
+            }
+        }
+        // `gh pr view` itself never ran.
+        assert!(sandbox.calls().iter().all(|args| args[0] != "pr"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_pull_request_without_its_merge_commit_runs_gh() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let merged = with(&[
+            ("state", json!("closed")),
+            ("merged_at", json!("2026-12-06T00:00:00Z")),
+            ("merge_commit_sha", Value::Null),
+        ]);
+        sandbox.upstream(ROUTE, "W/\"1\"", &merged);
+        let args = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let output = sandbox.gh(&args, &[])?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+        assert_eq!(sandbox.outcome(), "pass");
         Ok(())
     }
 
@@ -2967,6 +3034,11 @@ mod live_pull {
         let args = [&VIEW[..], &["--jq", ".headRefOid"]].concat();
         let output = sandbox.gh(&args, &[("PATH", path)])?;
         assert_eq!(printed(&output), ok("c1\n"));
+        // As `gh` does, nothing but the line break for the `null`.
+        let args = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let args = [&args[..], &["--jq", ".mergeCommit.oid"]].concat();
+        let output = sandbox.gh(&args, &[("PATH", path)])?;
+        assert_eq!(printed(&output), ok("\n"));
         Ok(())
     }
 
@@ -4071,6 +4143,56 @@ mod shim {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn wrapper_status_says_when_gh_exe_is_another_build() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let bin = sandbox.root.join("bin");
+        let run = |pinax: &Path, command: &str| {
+            sandbox
+                .command(pinax)
+                .args([command, "--dir"])
+                .arg(&bin)
+                .env("PATH", sandbox.path(&["bin", "fake"]))
+                .output()
+        };
+        let installed = run(Path::new(PINAX), "setup-wrapper")?;
+        assert_eq!(installed.status.code(), Some(0), "{installed:?}");
+
+        let same = printed(&run(Path::new(PINAX), "wrapper-status")?).0;
+        assert!(same.contains(" installed\n"), "{same}");
+        assert!(!same.contains("differs"), "{same}");
+        assert!(!same.contains("setup-wrapper"), "{same}");
+
+        // As after an update: a binary of other bytes, which still runs.
+        let updated = sandbox.root.join("updated");
+        fs::create_dir_all(&updated)?;
+        let updated = updated.join("pinax.exe");
+        fs::copy(PINAX, &updated)?;
+        File::options()
+            .append(true)
+            .open(&updated)?
+            .write_all(b"another build")?;
+        let other = printed(&run(&updated, "wrapper-status")?).0;
+        let last = other.lines().last().unwrap_or_default();
+        let gh = bin.join(GH);
+        assert!(
+            last.starts_with(&format!(
+                "outdated: {} differs from the running pinax",
+                gh.display()
+            )),
+            "{other}"
+        );
+        assert!(last.contains("`pinax setup-wrapper --dir "), "{other}");
+        // The other lines are as before.
+        assert_eq!(other.lines().count(), same.lines().count() + 1, "{other}");
+
+        let fixed = run(&updated, "setup-wrapper")?;
+        assert_eq!(fixed.status.code(), Some(0), "{fixed:?}");
+        let fixed = printed(&run(&updated, "wrapper-status")?).0;
+        assert!(!fixed.contains("differs"), "{fixed}");
+        Ok(())
+    }
 
     #[test]
     fn gh_from_powershell_cmd_and_node_each_write_one_line() -> Outcome {

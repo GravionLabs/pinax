@@ -43,7 +43,19 @@ pinax: answered from the copy of 2026-12-22T04:32:54Z (12 min old): <reason>
 
 The copy, its age and its [stale marks](/gh-wrapper#writes-mark-the-mirror-stale) stay as they are, so a later query tries again: after a rate-limit answer once [the wait](#after-a-rate-limit-answer) is over, after a failed connection or a server error once [the pause](#after-a-failed-connection) is. A script that must not act on old data has to read `stale`: exit code 0 alone does not say that GitHub answered.
 
-Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+Every other failure exits 1 without an answer: no token, an unknown account, HTTP 401 or 404, [a renamed or transferred repository](#a-renamed-or-transferred-repository), a missing permission, a store or configuration that cannot be read, and a repository that was never refreshed. `pinax refresh` fails during an outage too, and the [`gh` wrapper](/gh-wrapper) runs the real `gh`.
+
+## A renamed or transferred repository
+
+GitHub answers the REST requests for the old name of a repository that was renamed or transferred with a redirect (HTTP 301). pinax does not follow it, so that the token goes to the API of its host only. The refresh fails, and so does a query that needs it:
+
+```text
+<url> answered 301 the repository was renamed or transferred to <new owner>/<new repo>
+```
+
+Query the repository under its new name, for example with `--repo <new owner>/<new repo>`; in a clone, point the remote at it with `git remote set-url origin <URL>`. The copy under the new name is read in full by its first refresh. The copy under the old name stays as it is, and [`pinax status`](/commands#refresh-and-status) shows the reason for it.
+
+The new name is asked of GraphQL, which follows a rename, with one query of the host's own API. When it gives none, the message ends after `transferred`.
 
 ## After a failed connection
 
@@ -81,13 +93,13 @@ The first query after that time refreshes again, and a successful refresh remove
 
 The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments and the milestones in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
 
-The four lists are asked for at the same time; the further pages of one list follow each other. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
+The four lists are asked for at the same time; the further pages of one list follow each other. A [full resync](#full-resync) reads the issues, the pull requests and the comments at the same time, after the first page of the events. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
 
 ### When the watermark moves
 
 The changed issues and the changed comments are asked for with `since=<watermark>`, and each list has a watermark of its own. It stays where it is while the list is one page (up to 30 changed issues, up to 100 changed comments), so that the next refresh asks the same URL with its `ETag` and pays nothing when nothing changed. An issue or pull request the list names again with the `updatedAt` of the copy is not fetched again, and a comment listed again replaces its copy. When GraphQL does not know a listed number yet, or answers with an older state than the list had, the `ETag` of the issue list is not kept, so that the next refresh gets the list again and reads it.
 
-The watermark moves to the newest `updated_at` of the list when the answer has a second page, and every [full resync](#full-resync) sets it anew.
+The watermark moves to the newest `updated_at` of the list when the answer has a second page, and every [full resync](#full-resync) sets it anew. The one of the changed issues, which also name the pull requests, is then the newest `updatedAt` of an issue when the read of the issues or that of the pull requests started, the older of the two.
 
 ### The token and the `ETag`s
 
@@ -127,7 +139,7 @@ An issue no refresh asks for, and one that answered `404`, leaves with the next 
 
 ## Full resync
 
-All issues, comments and pull requests are read again once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 

@@ -11,7 +11,7 @@ description: An optional gh wrapper that answers issue, pull request and reposit
 | --- | --- | --- |
 | `gh issue view <n>` | [From the mirror](#issue-view-from-the-mirror) with `--json` and fields of the copy, an old copy [confirmed by a read of the issue](#an-old-copy-one-read-of-the-issue); [read live](#issue-comments-read-live) with `--comments` or the field `comments` | No `--json` and no `--comments`, `--web`, `--template`, other fields such as `parent` |
 | `gh issue list` | [From the mirror](#issue-list-from-the-mirror) with `--json`, `--state`, `--label`, `--milestone`, `--assignee`, `--author`, `--limit` | `--search`, `--app`, `--mention`, `@me`, no `--json` |
-| `gh pr view` | [From the mirror](#pull-requests-from-the-mirror) with `--json` and fields of the copy; with `headRefOid` or `body` it is [read live](#pull-request-read-live) | `statusCheckRollup`, `mergeable`, `reviews`, `files`, `--comments`, no `--json` |
+| `gh pr view` | [From the mirror](#pull-requests-from-the-mirror) with `--json` and fields of the copy; with `headRefOid`, `body` or `mergeCommit` it is [read live](#pull-request-read-live) | `statusCheckRollup`, `mergeable`, `reviews`, `files`, `--comments`, no `--json` |
 | `gh pr list` | [From the mirror](#pull-requests-from-the-mirror) with `--json`, `--state`, `--head`, `--base`, `--label`, `--author`, `--draft`, `--limit` | `--search`, `@me`, fields the copy does not hold, no `--json` |
 | `gh repo view` | [From the mirror](#repository-view-from-the-mirror) with `--json` and `id`, `name`, `nameWithOwner`, `url`, `owner`, `defaultBranchRef` | Other fields, `--web`, `--branch`, `--template`, no `--json` |
 | `gh api <route>` | A plain `GET` from the [`ETag` cache](#cache) | Writes, GraphQL, `--paginate` of [several pages](#cache), fields, `{placeholder}`, [`rate_limit`](#the-rate-limit-is-not-cached); a [conditional read](#conditional-reads-of-the-caller) is logged with its status |
@@ -35,7 +35,7 @@ pinax remove-wrapper [--dir <dir>]  # delete it; the log stays
 ```
 
 - macOS and Linux: `<dir>` is `~/.local/bin`; the `gh` there is a `sh` script that calls this `pinax`. Run `setup-wrapper` again when the binary moves.
-- Windows: `<dir>` is `%LOCALAPPDATA%\pinax\bin`; the `gh.exe` there is a copy of the binary. Run `setup-wrapper` again after an update.
+- Windows: `<dir>` is `%LOCALAPPDATA%\pinax\bin`; the `gh.exe` there is a copy of the binary. Run `setup-wrapper` again after an update. When the copy differs from the `pinax` that runs `wrapper-status`, it says so in a last line, which names `pinax setup-wrapper` (with `--dir` for a `<dir>` other than this one).
 - `setup-wrapper` needs a real `gh` on `PATH`. It overwrites only its own file and the wrapper of the `github-quota` skill, which it replaces.
 - It changes no shell profile or `PATH` setting: when `<dir>` is not before the real `gh`, it prints what to do.
 
@@ -110,7 +110,8 @@ The copy is as young as `max-age`. A change that no `gh pr` write of the wrapper
 
 `gh pr view [<n>|<branch>] --json <fields>` that the mirror does not answer is read with `gh api repos/<owner>/<repo>/pulls/<n>` through the [`ETag` cache](#cache). GitHub confirms every answer, so it does not depend on `max-age`. GitHub itself needs a second or two to show a pushed commit, for this read as for `gh`. An unchanged pull request (`304`) costs no quota, a changed or new one costs one REST request instead of a GraphQL point.
 
-- The fields are `number`, `title`, `state`, `isDraft`, `headRefName`, `headRefOid`, `baseRefName`, `url`, `body`, `createdAt`, `updatedAt`, `closedAt`, `mergedAt` and `id`; the output is that of `gh` byte for byte.
+- The fields are `number`, `title`, `state`, `isDraft`, `headRefName`, `headRefOid`, `baseRefName`, `url`, `body`, `createdAt`, `updatedAt`, `closedAt`, `mergedAt`, `mergeCommit` and `id`; the output is that of `gh` byte for byte.
+- `mergeCommit` is `{"oid":"…"}` for a merged pull request and `null` for any other one: REST names a test merge commit for those, which is not printed. A merged one for which REST names no commit runs `gh`.
 - The pull request is a number, `#<n>`, a branch name or none, for the branch that is checked out. A URL and `<owner>:<branch>` run `gh`.
 - The only other flags are `--jq` (`jq` must be on `PATH`) and `-R`, each once; `-R` needs a number or a branch. The repository is found as for the mirror. A number needs no copy.
 - A branch needs the copy, which gives the number, [refreshed](#pull-requests-from-the-mirror) by `max-age` first: exactly one pull request of it has that head, and a detached HEAD or a branch that follows another one runs `gh`. The answer is given only when the REST answer names the same head branch, in the repository itself (not a fork), and the pull request is open or the branch is not the default one; else `gh` runs. A pull request opened for the branch outside the wrapper is seen after the next refresh.

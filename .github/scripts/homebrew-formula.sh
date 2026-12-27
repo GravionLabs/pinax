@@ -67,6 +67,8 @@ class Pinax < Formula
 
   def install
     bin.install "pinax"
+    # For bash, zsh and fish, the default shells.
+    generate_completions_from_executable(bin/"pinax", "completions")
   end
 
   test do

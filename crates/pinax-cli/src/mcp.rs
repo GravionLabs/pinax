@@ -14,9 +14,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mirror::{
-    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
-    copy_of, current, found, found_issue, issues, milestone_across, milestones_across, open, prs,
-    ready_across, ready_filter, refresh, search, status_across, status_of,
+    Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository,
+    blocked_of_owner, copy_of, current, found, found_issue, issues, milestone_of_owner,
+    milestones_of_owner, open, prs, ready_filter, ready_of_owner, refresh, search, status_across,
+    status_of,
 };
 use crate::since;
 
@@ -386,7 +387,7 @@ impl Server {
                  }| {
                     let filter = ready_filter(labeled_ready, milestone, sort)?;
                     if let Some(owner) = owner {
-                        return value(&ready_across(
+                        return value(&ready_of_owner(
                             &self.owner(&owner)?,
                             self.account.as_deref(),
                             None,
@@ -405,7 +406,7 @@ impl Server {
                 },
             ),
             "blocked" => arguments_of(arguments).and_then(|OwnerArguments { owner }| match owner {
-                Some(owner) => value(&blocked_across(
+                Some(owner) => value(&blocked_of_owner(
                     &self.owner(&owner)?,
                     self.account.as_deref(),
                     None,
@@ -427,14 +428,14 @@ impl Server {
                 if let Some(owner) = owner {
                     let (owner, account) = (self.owner(&owner)?, self.account.as_deref());
                     return match title {
-                        Some(title) => value(&milestone_across(
+                        Some(title) => value(&milestone_of_owner(
                             &owner,
                             account,
                             None,
                             Interface::Mcp,
                             &title,
                         )?),
-                        None => value(&milestones_across(&owner, account, None, Interface::Mcp)?),
+                        None => value(&milestones_of_owner(&owner, account, None, Interface::Mcp)?),
                     };
                 }
                 self.asked(name, repo, |mirror| match title {

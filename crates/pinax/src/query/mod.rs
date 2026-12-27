@@ -11,6 +11,7 @@
 
 mod graph;
 mod milestone;
+mod owner;
 mod pull_request;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 pub use graph::{Graph, GraphEdge, GraphFilter, GraphNode};
+pub use owner::{
+    Across, BlockedIn, Failed, InRepo, MilestoneAcross, blocked_across, milestone_across,
+    milestones_across, ready_across,
+};
 pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
 use crate::store::{

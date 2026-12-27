@@ -19,7 +19,7 @@ use crate::sync::Environment;
 /// The fields of `gh pr view --json` the REST answer has as `gh` prints them.
 /// `mergeable` and `mergeStateStatus` are left out: GitHub computes them later,
 /// and a merge is decided with them.
-pub(super) const FIELDS: [&str; 14] = [
+pub(super) const FIELDS: [&str; 15] = [
     "number",
     "title",
     "state",
@@ -33,6 +33,7 @@ pub(super) const FIELDS: [&str; 14] = [
     "updatedAt",
     "closedAt",
     "mergedAt",
+    "mergeCommit",
     "id",
 ];
 
@@ -147,6 +148,12 @@ fn render(pull: &Value, fields: &[&str]) -> Option<String> {
             "updatedAt" => text(pull.get("updated_at")?)?,
             "closedAt" => date("closed_at")?,
             "mergedAt" => date("merged_at")?,
+            // Until the merge, `merge_commit_sha` of REST names the test merge
+            // commit, which `gh` does not print.
+            "mergeCommit" => match pull.get("merged_at")? {
+                Value::Null => null(),
+                _ => format!("{{\"oid\":{}}}", text(pull.get("merge_commit_sha")?)?),
+            },
             "id" => text(pull.get("node_id")?)?,
             _ => return None,
         };
