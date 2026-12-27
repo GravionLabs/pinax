@@ -1,6 +1,11 @@
 # fmt, clippy and tests on the three supported systems, and the tests of .github/scripts. The job `ci` always runs last
-# and is the single check to require on a branch (with `pr-checks / PR checks`). The matrix job names ubuntu-latest,
-# macos-latest and windows-latest stay as they are, so a ruleset that still requires them stays satisfied.
+# and is the single check to require on a branch (with `pr-checks / PR checks`), never a system by its name: a pull
+# request does not run them all, and a check that does not run stays pending.
+#
+# A pull request runs the Rust jobs on Linux, and on macOS and Windows only when it changes code that differs per system,
+# a Cargo.toml, the lockfile, the toolchain or this file; one that changes only documents runs none
+# (.github/scripts/ci-changes.sh). The label `ci:all-systems` runs all three once (all-systems-label.yml). A push to a
+# release branch and a release run everything.
 # Pushes to main run these through release.yml (workflow_call).
 name: CI
 
@@ -16,17 +21,45 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # The event of the label ci:all-systems has the ref of the pull request too: its name keeps the two runs apart.
+  group: ci-${{ github.ref }}-${{ github.event.label.name }}
   # never cancel the checks of a release run (workflow_call from release.yml on main)
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Changes and release scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      systems: ${{ steps.changes.outputs.systems }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit of a pull request and its parents.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test the selection
+        run: bash .github/scripts/ci-changes.test.sh
+      - name: Test the Homebrew formula script
+        run: bash .github/scripts/homebrew-formula.test.sh
+      - id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          HEAD_REF: ${{ github.head_ref }}
+        # bash has pipefail: a failed script fails the job, and with it `ci`.
+        shell: bash
+        run: bash .github/scripts/ci-changes.sh | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.systems != '[]'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,22 +67,11 @@ jobs:
           persist-credentials: false
       - uses: GravionLabs/ci/rust/ci@v1
 
-  scripts:
-    name: Release scripts
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test the Homebrew formula script
-        run: bash .github/scripts/homebrew-formula.test.sh
-
   # The one check to require: red when a needed job failed or was cancelled.
   ci:
     name: ci
     if: always()
-    needs: [check, scripts]
+    needs: [changes, check]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

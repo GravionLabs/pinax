@@ -23,6 +23,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+CI runs them for a pull request on Linux, and on macOS and Windows only when the changed code differs per system or a `Cargo.toml`, the lockfile, the toolchain or `ci.yml` changed; only documents: not at all. After the merge and for a release all three run. When in doubt, set the label `ci:all-systems` on the pull request: it runs all three once, for the present head.
+
 ## Issue and PR conventions
 
 - Hierarchy: Epic → Feature → PBI, linked as native sub-issues; dependencies as "blocked by". Titles carry the level prefix (`[PBI] feat(scope): …`).
