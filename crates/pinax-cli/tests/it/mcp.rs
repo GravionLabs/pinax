@@ -100,6 +100,9 @@ impl Drop for Server {
 
 const REPOSITORY: [&str; 2] = ["--repo", "o/r"];
 
+/// What `show` and `tree` answer for the pull request 12 of the fixture.
+const PULL_REQUEST_12: &str = "#12 is a pull request, not an issue: see `pinax prs --state all`";
+
 #[test]
 fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResult {
     let fixture = Fixture::new()?;
@@ -634,6 +637,8 @@ fn what_cannot_be_answered_is_an_error_and_the_server_goes_on() -> TestResult {
     for (name, arguments, message) in [
         ("show", json!({ "nr": 99 }), "no issue #99"),
         ("tree", json!({ "nr": 99 }), "no issue #99"),
+        ("show", json!({ "nr": 12 }), PULL_REQUEST_12),
+        ("tree", json!({ "nr": 12 }), PULL_REQUEST_12),
         ("milestone", json!({ "title": "M9" }), "no milestone \"M9\""),
         ("show", json!({}), "missing field `nr`"),
         ("show", json!({ "nr": -1 }), "invalid value"),
