@@ -2422,7 +2422,7 @@ fn refresh_over_an_owner_refreshes_every_copy_by_name() -> TestResult {
         assert!(line.contains(", GraphQL points "), "{text}");
     }
     let asked = fixture.requests().split_off(requests);
-    assert!(!asked.is_empty());
+    assert_ne!(asked, Vec::<String>::new());
     assert!(
         !asked
             .iter()
