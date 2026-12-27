@@ -170,6 +170,9 @@ struct Data {
     pace: Option<Arc<Pace>>,
     /// Holds back requests until enough of them are there at once.
     meeting: Option<Arc<Meeting>>,
+    /// Made once, right after a page of all pull requests has its answer; the
+    /// pages of all issues are answered after it.
+    after_pull_requests: Option<fn(&mut Data)>,
     /// A request with this text in its path or body is answered this much later.
     slow_request: Option<(&'static str, Duration)>,
     requests: Vec<Request>,
@@ -430,6 +433,15 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         meeting.arrive()?;
     }
     let body = String::from_utf8_lossy(&body).into_owned();
+    if body.contains("issues(first: 100") {
+        let waited = Instant::now();
+        while locked().after_pull_requests.is_some() {
+            if waited.elapsed() > Duration::from_secs(5) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     let mut data = locked();
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
     let if_none_match = headers.get("if-none-match").cloned();
@@ -460,6 +472,11 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
         extra = format!("{extra}{}", quota_headers(resource, used));
     }
     extra.push_str(&data.headers);
+    if body.contains("pullRequests(first")
+        && let Some(change) = data.after_pull_requests.take()
+    {
+        change(&mut data);
+    }
     let slow_request = data
         .slow_request
         .filter(|slow| path.contains(slow.0) || body.contains(slow.0));
@@ -757,7 +774,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
         return json!({ "data": null, "errors": [insufficient_scopes()] });
     }
     let mut errors: Vec<_> = refusal.map(refusal_error).into_iter().collect();
-    let repository = if query.contains("newest:") {
+    let repository = if query.contains("issues(first: 100") {
         errors.extend(data.page_errors.iter().cloned());
         issue_page(data, query, variables)
     } else if query.contains("pullRequests(") {
@@ -766,7 +783,12 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             .iter()
             .map(|(number, pull_request)| pull_request_node(data, *number, pull_request))
             .collect();
-        json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } })
+        let mut repository =
+            json!({ "pullRequests": { "nodes": nodes, "pageInfo": { "hasNextPage": false } } });
+        if query.contains("newest:") {
+            repository["newest"] = newest(data);
+        }
+        repository
     } else if query.contains("page: ") {
         further_page(data, query, variables)
     } else {
@@ -804,6 +826,16 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
 }
 
+/// The newest `updatedAt` of an issue, as the queries of a full sync ask it.
+fn newest(data: &Data) -> Value {
+    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
+    let nodes: Vec<_> = newest
+        .map(|at| json!({ "updatedAt": at }))
+        .into_iter()
+        .collect();
+    json!({ "nodes": nodes })
+}
+
 /// A page of the full sync of issues.
 fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
     let after = cursor(variables);
@@ -814,9 +846,8 @@ fn issue_page(data: &Data, query: &str, variables: &Value) -> Value {
         .take(1)
         .map(|(number, issue)| node(data, *number, issue, query))
         .collect();
-    let newest = data.issues.values().map(|issue| &issue.updated_at).max();
     let mut repository = json!({
-        "newest": { "nodes": newest.map(|at| json!({ "updatedAt": at })).into_iter().collect::<Vec<_>>() },
+        "newest": newest(data),
         "issues": {
             "nodes": nodes,
             "pageInfo": {
@@ -4130,8 +4161,34 @@ fn assert_changed_but_comments(fixture: &Fixture) -> TestResult {
 }
 
 #[test]
+fn a_pull_request_changed_during_a_full_resync_is_read_by_the_next_refresh() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests
+            .insert(7, fake_pull_request("2026-12-01T00:00:00Z"));
+        data.after_pull_requests = Some(|data| {
+            if let Some(pull_request) = data.pull_requests.get_mut(&7) {
+                pull_request.state = "CLOSED";
+                "2026-12-10T00:00:00Z".clone_into(&mut pull_request.updated_at);
+            }
+            update_issue(data, 1, "2026-12-10T00:00:01Z");
+        });
+    }
+    full_resync(&fixture)?;
+    // The page was answered before the change.
+    assert_eq!(pull_requests(&fixture)?, [(7, PullRequestState::Open)]);
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(pull_requests(&fixture)?, [(7, PullRequestState::Closed)]);
+    Ok(())
+}
+
+#[test]
 fn a_failed_read_of_a_full_resync_waits_for_the_others_and_the_first_is_reported() -> TestResult {
-    let issues = Refused::new("newest:", 500, "", "no issues");
+    let issues = Refused::new("issues(first: 100", 500, "", "no issues");
     let pulls = Refused::new("pullRequests(", 500, "", "no pull requests");
     let comments = Refused::new("/issues/comments?", 500, "", "no comments");
     // The refused reads, the error that is returned, and the REST calls and
@@ -4158,7 +4215,7 @@ fn a_failed_read_of_a_full_resync_waits_for_the_others_and_the_first_is_reported
             let mut data = fixture.server.data();
             data.refusals = refused;
             // The issues are answered last.
-            data.slow_request = Some(("newest:", Duration::from_millis(200)));
+            data.slow_request = Some(("issues(first: 100", Duration::from_millis(200)));
         }
         let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
             let mirror = fixture.mirror()?;
@@ -4188,7 +4245,7 @@ fn a_failed_read_of_a_full_resync_waits_for_the_others_and_the_first_is_reported
 
 #[test]
 fn a_rate_limit_answer_to_one_read_of_a_full_resync_stops_the_others() -> TestResult {
-    for refused in ["newest:", "pullRequests(", "/issues/comments?"] {
+    for refused in ["issues(first: 100", "pullRequests(", "/issues/comments?"] {
         let (fixture, _) = changed_before_a_full_resync()?;
         {
             let mut data = fixture.server.data();
@@ -4200,8 +4257,8 @@ fn a_rate_limit_answer_to_one_read_of_a_full_resync_stops_the_others() -> TestRe
             )];
             // The others have their answers after the refusal, and further
             // pages to read.
-            if refused != "newest:" {
-                data.slow_request = Some(("newest:", Duration::from_millis(200)));
+            if refused != "issues(first: 100" {
+                data.slow_request = Some(("issues(first: 100", Duration::from_millis(200)));
             }
             if refused != "/issues/comments?" {
                 data.slow = Some(("comments", Duration::from_millis(200)));

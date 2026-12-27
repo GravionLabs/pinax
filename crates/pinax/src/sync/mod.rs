@@ -65,7 +65,7 @@ use serde_json::Value;
 pub use account::{Api, Environment, System, Token};
 pub(crate) use account::{LOGIN, gh_token_of, variable_kind};
 pub(crate) use failure::read as last_failure;
-use github::{AllIssues, Client, Page};
+use github::{AllIssues, AllPullRequests, Client, Page};
 pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
@@ -1168,10 +1168,14 @@ fn fetch_all(
         comments,
         comments_since,
     } = read_all(client)?;
+    // The next refresh lists the pull requests with this watermark too, so it
+    // must not be newer than the start of their read. `None`, no issue yet, is
+    // the oldest.
+    let since = all.newest.min(pull_requests.newest);
     let update = Update {
         issues: all.issues,
         comments,
-        pull_requests,
+        pull_requests: pull_requests.pull_requests,
         removed: BTreeSet::new(),
         milestones: None,
         repository: all.repository,
@@ -1179,7 +1183,7 @@ fn fetch_all(
         replace_all: true,
         lists: true,
         state: SyncState {
-            since: all.newest,
+            since,
             etags,
             last_full_resync: Some(rfc3339(now)),
         },
@@ -1196,7 +1200,7 @@ fn fetch_all(
 /// What the three reads of a full resync answered.
 struct All {
     issues: AllIssues,
-    pull_requests: Vec<PullRequest>,
+    pull_requests: AllPullRequests,
     comments: Vec<Comment>,
     comments_since: Option<String>,
 }

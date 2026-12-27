@@ -417,7 +417,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         // With the file `no-contents` the token cannot read the contents of the
         // repository, and so not its default branch.
         let mut errors = Vec::new();
-        if root.join("no-contents").exists() && String::from_utf8_lossy(&body).contains("newest:") {
+        if root.join("no-contents").exists()
+            && String::from_utf8_lossy(&body).contains("defaultBranchRef")
+        {
             repository["defaultBranchRef"] = Value::Null;
             errors.push(json!({
                 "type": "FORBIDDEN",

@@ -84,6 +84,19 @@ pub(super) enum Page {
     },
 }
 
+/// The newest `updatedAt` of an issue, asked beside a page of a full resync.
+const NEWEST: &str = "newest: issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
+  nodes { updatedAt }
+}";
+
+/// The answer to [`Client::all_pull_requests`].
+pub(super) struct AllPullRequests {
+    pub(super) pull_requests: Vec<PullRequest>,
+    /// The newest `updatedAt` of an issue when the first page was answered;
+    /// `None` without one.
+    pub(super) newest: Option<String>,
+}
+
 /// The answer to [`Client::all_issues`].
 pub(super) struct AllIssues {
     pub(super) issues: Vec<Issue>,
@@ -526,9 +539,7 @@ impl<'a> Client<'a> {
                   rateLimit {{ cost }}
                   repository(owner: $owner, name: $repo) {{
                     {REPOSITORY}
-                    newest: issues(first: 1, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
-                      nodes {{ updatedAt }}
-                    }}
+                    {NEWEST}
                     issues(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
                       nodes {{ {fields} }}
                       pageInfo {{ hasNextPage endCursor }}
@@ -551,9 +562,7 @@ impl<'a> Client<'a> {
             }
             let repository = &data["repository"];
             if after.is_none() {
-                newest = repository["newest"]["nodes"][0]["updatedAt"]
-                    .as_str()
-                    .map(str::to_owned);
+                newest = newest_of(repository);
                 info = repository_info(repository);
             }
             for node in nodes(&repository["issues"])? {
@@ -676,12 +685,14 @@ impl<'a> Client<'a> {
         })
     }
 
-    /// All pull requests with the issues they close.
-    pub(super) fn all_pull_requests(&mut self) -> Result<Vec<PullRequest>> {
+    /// All pull requests with the issues they close, and the newest
+    /// `updatedAt` of an issue at the start.
+    pub(super) fn all_pull_requests(&mut self) -> Result<AllPullRequests> {
         let query = format!(
             "query($owner: String!, $repo: String!, $after: String) {{
               rateLimit {{ cost }}
               repository(owner: $owner, name: $repo) {{
+                {NEWEST}
                 pullRequests(first: 100, after: $after, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
                   nodes {{ {} }}
                   pageInfo {{ hasNextPage endCursor }}
@@ -691,6 +702,7 @@ impl<'a> Client<'a> {
             pull_request_fields()
         );
         let mut pull_requests = Vec::new();
+        let mut newest = None;
         let mut after: Option<String> = None;
         loop {
             let variables = json!({ "owner": self.owner, "repo": self.repo, "after": after });
@@ -698,13 +710,19 @@ impl<'a> Client<'a> {
             if !errors.is_empty() {
                 return Err(self.graphql_error(&errors));
             }
+            if after.is_none() {
+                newest = newest_of(&data["repository"]);
+            }
             let connection = &data["repository"]["pullRequests"];
             for node in nodes(connection)? {
                 pull_requests.push(self.pull_request(node)?);
             }
             after = next_cursor(connection);
             if after.is_none() {
-                return Ok(pull_requests);
+                return Ok(AllPullRequests {
+                    pull_requests,
+                    newest,
+                });
             }
         }
     }
@@ -949,6 +967,13 @@ fn pull_request_fields() -> String {
         );
     }
     fields
+}
+
+/// What [`NEWEST`] answered.
+fn newest_of(repository: &Value) -> Option<String> {
+    repository["newest"]["nodes"][0]["updatedAt"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn nodes(connection: &Value) -> Result<&Vec<Value>> {
