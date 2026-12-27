@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository,
-    blocked_of_owner, copy_of, current, found, found_issue, issues, milestone_of_owner,
+    blocked_of_owner, copy_of, current, found, found_issue, issues, milestone_of_owner, milestones,
     milestones_of_owner, open, prs, ready_filter, ready_of_owner, refresh, search, status_across,
     status_of,
 };
@@ -91,9 +91,14 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "milestone",
         description: "The fields and issues of a milestone, found by title, M<n> or version; \
-                      all milestones without a title; replaces \
+                      all milestones by title without one, \
+                      state is all unless named; replaces \
                       `gh api repos/{owner}/{repo}/milestones`",
-        arguments: &[("title", "string", false), ("owner", "string", false)],
+        arguments: &[
+            ("title", "string", false),
+            ("state", "string", false),
+            ("owner", "string", false),
+        ],
         schema: include_str!("../../../schema/milestone.schema.json"),
         other: Some(include_str!("../../../schema/milestones.schema.json")),
         across: None,
@@ -338,8 +343,9 @@ fn default_search_limit() -> usize {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Title {
+struct MilestoneArguments {
     title: Option<String>,
+    state: Option<ListState>,
     owner: Option<String>,
 }
 
@@ -424,7 +430,19 @@ impl Server {
                     value(&found_issue(mirror, nr, mirror.tree(nr)?)?)
                 })
             }),
-            "milestone" => arguments_of(arguments).and_then(|Title { title, owner }| {
+            "milestone" => arguments_of(arguments).and_then(|asked: MilestoneArguments| {
+                let MilestoneArguments {
+                    title,
+                    state,
+                    owner,
+                } = asked;
+                // As on the command line: it narrows the list only.
+                if title.is_some() && state.is_some() {
+                    return Err(Failure::Usage(
+                        "state narrows the list of milestones: leave out title".to_owned(),
+                    ));
+                }
+                let state = state.unwrap_or(ListState::All);
                 if let Some(owner) = owner {
                     let (owner, account) = (self.owner(&owner)?, self.account.as_deref());
                     return match title {
@@ -435,14 +453,20 @@ impl Server {
                             Interface::Mcp,
                             &title,
                         )?),
-                        None => value(&milestones_of_owner(&owner, account, None, Interface::Mcp)?),
+                        None => value(&milestones_of_owner(
+                            &owner,
+                            account,
+                            None,
+                            Interface::Mcp,
+                            state,
+                        )?),
                     };
                 }
                 self.asked(name, repo, |mirror| match title {
                     Some(title) => value(&found(mirror.milestone(&title)?, || {
                         format!("no milestone {title:?}")
                     })?),
-                    None => value(&mirror.milestones()?),
+                    None => value(&milestones(mirror, state)?),
                 })
             }),
             "refresh" => arguments_of(arguments).and_then(|Full { full }| self.refresh(repo, full)),

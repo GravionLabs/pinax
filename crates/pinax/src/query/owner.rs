@@ -215,8 +215,8 @@ pub fn milestone_across(mirrors: &[Mirror], name: &str) -> Across<Option<Milesto
     })
 }
 
-/// [`Mirror::milestones`] over `mirrors`, in their order, then by number. It
-/// refreshes none.
+/// [`Mirror::milestones`] over `mirrors`, in their order, then by title as
+/// there. It refreshes none.
 #[must_use]
 pub fn milestones_across(mirrors: &[Mirror]) -> Across<Vec<InRepo<MilestoneInfo>>> {
     gather(mirrors, |mirror| mirror.milestones().map(Some))

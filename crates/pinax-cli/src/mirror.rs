@@ -96,6 +96,9 @@ enum Verb {
     Milestone {
         /// The title, `M<n>` or the version of the milestone
         title: Option<String>,
+        /// Which milestones the list without a title holds, by their state
+        #[arg(long, value_enum, default_value_t = ListState::All, conflicts_with = "title")]
+        state: ListState,
         #[command(flatten)]
         scope: Scope,
         #[command(flatten)]
@@ -283,7 +286,8 @@ struct WrapperDirectory {
     dir: Option<OsString>,
 }
 
-/// Which issues `list` shows by their state, on the command line and over MCP.
+/// Which issues `list` and which milestones `milestone` show by their state,
+/// on the command line and over MCP.
 #[derive(Clone, Copy, Default, ValueEnum, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ListState {
@@ -291,6 +295,16 @@ pub(crate) enum ListState {
     Open,
     Closed,
     All,
+}
+
+impl ListState {
+    fn holds(self, state: State) -> bool {
+        match self {
+            Self::Open => state == State::Open,
+            Self::Closed => state == State::Closed,
+            Self::All => true,
+        }
+    }
 }
 
 impl From<ListState> for StateFilter {
@@ -883,9 +897,21 @@ fn milestone(query: &Query, title: &str) -> Result<String, Failure> {
     })
 }
 
+/// The answer of `milestone` without a title and of the MCP tool.
+pub(crate) fn milestones(
+    mirror: &Mirror,
+    state: ListState,
+) -> Result<Answer<Vec<MilestoneInfo>>, Failure> {
+    let mut answer = mirror.milestones()?;
+    answer
+        .result
+        .retain(|milestone| state.holds(milestone.state));
+    Ok(answer)
+}
+
 /// `milestone` without a title.
-fn milestones(query: &Query) -> Result<String, Failure> {
-    let answer = asked(query, "milestone", |mirror| Ok(mirror.milestones()?))?;
+fn print_list(query: &Query, state: ListState) -> Result<String, Failure> {
+    let answer = asked(query, "milestone", |mirror| milestones(mirror, state))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for milestone in &answer.result {
@@ -1181,14 +1207,18 @@ pub(crate) fn milestones_of_owner(
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
+    state: ListState,
 ) -> Result<Merged<Vec<InRepo<MilestoneInfo>>>, Failure> {
-    let (answer, _) = over(
+    let (mut answer, _) = over(
         owner,
         account,
         max_age,
         (interface, "milestone"),
         milestones_across,
     )?;
+    answer
+        .result
+        .retain(|milestone| state.holds(milestone.item.state));
     Ok(answer)
 }
 
@@ -1277,9 +1307,14 @@ fn print_blocked(owner: &Owner, query: &Query) -> Result<String, Failure> {
 }
 
 /// `milestone` over an owner, with or without a title.
-fn print_milestone(owner: &Owner, query: &Query, title: Option<&str>) -> Result<String, Failure> {
+fn print_milestone(
+    owner: &Owner,
+    query: &Query,
+    title: Option<&str>,
+    state: ListState,
+) -> Result<String, Failure> {
     let Some(title) = title else {
-        return print_milestones(owner, query);
+        return print_milestones(owner, query, state);
     };
     let answer = milestone_of_owner(
         owner,
@@ -1313,12 +1348,13 @@ fn print_milestone(owner: &Owner, query: &Query, title: Option<&str>) -> Result<
     })
 }
 
-fn print_milestones(owner: &Owner, query: &Query) -> Result<String, Failure> {
+fn print_milestones(owner: &Owner, query: &Query, state: ListState) -> Result<String, Failure> {
     let answer = milestones_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
         Interface::Cli,
+        state,
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
@@ -1492,12 +1528,13 @@ fn answer(command: Verb) -> Result<String, Failure> {
         Verb::Graph(options) => graph(options),
         Verb::Milestone {
             title,
+            state,
             scope,
             query,
         } => match (scope.owner, title) {
-            (Some(owner), title) => print_milestone(&owner, &query, title.as_deref()),
+            (Some(owner), title) => print_milestone(&owner, &query, title.as_deref(), state),
             (None, Some(title)) => milestone(&query, &title),
-            (None, None) => milestones(&query),
+            (None, None) => print_list(&query, state),
         },
         Verb::Search {
             terms,

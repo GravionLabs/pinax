@@ -63,7 +63,7 @@ A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirr
 | `show` | One issue with links, comments and the [details](#issue-details) of author, milestone, labels and assignees. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |
 | `milestone` | A milestone with its fields and issues, found by title, `M<n>` or version. |
-| `milestones` | All milestones, open and closed, by number. |
+| `milestones` | All milestones, open and closed, by title: those named `M<n>[.<m>] [Topic] [(x.y.z)]` first, their number parts read as numbers, then the other ones. |
 | `issues` | The stored issues of the repository, the most recently updated first, see [List the issues](#list-the-issues). |
 | `status` | Store path, age, last full resync, last quota cost and `project_scope_missing`, see [Project Status](/refresh#project-status). Its `rate_limited_until` is `None` until `Status::read_rate_limit_in(environment, account)` looks for [a wait](/refresh#after-a-rate-limit-answer). `last_failure_at` and `last_failure_reason` hold the time and reason of the [last failed refresh](/refresh#what-a-failed-refresh-leaves), both `None` without a record. |
 | `pull_requests`, `pull_request` | The stored pull requests, or one, see [Pull requests](#pull-requests). |
@@ -102,7 +102,7 @@ fn ready_of_owner() -> Result<(), Box<dyn std::error::Error>> {
 
 Each returns an `Across`:
 
-- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it.
+- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number, those of `milestones_across` then by title as `milestones`; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it.
 - `as_of`: that of the oldest copy in `answered`.
 - `failed`: the copies that could not be read, each a `Failed` with `repo` and `error`. The others still answer.
 - `answered`: the repositories whose answer is in `result`. With a milestone, `ready_across` leaves out the copies without it.

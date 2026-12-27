@@ -583,14 +583,17 @@ impl Mirror {
         Ok(stores.answer(milestone))
     }
 
-    /// Every milestone of the repository, open and closed, by number.
+    /// Every milestone of the repository, open and closed, by title: those
+    /// named `M<n>[.<m>] [Topic] [(x.y.z)]` first, their number parts read as
+    /// numbers, then the other ones.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read.
     pub fn milestones(&self) -> Result<Answer<Vec<MilestoneInfo>>> {
         let stores = Stores::new(self)?;
-        let milestones = stores.own.milestones.clone();
+        let mut milestones = stores.own.milestones.clone();
+        milestones.sort_by(|a, b| milestone::order(&a.title).cmp(&milestone::order(&b.title)));
         Ok(stores.answer(milestones))
     }
 }

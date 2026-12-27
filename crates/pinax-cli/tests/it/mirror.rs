@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use crate::fixture::{Fixture, TOKEN, check};
+use crate::fixture::{Fixture, TOKEN, check, unordered_milestones};
 use pinax::Mirror;
 use serde_json::{Value, json};
 
@@ -969,6 +969,9 @@ fn wrong_arguments_exit_2() -> TestResult {
         &["ready", "--repo", "../r"],
         &["ready", "--max-age", "-1"],
         &["status", "--max-age", "1"],
+        &["milestone", "M1", "--state", "open"],
+        &["milestone", "M1", "--owner", "o", "--state", "all"],
+        &["milestone", "--state", "merged"],
     ] {
         assert_eq!(fixture.pinax(args)?.status.code(), Some(2), "{args:?}");
     }
@@ -1512,6 +1515,90 @@ fn pairs(answer: &Value) -> Vec<(String, u64)> {
             ))
         })
         .collect()
+}
+
+/// The titles of the JSON list, each with its repository when it names one.
+fn listed_titles(answer: &Value) -> Vec<String> {
+    answer["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|milestone| {
+            let title = milestone["title"].as_str()?;
+            Some(match milestone["repo"].as_str() {
+                Some(repo) => format!("{repo} {title}"),
+                None => title.to_owned(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn milestone_lists_by_title_and_narrows_by_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    unordered_milestones(&fixture)?;
+
+    let all = ["M001 first", "M001.1 inserted", "M002 second", "Backlog"];
+    let open = ["M001 first", "M002 second", "Backlog"];
+    for (state, expected) in [
+        (&[][..], &all[..]),
+        (&["--state", "all"], &all),
+        (&["--state", "open"], &open),
+        (&["--state", "closed"], &["M001.1 inserted"]),
+    ] {
+        let args = [&["milestone"], state].concat();
+        let answer = fixture.json("milestones", &args)?;
+        assert_eq!(listed_titles(&answer), expected, "{state:?}");
+    }
+    assert_eq!(
+        fixture.text(&["milestone", "--state", "closed", "--repo", "o/r"])?,
+        "8  closed  M001.1 inserted  (open 0, closed 0)\n"
+    );
+    assert_eq!(
+        fixture.text(&["milestone", "--repo", "o/r"])?,
+        "9  open  M001 first  (open 3, closed 0)\n\
+         8  closed  M001.1 inserted  (open 0, closed 0)\n\
+         3  open  M002 second  (open 0, closed 0)\n\
+         1  open  Backlog  (open 0, closed 0)\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn milestone_over_an_owner_lists_by_title_and_narrows_by_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    unordered_milestones(&fixture)?;
+    for repo in ["o/r", "o/r2"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+
+    let closed = owner_json(
+        &fixture,
+        "milestones",
+        &["milestone", "--owner", "o", "--state", "closed"],
+    )?;
+    assert_eq!(
+        listed_titles(&closed),
+        ["o/r M001.1 inserted", "o/r2 M001.1 inserted"]
+    );
+    let open = owner_json(
+        &fixture,
+        "milestones",
+        &["milestone", "--owner", "o", "--state", "open"],
+    )?;
+    let expected: Vec<String> = ["o/r", "o/r2"]
+        .into_iter()
+        .flat_map(|repo| {
+            ["M001 first", "M002 second", "Backlog"].map(|title| format!("{repo} {title}"))
+        })
+        .collect();
+    assert_eq!(listed_titles(&open), expected);
+    assert_eq!(
+        fixture.text(&["milestone", "--owner", "o", "--state", "closed"])?,
+        "o/r  8  closed  M001.1 inserted  (open 0, closed 0)\n\
+         o/r2  8  closed  M001.1 inserted  (open 0, closed 0)\n"
+    );
+    Ok(())
 }
 
 #[test]
