@@ -1,11 +1,15 @@
 //! The questions over the copies of an owner, merged from the answers of each.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 
 use serde::Serialize;
 
-use super::{Answer, Blocked, Blocker, IssueSummary, Milestone, ReadyFilter, ReadyOrder};
-use crate::store::{MilestoneInfo, Mirror, Result, State};
+use super::{
+    Answer, Blocked, Blocker, IssueSummary, IssuesFilter, ListedIssue, Milestone,
+    PullRequestsFilter, ReadyFilter, ReadyOrder, SearchFilter, SearchHit,
+};
+use crate::store::{Error, MilestoneInfo, Mirror, PullRequest, Result, State};
 
 /// The answer over the copies of an owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -221,4 +225,115 @@ pub fn milestone_across(mirrors: &[Mirror], name: &str) -> Across<Option<Milesto
 pub fn milestones_across(mirrors: &[Mirror]) -> Across<Vec<InRepo<MilestoneInfo>>> {
     gather(mirrors, |mirror| mirror.milestones().map(Some))
         .map(|parts| in_repo(parts, |repo, item| InRepo { repo, item }))
+}
+
+/// [`Mirror::issues`] over `mirrors`: the most recently updated first over all
+/// of them; of two updated at the same time, the higher number first, then in
+/// the order of `mirrors`. The limit counts over all. With a milestone, a copy
+/// without it is left out, and [`Across::answered`] is empty when no copy has
+/// it. [`IssuesFilter::parent`] names an issue of one repository by its number:
+/// leave it `None`. It refreshes none.
+#[must_use]
+pub fn issues_across(
+    mirrors: &[Mirror],
+    filter: &IssuesFilter,
+) -> Across<Vec<InRepo<ListedIssue>>> {
+    let gathered = gather(mirrors, |mirror| {
+        if let Some(title) = &filter.milestone
+            && mirror.milestone(title)?.result.is_none()
+        {
+            return Ok(None);
+        }
+        mirror.issues(filter).map(Some)
+    });
+    gathered.map(|parts| {
+        newest(
+            in_repo(parts, |repo, item| InRepo { repo, item }),
+            |issue| (issue.item.updated_at.clone(), issue.item.number),
+            filter.limit,
+        )
+    })
+}
+
+/// [`Mirror::pull_requests`] over `mirrors`, ordered and limited as
+/// [`issues_across`] orders and limits issues. It refreshes none.
+#[must_use]
+pub fn pull_requests_across(
+    mirrors: &[Mirror],
+    filter: &PullRequestsFilter,
+) -> Across<Vec<InRepo<PullRequest>>> {
+    gather(mirrors, |mirror| mirror.pull_requests(filter).map(Some)).map(|parts| {
+        newest(
+            in_repo(parts, |repo, item| InRepo { repo, item }),
+            |pull_request| {
+                (
+                    pull_request.item.updated_at.clone(),
+                    pull_request.item.number,
+                )
+            },
+            filter.limit,
+        )
+    })
+}
+
+/// [`Mirror::search`] over `mirrors`. Each copy has its own index, so the ranks
+/// of two copies do not compare: each gives its best hits up to the limit, and
+/// all of them are ordered and limited as [`issues_across`] orders and limits
+/// issues. It refreshes none.
+///
+/// # Errors
+///
+/// [`Error::InvalidQuery`] for a query that is not valid FTS5 syntax. A copy
+/// that cannot be read is in [`Across::failed`] instead.
+pub fn search_across(
+    mirrors: &[Mirror],
+    query: &str,
+    filter: &SearchFilter,
+) -> Result<Across<Vec<InRepo<SearchHit>>>> {
+    let invalid = RefCell::new(None);
+    let gathered = gather(mirrors, |mirror| {
+        let Answer { as_of, result } = match mirror.search(query, filter) {
+            Err(Error::InvalidQuery(reason)) => {
+                invalid.replace(Some(reason));
+                return Ok(None);
+            }
+            answer => answer?,
+        };
+        let mut hits = Vec::with_capacity(result.len());
+        for hit in result {
+            // An issue removed by a write in between is left out.
+            if let Some(issue) = mirror.issue(hit.number)? {
+                hits.push((issue.updated_at, hit));
+            }
+        }
+        Ok(Some(Answer {
+            as_of,
+            result: hits,
+        }))
+    });
+    if let Some(reason) = invalid.into_inner() {
+        return Err(Error::InvalidQuery(reason));
+    }
+    Ok(gathered.map(|parts| {
+        let hits = in_repo(parts, |repo, (updated_at, item)| {
+            (updated_at, InRepo { repo, item })
+        });
+        newest(
+            hits,
+            |(updated_at, hit)| (updated_at.clone(), hit.item.number),
+            filter.limit,
+        )
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect()
+    }))
+}
+
+/// The items with the greatest `key`, an update time and a number, first; at
+/// most `limit`. Timestamps of one format sort as text.
+fn newest<T>(mut items: Vec<T>, key: impl Fn(&T) -> (String, u64), limit: Option<usize>) -> Vec<T> {
+    // Stable: the same time and number stay by repository.
+    items.sort_by_cached_key(|item| Reverse(key(item)));
+    items.truncate(limit.unwrap_or(usize::MAX));
+    items
 }

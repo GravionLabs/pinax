@@ -15,8 +15,8 @@ use pinax::{
     IssueSummary, IssuesFilter, ListedIssue, MilestoneAcross, MilestoneInfo, Mirror, Outcome,
     PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter,
     ReadyOrder, RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode,
-    blocked_across, milestone_across, milestones_across, query_of_words, ready_across, report,
-    wrapper,
+    blocked_across, issues_across, milestone_across, milestones_across, pull_requests_across,
+    query_of_words, ready_across, report, search_across, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ enum Verb {
         status: Option<String>,
         #[command(flatten)]
         narrow: Narrow,
+        #[command(flatten)]
+        scope: Scope,
         #[command(flatten)]
         query: Query,
     },
@@ -101,7 +103,8 @@ enum Verb {
         #[command(flatten)]
         query: Query,
     },
-    /// Issues whose title, body or comments match the words, the best first
+    /// Issues whose title, body or comments match the words, the best first;
+    /// with --owner the most recently updated first
     Search {
         /// Plain words, all of which must occur
         #[arg(required = true, value_name = "TERMS")]
@@ -111,9 +114,12 @@ enum Verb {
         fts: bool,
         #[arg(long, value_enum, default_value_t)]
         state: ListState,
-        /// At most this many, the best
+        /// At most this many, the best; with --owner the most recently updated
+        /// of the best of each repository
         #[arg(long, value_name = "N", default_value_t = 20)]
         limit: usize,
+        #[command(flatten)]
+        scope: Scope,
         #[command(flatten)]
         query: Query,
     },
@@ -124,6 +130,8 @@ enum Verb {
         /// At most this many, the most recently updated [default: all]
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        #[command(flatten)]
+        scope: Scope,
         #[command(flatten)]
         query: Query,
     },
@@ -269,7 +277,7 @@ struct Narrow {
     #[arg(long, value_name = "LOGIN")]
     assignee: Option<String>,
     /// Only the direct sub-issues of this issue
-    #[arg(long, value_name = "NR")]
+    #[arg(long, value_name = "NR", conflicts_with = "owner")]
     parent: Option<u64>,
     /// Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
     #[arg(long, value_name = "TIME", value_parser = since::parse)]
@@ -377,7 +385,7 @@ struct Query {
 #[derive(Args)]
 struct Scope {
     /// Every mirrored repository of this owner instead of one; each is
-    /// refreshed by `max-age`, and each issue carries its `repo`
+    /// refreshed by `max-age`, and each item carries its `repo`
     #[arg(
         long,
         value_name = "[HOST/]OWNER",
@@ -849,6 +857,15 @@ fn ready(query: &Query, filter: &ReadyFilter) -> Result<String, Failure> {
     render(query.target.json, &answer, || summaries(&answer.result))
 }
 
+/// `milestone` of one repository or of those of an owner.
+fn milestone_command(query: &Query, scope: Scope, title: Option<&str>) -> Result<String, Failure> {
+    match (scope.owner, title) {
+        (Some(owner), title) => print_milestone(&owner, query, title),
+        (None, Some(title)) => milestone(query, title),
+        (None, None) => milestones(query),
+    }
+}
+
 /// `milestone <title>`: its fields, then its issues.
 fn milestone(query: &Query, title: &str) -> Result<String, Failure> {
     let answer = asked(query, "milestone", |mirror| {
@@ -924,8 +941,11 @@ pub(crate) fn issues(
     Ok(mirror.issues(filter)?)
 }
 
-/// `list` with its filter.
-fn list(query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
+/// `list` with its filter, of one repository or of those of an owner.
+fn list(query: &Query, scope: Scope, filter: &IssuesFilter) -> Result<String, Failure> {
+    if let Some(owner) = scope.owner {
+        return print_list(&owner, query, filter);
+    }
     let answer = asked(query, "list", |mirror| issues(mirror, filter))?;
     render(query.target.json, &answer, || listed(&answer.result))
 }
@@ -944,27 +964,40 @@ pub(crate) fn prs(
 }
 
 /// `prs`: one line per pull request.
-fn prs_command(query: &Query, state: PrState, limit: Option<usize>) -> Result<String, Failure> {
+fn prs_command(
+    query: &Query,
+    scope: Scope,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<String, Failure> {
+    if let Some(owner) = scope.owner {
+        return print_prs(&owner, query, state, limit);
+    }
     let answer = asked(query, "prs", |mirror| prs(mirror, state, limit))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for pull_request in &answer.result {
-            let name = match pull_request.state {
-                PullRequestState::Open if pull_request.is_draft => "draft",
-                PullRequestState::Open => "open",
-                PullRequestState::Closed => "closed",
-                PullRequestState::Merged => "merged",
-            };
-            line(
-                &mut text,
-                &format!(
-                    "#{}  {name}  {}  ({})",
-                    pull_request.number, pull_request.title, pull_request.head_ref_name
-                ),
-            );
+            pull_request_line(&mut text, pull_request);
         }
         text
     })
+}
+
+/// `#n  state  title  (branch)`.
+fn pull_request_line(text: &mut String, pull_request: &PullRequest) {
+    let name = match pull_request.state {
+        PullRequestState::Open if pull_request.is_draft => "draft",
+        PullRequestState::Open => "open",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Merged => "merged",
+    };
+    line(
+        text,
+        &format!(
+            "#{}  {name}  {}  ({})",
+            pull_request.number, pull_request.title, pull_request.head_ref_name
+        ),
+    );
 }
 
 /// The answer of `search` and of the MCP tool: `terms` are plain words, or with
@@ -981,36 +1014,53 @@ pub(crate) fn search(
         state: state.into(),
         limit: Some(limit),
     };
-    let query = if fts {
-        terms.to_owned()
-    } else {
-        query_of_words(terms).ok_or_else(|| Failure::Usage("no word to search for".to_owned()))?
-    };
-    mirror.search(&query, &filter).map_err(|error| match error {
+    mirror
+        .search(&fts_query(terms, fts)?, &filter)
+        .map_err(search_failure)
+}
+
+/// The FTS5 query for `terms`; plain words without one are a usage error.
+fn fts_query(terms: &str, fts: bool) -> Result<String, Failure> {
+    if fts {
+        return Ok(terms.to_owned());
+    }
+    query_of_words(terms).ok_or_else(|| Failure::Usage("no word to search for".to_owned()))
+}
+
+fn search_failure(error: pinax::Error) -> Failure {
+    match error {
         pinax::Error::InvalidQuery(_) => Failure::Usage(error.to_string()),
         error => error.into(),
-    })
+    }
 }
 
 /// `search`: one line per issue with its snippet below.
-fn search_command(
-    query: &Query,
-    terms: &[String],
-    fts: bool,
-    state: ListState,
-    limit: usize,
-) -> Result<String, Failure> {
+fn search_command(query: &Query, scope: Scope, sought: Sought<'_>) -> Result<String, Failure> {
+    if let Some(owner) = scope.owner {
+        return print_search(&owner, query, sought);
+    }
+    let Sought {
+        terms,
+        fts,
+        state,
+        limit,
+    } = sought;
     let answer = asked(query, "search", |mirror| {
-        search(mirror, &terms.join(" "), fts, state, limit)
+        search(mirror, terms, fts, state, limit)
     })?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for hit in &answer.result {
-            summary(&mut text, hit.number, hit.state, &hit.title);
-            line(&mut text, &format!("    {}", hit.snippet));
+            hit_lines(&mut text, hit);
         }
         text
     })
+}
+
+/// The line of a hit and its snippet below.
+fn hit_lines(text: &mut String, hit: &SearchHit) {
+    summary(text, hit.number, hit.state, &hit.title);
+    line(text, &format!("    {}", hit.snippet));
 }
 
 /// `blocked`, each issue with what blocks it.
@@ -1052,14 +1102,15 @@ pub(crate) struct Merged<T> {
 
 /// Refreshes each store of `owner` by `max_age`, then asks them together. Each
 /// answer is logged as `name`, asked through `interface`. A store that fails to
-/// refresh or to answer is listed as failed. Returns also whether no
+/// refresh or to answer is listed as failed; an error of `ask` itself fails the
+/// whole query. Returns also whether no
 /// repository answered or failed.
 fn over<T>(
     owner: &Owner,
     account: Option<&str>,
     max_age: Option<u64>,
     (interface, name): (Interface, &str),
-    ask: impl FnOnce(&[Mirror]) -> Across<T>,
+    ask: impl FnOnce(&[Mirror]) -> Result<Across<T>, Failure>,
 ) -> Result<(Merged<T>, bool), Failure> {
     let mut mirrors = Mirror::all_of(&owner.host, &owner.owner)?;
     // One that was never refreshed is no copy. One that cannot be read stays,
@@ -1086,7 +1137,7 @@ fn over<T>(
             }
         }
     }
-    let answer = ask(&copies);
+    let answer = ask(&copies)?;
     for mirror in &copies {
         if answer.answered.contains(&mirror.full_name()) {
             mirror.log_query(interface, name);
@@ -1119,7 +1170,7 @@ pub(crate) fn ready_of_owner(
     filter: &ReadyFilter,
 ) -> Result<Merged<Vec<InRepo<IssueSummary>>>, Failure> {
     let (answer, silent) = over(owner, account, max_age, (interface, "ready"), |mirrors| {
-        ready_across(mirrors, filter)
+        Ok(ready_across(mirrors, filter))
     })?;
     match &filter.milestone {
         Some(title) if silent => Err(Failure::Error(format!("no milestone {title:?}"))),
@@ -1134,13 +1185,9 @@ pub(crate) fn blocked_of_owner(
     max_age: Option<u64>,
     interface: Interface,
 ) -> Result<Merged<Vec<BlockedIn>>, Failure> {
-    let (answer, _) = over(
-        owner,
-        account,
-        max_age,
-        (interface, "blocked"),
-        blocked_across,
-    )?;
+    let (answer, _) = over(owner, account, max_age, (interface, "blocked"), |mirrors| {
+        Ok(blocked_across(mirrors))
+    })?;
     Ok(answer)
 }
 
@@ -1157,7 +1204,7 @@ pub(crate) fn milestone_of_owner(
         account,
         max_age,
         (interface, "milestone"),
-        |mirrors| milestone_across(mirrors, title),
+        |mirrors| Ok(milestone_across(mirrors, title)),
     )?;
     match answer.result {
         Some(result) => Ok(Merged {
@@ -1187,9 +1234,139 @@ pub(crate) fn milestones_of_owner(
         account,
         max_age,
         (interface, "milestone"),
-        milestones_across,
+        |mirrors| Ok(milestones_across(mirrors)),
     )?;
     Ok(answer)
+}
+
+/// `list` over the repositories of an owner; a repository without the
+/// milestone is left out, and no repository with it is an error.
+pub(crate) fn issues_of_owner(
+    owner: &Owner,
+    account: Option<&str>,
+    max_age: Option<u64>,
+    interface: Interface,
+    filter: &IssuesFilter,
+) -> Result<Merged<Vec<InRepo<ListedIssue>>>, Failure> {
+    let (answer, silent) = over(owner, account, max_age, (interface, "list"), |mirrors| {
+        Ok(issues_across(mirrors, filter))
+    })?;
+    match &filter.milestone {
+        Some(title) if silent => Err(Failure::Error(format!("no milestone {title:?}"))),
+        _ => Ok(answer),
+    }
+}
+
+/// `prs` over the repositories of an owner.
+pub(crate) fn prs_of_owner(
+    owner: &Owner,
+    account: Option<&str>,
+    max_age: Option<u64>,
+    interface: Interface,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<Merged<Vec<InRepo<PullRequest>>>, Failure> {
+    let filter = PullRequestsFilter {
+        state: state.into(),
+        limit,
+    };
+    let (answer, _) = over(owner, account, max_age, (interface, "prs"), |mirrors| {
+        Ok(pull_requests_across(mirrors, &filter))
+    })?;
+    Ok(answer)
+}
+
+/// What `search` asks, of one repository or of those of an owner.
+#[derive(Clone, Copy)]
+pub(crate) struct Sought<'a> {
+    pub(crate) terms: &'a str,
+    pub(crate) fts: bool,
+    pub(crate) state: ListState,
+    pub(crate) limit: usize,
+}
+
+/// `search` over the repositories of an owner.
+pub(crate) fn search_of_owner(
+    owner: &Owner,
+    account: Option<&str>,
+    max_age: Option<u64>,
+    interface: Interface,
+    sought: Sought<'_>,
+) -> Result<Merged<Vec<InRepo<SearchHit>>>, Failure> {
+    // Before any refresh: without a word there is nothing to ask.
+    let query = fts_query(sought.terms, sought.fts)?;
+    let filter = SearchFilter {
+        state: sought.state.into(),
+        limit: Some(sought.limit),
+    };
+    let (answer, _) = over(owner, account, max_age, (interface, "search"), |mirrors| {
+        search_across(mirrors, &query, &filter).map_err(search_failure)
+    })?;
+    Ok(answer)
+}
+
+fn print_list(owner: &Owner, query: &Query, filter: &IssuesFilter) -> Result<String, Failure> {
+    let answer = issues_of_owner(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+        filter,
+    )?;
+    report_failed(&answer.failed);
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for InRepo { repo, item } in &answer.result {
+            // `repo#n`: the line of one repository starts with the `#`.
+            text.push_str(repo);
+            listed_line(&mut text, item);
+        }
+        text
+    })
+}
+
+fn print_prs(
+    owner: &Owner,
+    query: &Query,
+    state: PrState,
+    limit: Option<usize>,
+) -> Result<String, Failure> {
+    let answer = prs_of_owner(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+        state,
+        limit,
+    )?;
+    report_failed(&answer.failed);
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for InRepo { repo, item } in &answer.result {
+            text.push_str(repo);
+            pull_request_line(&mut text, item);
+        }
+        text
+    })
+}
+
+fn print_search(owner: &Owner, query: &Query, sought: Sought<'_>) -> Result<String, Failure> {
+    let answer = search_of_owner(
+        owner,
+        query.account.account.as_deref(),
+        query.max_age,
+        Interface::Cli,
+        sought,
+    )?;
+    report_failed(&answer.failed);
+    render(query.target.json, &answer, || {
+        let mut text = String::new();
+        for InRepo { repo, item } in &answer.result {
+            text.push_str(repo);
+            hit_lines(&mut text, item);
+        }
+        text
+    })
 }
 
 fn failed_names(failed: &[Failed]) -> String {
@@ -1464,10 +1641,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
             limit,
             status,
             narrow,
+            scope,
             query,
-        } => list(
-            &query,
-            &IssuesFilter {
+        } => {
+            let filter = IssuesFilter {
                 state: state.into(),
                 status,
                 labels: narrow.labels,
@@ -1476,8 +1653,9 @@ fn answer(command: Verb) -> Result<String, Failure> {
                 parent: narrow.parent,
                 updated_since: narrow.updated_since,
                 limit,
-            },
-        ),
+            };
+            list(&query, scope, &filter)
+        }
         Verb::Ready {
             options,
             scope,
@@ -1494,23 +1672,30 @@ fn answer(command: Verb) -> Result<String, Failure> {
             title,
             scope,
             query,
-        } => match (scope.owner, title) {
-            (Some(owner), title) => print_milestone(&owner, &query, title.as_deref()),
-            (None, Some(title)) => milestone(&query, &title),
-            (None, None) => milestones(&query),
-        },
+        } => milestone_command(&query, scope, title.as_deref()),
         Verb::Search {
             terms,
             fts,
             state,
             limit,
+            scope,
             query,
-        } => search_command(&query, &terms, fts, state, limit),
+        } => {
+            let terms = terms.join(" ");
+            let sought = Sought {
+                terms: &terms,
+                fts,
+                state,
+                limit,
+            };
+            search_command(&query, scope, sought)
+        }
         Verb::Prs {
             state,
             limit,
+            scope,
             query,
-        } => prs_command(&query, state, limit),
+        } => prs_command(&query, scope, state, limit),
         Verb::Refresh {
             full,
             day,
@@ -1757,14 +1942,19 @@ fn closing(pull_requests: &[pinax::ClosingPullRequest]) -> String {
 fn listed(issues: &[ListedIssue]) -> String {
     let mut text = String::new();
     for issue in issues {
-        let mut title = issue.title.clone();
-        if !issue.project_items.is_empty() {
-            // Writing to a String cannot fail.
-            let _ = write!(title, "  ({})", statuses(&issue.project_items));
-        }
-        summary(&mut text, issue.number, issue.state, &title);
+        listed_line(&mut text, issue);
     }
     text
+}
+
+/// The line of one issue of `list`.
+fn listed_line(text: &mut String, issue: &ListedIssue) {
+    let mut title = issue.title.clone();
+    if !issue.project_items.is_empty() {
+        // Writing to a String cannot fail.
+        let _ = write!(title, "  ({})", statuses(&issue.project_items));
+    }
+    summary(text, issue.number, issue.state, &title);
 }
 
 /// `owner/17: Todo, owner/18: -`, `-` for an item without a Status.

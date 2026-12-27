@@ -70,6 +70,7 @@ pinax list --state all --limit 20
 | `--assignee <login>` | Only issues assigned to this login, in any case. |
 | `--parent <nr>` | Only the direct sub-issues of issue `<nr>` of this repository; an unknown number exits 1. |
 | `--updated-since <time>` | Only issues last updated at that time or later: `<n>m`, `<n>h` or `<n>d` before now, a date `YYYY-MM-DD` (UTC) or an RFC 3339 time; anything else exits 2. |
+| `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
 - The filters combine: an issue has to meet all of them, and `--limit` counts those that are left. A filter without a match gives an empty list and exit 0.
 - In JSON each issue has its fields without body and comments: title, level, author, state, state reason, milestone, labels, assignees, timestamps, parent, sub-issues with their total and the number completed, and every blocker with its state (`null`: unknown).
@@ -182,8 +183,10 @@ pinax search --fts '"release PR" NOT draft' --state all
 | --- | --- |
 | `--fts` | Read the terms as [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax) instead of plain words. |
 | `--state open\|closed\|all` | Which issues by their state (default: `open`). |
-| `--limit <n>` | At most this many, the best matches (default: 20). |
+| `--limit <n>` | At most this many, the best matches (default: 20); with `--owner`, see below. |
+| `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
+- With `--owner` the hits of all repositories are ordered by update time, the most recently updated first, not by rank: each repository has its own index, so the ranks of two do not compare. Each gives its best matches up to `--limit`, and of all of them the most recently updated `--limit` are listed.
 - Each issue has its number, title, state, labels and a snippet of the match with the matched words between `**`.
 - The terms are plain words, split at white space. Each one is searched as it stands, and all must occur in an issue: `gh-wrapper` finds the words `gh` and `wrapper` next to each other. `OR`, `NOT`, `AND`, `NEAR`, quotes, `*`, `:` and brackets have no special meaning. Case and diacritics are ignored.
 - A term without a letter or digit is left out. When none is left, the command exits 2 with `no word to search for`.
@@ -202,20 +205,23 @@ pinax prs --state merged --limit 10
 | --- | --- |
 | `--state open\|closed\|merged\|all` | Which pull requests by their state (default: `open`); `closed` includes the merged ones, as `gh pr list --state closed`. |
 | `--limit <n>` | At most this many, the most recently updated (default: all). |
+| `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
 In JSON each pull request has its number, node id, title, state (`open`, `closed` without a merge, or `merged`), draft flag, head and base branch, author, review decision (`null`: none required), URL, timestamps, labels and the issues it closes. Comments, reviews and checks are not mirrored.
 
 ### Across repositories
 
-`ready`, `blocked` and `milestone` take `--owner <[host/]owner>` instead of `--repo` (together they exit 2) and answer over every mirrored repository of the owner, found by its `store.db` below the state directory.
+`list`, `ready`, `blocked`, `milestone`, `search` and `prs` take `--owner <[host/]owner>` instead of `--repo` (together they exit 2) and answer over every mirrored repository of the owner, found by its `store.db` below the state directory.
 
 - A repository without a [copy](#copies) is not part of it, also not in `failed`, and none at all exits 1.
-- Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
+- Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each item carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
+- `list`, `search` and `prs` are ordered by update time over all repositories, the most recently updated first (of two updated at the same time, the higher number first), and `--limit` counts over all.
+- The filters of `list` work with `--owner`, except `--parent`: a number names an issue of one repository, so the two together exit 2. `--milestone` is found in each repository; one without it is left out, and none with it exits 1.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
 - A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.
 - `as_of` is that of the oldest copy. Without `--owner` the output has neither `repo` nor `failed`.
-- Branches and the other queries do not take `--owner`. [`status --owner`](#refresh-and-status) lists the copies without refreshing them.
+- `show`, `tree` and `graph` do not take `--owner`. [`status --owner`](#refresh-and-status) lists the copies without refreshing them.
 
 ### Links to other repositories
 
@@ -330,6 +336,8 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
 | `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "hours"}` |
+
+With `--owner`, `list`, `ready`, `blocked`, `milestone`, `search` and `prs` add `repo` to each item and `failed` to the object, see [Across repositories](#across-repositories).
 
 `as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). The queries add `"stale": true` when GitHub [could not be reached](/refresh#when-github-cannot-be-reached) and the answer is from the copy; the field is left out otherwise. For example:
 

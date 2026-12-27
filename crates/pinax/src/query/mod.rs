@@ -24,8 +24,8 @@ use serde::Serialize;
 
 pub use graph::{Graph, GraphEdge, GraphFilter, GraphNode};
 pub use owner::{
-    Across, BlockedIn, Failed, InRepo, MilestoneAcross, blocked_across, milestone_across,
-    milestones_across, ready_across,
+    Across, BlockedIn, Failed, InRepo, MilestoneAcross, blocked_across, issues_across,
+    milestone_across, milestones_across, pull_requests_across, ready_across, search_across,
 };
 pub use pull_request::{ClosingPullRequest, PullRequestStateFilter, PullRequestsFilter};
 
