@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, blocked_across,
-    copy_of, current, found, issues, milestone_across, milestones_across, open, prs, ready_across,
-    ready_filter, refresh, search, status_across, status_of,
+    copy_of, current, found, found_issue, issues, milestone_across, milestones_across, open, prs,
+    ready_across, ready_filter, refresh, search, status_across, status_of,
 };
 use crate::since;
 
@@ -415,12 +415,12 @@ impl Server {
             }),
             "show" => arguments_of(arguments).and_then(|Number { nr }| {
                 self.asked(name, repo, |mirror| {
-                    value(&found(mirror.show(nr)?, || format!("no issue #{nr}"))?)
+                    value(&found_issue(mirror, nr, mirror.show(nr)?)?)
                 })
             }),
             "tree" => arguments_of(arguments).and_then(|Number { nr }| {
                 self.asked(name, repo, |mirror| {
-                    value(&found(mirror.tree(nr)?, || format!("no issue #{nr}"))?)
+                    value(&found_issue(mirror, nr, mirror.tree(nr)?)?)
                 })
             }),
             "milestone" => arguments_of(arguments).and_then(|Title { title, owner }| {
