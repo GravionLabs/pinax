@@ -135,7 +135,7 @@ fn first_refresh(repo: &str, account: Option<&str>) -> Result<pinax::Refresh, Fa
 }
 
 /// One line on standard output. A reader that went away does not stop the rest.
-fn say(content: &str) {
+pub(crate) fn say(content: &str) {
     let mut text = String::new();
     line(&mut text, content);
     let _ = std::io::stdout().write_all(text.as_bytes());

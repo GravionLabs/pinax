@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/refresh-owner.schema.json",
+  "title": "pinax refresh --owner --json",
+  "description": "What the refresh of each copy of an owner did, and the copies it failed for.",
+  "type": "object",
+  "required": ["owner", "refreshed", "failed"],
+  "additionalProperties": false,
+  "properties": {
+    "owner": {
+      "description": "host/owner",
+      "type": "string"
+    },
+    "refreshed": {
+      "description": "By repository name.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "outcome", "rest_calls", "graphql_points"],
+        "additionalProperties": false,
+        "properties": {
+          "repo": { "type": "string" },
+          "outcome": { "enum": ["skipped", "incremental", "full"] },
+          "rest_calls": { "type": "integer", "minimum": 0 },
+          "graphql_points": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "failed": {
+      "description": "By repository name.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "error"],
+        "additionalProperties": false,
+        "properties": {
+          "repo": { "type": "string" },
+          "error": { "type": "string" }
+        }
+      }
+    }
+  }
+}

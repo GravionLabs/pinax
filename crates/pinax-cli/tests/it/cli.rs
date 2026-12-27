@@ -151,6 +151,17 @@ fn each_shell_gets_a_script_with_the_commands_and_options() -> Result<(), Box<dy
         for name in ["ready", "report", option] {
             assert!(script.contains(name), "{shell}: {name}");
         }
+        // The `--owner` of `refresh`, not only that of `status` and the
+        // queries: bash has no descriptions, the others do.
+        let of_refresh = if shell == "bash" {
+            script
+                .lines()
+                .any(|line| line.contains("--missing") && line.contains("--owner"))
+        } else {
+            let text = "Every copy of this owner instead of one";
+            script.contains(&format!("{text}'")) || script.contains(&format!("{text}]"))
+        };
+        assert!(of_refresh, "{shell}: refresh --owner");
     }
     Ok(())
 }

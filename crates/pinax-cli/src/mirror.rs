@@ -138,6 +138,14 @@ enum Verb {
         /// With --missing: the day of the calls in UTC [default: today]
         #[arg(long, value_name = "YYYY-MM-DD")]
         day: Option<String>,
+        /// Every copy of this owner instead of one
+        #[arg(
+            long,
+            value_name = "[HOST/]OWNER",
+            value_parser = Owner::parse,
+            conflicts_with_all = ["repo", "missing", "full"]
+        )]
+        owner: Option<Owner>,
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
@@ -398,8 +406,8 @@ fn valid_name(part: &str) -> bool {
 /// The owner whose repositories a query reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
-    host: String,
-    owner: String,
+    pub(crate) host: String,
+    pub(crate) owner: String,
 }
 
 impl Owner {
@@ -617,6 +625,14 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             account,
             ..
         } => crate::missing::run(day.as_deref(), target.json, account.account.as_deref()),
+        // `--day` falls through to its usage error.
+        Verb::Refresh {
+            owner: Some(owner),
+            day: None,
+            target,
+            account,
+            ..
+        } => crate::refresh_owner::run(&owner, target.json, account.account.as_deref()),
         command => answer(command).map(|text| crate::print(Ok(text))),
     };
     match done {
@@ -1552,7 +1568,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
     }
 }
 
-/// `refresh` of one repository; `--missing` runs apart, see [`run`].
+/// `refresh` of one repository; `--missing` and `--owner` run apart, see [`run`].
 fn refresh_command(
     full: bool,
     day: Option<&str>,
