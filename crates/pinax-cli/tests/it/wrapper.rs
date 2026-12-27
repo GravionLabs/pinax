@@ -2851,6 +2851,7 @@ mod live_pull {
             "closed_at": null,
             "merged_at": null,
             "merged": false,
+            "merge_commit_sha": "test-merge",
             "mergeable": true,
             "head": { "ref": "feat/10-x", "sha": head, "label": "O:feat/10-x" },
             "base": { "ref": "main", "sha": "b0", "label": "O:main" },
@@ -2905,6 +2906,72 @@ mod live_pull {
             let output = sandbox.gh(&states, &[("GH_REPO", "o/r")])?;
             assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_merge_commit_is_that_of_a_merged_pull_request_alone() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let at = json!("2026-12-06T00:00:00Z");
+        let closed = [("state", json!("closed")), ("closed_at", at.clone())];
+        let merged = [
+            &closed[..],
+            &[("merged_at", at), ("merge_commit_sha", json!("m1"))],
+        ]
+        .concat();
+        let alone = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let fields = "state,mergedAt,mergeCommit";
+        let among = ["pr", "view", "10", "--json", fields, "-R", "o/r"];
+        for (etag, changes, only, others) in [
+            (
+                "W/\"open\"",
+                &[][..],
+                r#"{"mergeCommit":null}"#,
+                r#"{"mergeCommit":null,"mergedAt":null,"state":"OPEN"}"#,
+            ),
+            (
+                "W/\"closed\"",
+                &closed[..],
+                r#"{"mergeCommit":null}"#,
+                r#"{"mergeCommit":null,"mergedAt":null,"state":"CLOSED"}"#,
+            ),
+            (
+                "W/\"merged\"",
+                &merged[..],
+                r#"{"mergeCommit":{"oid":"m1"}}"#,
+                r#"{"mergeCommit":{"oid":"m1"},"mergedAt":"2026-12-06T00:00:00Z","state":"MERGED"}"#,
+            ),
+        ] {
+            sandbox.upstream(ROUTE, etag, &with(changes));
+            for (args, expected, outcome) in [
+                (alone, only, "miss"),
+                (alone, only, "hit"),
+                (among, others, "hit"),
+            ] {
+                let output = sandbox.gh(&args, &[])?;
+                assert_eq!(printed(&output), ok(&format!("{expected}\n")), "{etag}");
+                assert_eq!(sandbox.outcome(), outcome, "{etag}");
+            }
+        }
+        // `gh pr view` itself never ran.
+        assert!(sandbox.calls().iter().all(|args| args[0] != "pr"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_pull_request_without_its_merge_commit_runs_gh() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let merged = with(&[
+            ("state", json!("closed")),
+            ("merged_at", json!("2026-12-06T00:00:00Z")),
+            ("merge_commit_sha", Value::Null),
+        ]);
+        sandbox.upstream(ROUTE, "W/\"1\"", &merged);
+        let args = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let output = sandbox.gh(&args, &[])?;
+        assert_eq!(printed(&output), ok("write ok\n"));
+        assert_eq!(sandbox.calls().pop().unwrap_or_default(), args);
+        assert_eq!(sandbox.outcome(), "pass");
         Ok(())
     }
 
@@ -2967,6 +3034,11 @@ mod live_pull {
         let args = [&VIEW[..], &["--jq", ".headRefOid"]].concat();
         let output = sandbox.gh(&args, &[("PATH", path)])?;
         assert_eq!(printed(&output), ok("c1\n"));
+        // As `gh` does, nothing but the line break for the `null`.
+        let args = ["pr", "view", "10", "--json", "mergeCommit", "-R", "o/r"];
+        let args = [&args[..], &["--jq", ".mergeCommit.oid"]].concat();
+        let output = sandbox.gh(&args, &[("PATH", path)])?;
+        assert_eq!(printed(&output), ok("\n"));
         Ok(())
     }
 
