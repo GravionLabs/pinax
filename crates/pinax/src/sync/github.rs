@@ -1197,3 +1197,21 @@ fn read_json(url: &str, status: u16, response: ureq::http::Response<ureq::Body>)
     }
     json.map_err(|error| Error::Response(format!("{url} did not return JSON: {error}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No test can bound from above how long a connection took on a loaded
+    /// machine, so the limit itself is checked.
+    #[test]
+    fn a_connection_has_5_s_to_be_established() {
+        let api = Api::for_host("github.com");
+        let client = Client::new(api, Token::new("secret-token"), "o", "r", false);
+
+        let timeouts = client.agent.config().timeouts();
+
+        assert_eq!(timeouts.connect, Some(Duration::from_secs(5)));
+        assert_eq!(timeouts.resolve, Some(Duration::from_secs(5)));
+    }
+}
