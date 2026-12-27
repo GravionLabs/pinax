@@ -52,6 +52,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
         pull_requests: Vec::new(),
         blockers: BTreeMap::new(),
         replace_all: true,
+        removed: std::collections::BTreeSet::new(),
         lists: true,
         state: SyncState::default(),
         refresh: RefreshState {
@@ -294,6 +295,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
             (reference("poimen", 2), read(State::Closed, 5)),
         ]),
         replace_all: false,
+        removed: std::collections::BTreeSet::new(),
         lists: true,
         state: SyncState::default(),
         refresh: RefreshState {
@@ -726,6 +728,7 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
         ],
         blockers: BTreeMap::new(),
         replace_all: false,
+        removed: std::collections::BTreeSet::new(),
         lists: true,
         state: SyncState::default(),
         refresh: RefreshState {
