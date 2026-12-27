@@ -75,6 +75,10 @@ impl State {
             .join(format!("{day}.tsv"))
     }
 
+    fn errors(&self) -> PathBuf {
+        self.0.join("gh-calls").join("errors.log")
+    }
+
     fn report(&self, args: &[&str]) -> std::io::Result<Output> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pinax"));
         isolate(&mut command, &self.0)
@@ -1044,6 +1048,92 @@ fn removes_log_files_older_than_14_days_and_keeps_the_others() -> TestResult {
         assert_eq!(state.refreshes(&day).exists(), kept, "refreshes {ago}");
         assert_eq!(state.queries(&day).exists(), kept, "queries {ago}");
     }
+    Ok(())
+}
+
+#[test]
+fn writes_not_marked_stale_are_counted_by_repository_and_reason() -> TestResult {
+    let state = State::new("not-marked")?;
+    fs::write(state.calls(DAY), call_log())?;
+    let old = "github.com/o/r: the store has schema version 10; update pinax";
+    let errors: String = [
+        (DAY, "github.com/o/s: database is locked"),
+        (DAY, old),
+        (DAY, "no repository for a gh call"),
+        (DAY, old),
+        ("2026-12-18", old),
+    ]
+    .map(|(day, message)| format!("{day}T23:59:59Z\tnot marked stale: {message}\n"))
+    .concat();
+    fs::write(state.errors(), errors + "a broken line\n")?;
+
+    let text = state.text(DAY)?;
+    assert!(
+        text.contains(
+            "\nnot marked stale: 4 writes
+     2  github.com/o/r: the store has schema version 10; update pinax
+     1  no repository for a gh call
+     1  github.com/o/s: database is locked
+
+07:00 UTC"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("not marked stale").count(), 1, "{text}");
+    Ok(())
+}
+
+#[test]
+fn json_has_the_writes_not_marked_stale() -> TestResult {
+    let state = State::new("not-marked-json")?;
+    let time = format!("{DAY}T07:00:00Z");
+    fs::write(
+        state.errors(),
+        format!(
+            "{time}\tnot marked stale: github.com/o/r: locked\n\
+             {time}\tnot marked stale: no repository for a gh call\n\
+             {time}\tnot marked stale: github.com/o/r: locked\n"
+        ),
+    )?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+
+    let report = state.json(DAY)?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(
+        report["not_marked"],
+        json!({"writes": 3, "groups": [
+            {"repo": "github.com/o/r", "reason": "locked", "writes": 2},
+            {"repo": null, "reason": "no repository for a gh call", "writes": 1}
+        ]})
+    );
+    // The day has no call, and another day has no write.
+    assert!(
+        state
+            .text(DAY)?
+            .contains("no calls logged\nnot marked stale: 3 writes\n")
+    );
+    let report = state.json("2026-12-18")?;
+    validate(&report, &schema, &schema, "$")?;
+    assert_eq!(report["not_marked"], json!({"writes": 0, "groups": []}));
+    Ok(())
+}
+
+#[test]
+fn removes_lines_of_errors_log_older_than_14_days_and_keeps_the_others() -> TestResult {
+    let state = State::new("prune-errors")?;
+    let line = |ago| -> Result<String, Box<dyn Error>> {
+        let day = day_before_today(ago)?;
+        Ok(format!("{day}T23:59:59Z\tnot marked stale: x{ago}\n"))
+    };
+    let (old, older) = (line(15)?, line(20)?);
+    let kept = [line(13)?, "without a time\n".to_owned(), line(0)?].concat();
+    fs::write(state.errors(), format!("{older}{old}{kept}"))?;
+
+    state.text(&day_before_today(0)?)?;
+    assert_eq!(fs::read_to_string(state.errors())?, kept);
+    // Nothing old any more: the file stays as it is.
+    state.text(&day_before_today(0)?)?;
+    assert_eq!(fs::read_to_string(state.errors())?, kept);
     Ok(())
 }
 

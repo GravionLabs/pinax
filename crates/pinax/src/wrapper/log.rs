@@ -5,20 +5,25 @@
 //! not answer and a `gh api` GET the `ETag` cache did not answer have an 11th
 //! column, the reason.
 //!
+//! `errors.log` beside them is one file for all days: one line per write that
+//! could not be marked stale, its time first. [`prune`] removes its old lines.
+//!
 //! It holds no token, header or field value: only the command words, the API
 //! route, the operation name of a GraphQL query and the kind of token. A log that cannot be written is skipped.
 
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::state_home;
+use crate::report::is_time;
 use crate::sync::{LOGIN, rfc3339, variable_kind};
 
 const RETENTION: Duration = Duration::from_hours(14 * 24);
+const ERRORS: &str = "errors.log";
 /// The most bytes of a query file that are read for its name.
 const QUERY_LIMIT: u64 = 1 << 20;
 
@@ -86,14 +91,78 @@ pub(super) fn append(line: &str, cache: &str, reason: Option<&str>) {
     }
 }
 
-/// Removes the daily files of the call log older than 14 days.
+/// Appends `<time>\t<message>` to `errors.log`, on one line. Like the call log,
+/// a file that cannot be written is skipped.
+pub(super) fn append_error(message: &str) {
+    let Some(directory) = directory() else { return };
+    let _ = fs::create_dir_all(&directory);
+    // Not append only: Windows locks no such file.
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(directory.join(ERRORS));
+    if let Ok(mut file) = file {
+        let message = message.replace(['\n', '\r'], " ");
+        let line = format!("{}\t{message}\n", rfc3339(SystemTime::now()));
+        // Not while the old lines are removed. A lock that fails loses nothing.
+        let _ = file.lock();
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// `errors.log` of `directory`, empty when there is none.
+pub(super) fn read_errors(directory: &Path) -> io::Result<String> {
+    let mut file = match fs::File::open(directory.join(ERRORS)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    // Not in the middle of a pruning.
+    let _ = file.lock_shared();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Removes the lines of `errors.log` whose time is before `cutoff`; a line
+/// without a time stays. In place under the lock, so that a line appended at the
+/// same time is not lost with a replaced file.
+fn prune_errors(path: &Path, cutoff: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.lock()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let old = |line: &[u8]| {
+        line.split(|&byte| byte == b'\t')
+            .next()
+            .and_then(|time| std::str::from_utf8(time).ok())
+            .is_some_and(|time| is_time(time) && time < cutoff)
+    };
+    let kept: Vec<u8> = bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| !old(line))
+        .flatten()
+        .copied()
+        .collect();
+    if kept.len() == bytes.len() {
+        return Ok(());
+    }
+    file.rewind()?;
+    file.write_all(&kept)?;
+    file.set_len(kept.len() as u64)
+}
+
+/// Removes the daily files of the call log older than 14 days, and the lines of
+/// that age of `errors.log`.
 pub(super) fn prune(now: SystemTime) {
     if let Some(directory) = directory() {
         prune_in(&directory, now);
     }
 }
 
-/// Removes the daily files older than 14 days in `directory`.
+/// Removes the daily files older than 14 days in `directory`, and the lines of
+/// that age of its `errors.log`, if it has one.
 pub(super) fn prune_in(directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -101,6 +170,7 @@ pub(super) fn prune_in(directory: &Path, now: SystemTime) {
     let Some(cutoff) = now.checked_sub(RETENTION).map(rfc3339) else {
         return;
     };
+    let _ = prune_errors(&directory.join(ERRORS), &cutoff);
     for entry in entries.flatten() {
         let name = entry.file_name();
         let day = name.to_str().and_then(|name| name.strip_suffix(".tsv"));
