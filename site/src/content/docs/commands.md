@@ -215,7 +215,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 `ready`, `blocked` and `milestone` take `--owner <[host/]owner>` instead of `--repo` (together they exit 2) and answer over every mirrored repository of the owner, found by its `store.db` below the state directory.
 
 - A repository without a [copy](#copies) is not part of it, also not in `failed`, and none at all exits 1.
-- Each is refreshed by `max-age` as for one repository, which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
+- Each is refreshed by `max-age` as for one repository, up to 4 at the same time (so up to 16 requests at once, see [What a refresh reads](/refresh#what-a-refresh-reads)), which can spend the quota of all of them, and the answers are merged: each issue carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
 - A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.
