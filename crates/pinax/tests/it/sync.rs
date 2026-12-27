@@ -4056,6 +4056,156 @@ fn a_rate_limit_answer_to_one_of_the_parallel_blockers_starts_the_wait() -> Test
     Ok(())
 }
 
+/// The first request of each of the three lists of a full resync: the query for
+/// the issues, the one for the pull requests and the comments.
+fn is_full_read(method: &str, path: &str) -> bool {
+    method == "POST" || path.contains("/issues/comments?")
+}
+
+/// A synced repository with [`change_everything`], in which the issues and the
+/// comments have two pages or more, and the first requests of the three lists of
+/// a full resync are held until all three have arrived.
+fn changed_before_a_full_resync() -> Result<(Fixture, Arc<Meeting>), Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::synced()?;
+    let meeting = Meeting::new(3, is_full_read);
+    {
+        let mut data = fixture.server.data();
+        change_everything(&mut data);
+        data.comments.insert(2, fake_comment(2, 5));
+        data.comments_per_page = 1;
+        data.meeting = Some(Arc::clone(&meeting));
+    }
+    Ok((fixture, meeting))
+}
+
+fn full_resync(fixture: &Fixture) -> Result<Refresh, Box<dyn Error + Send + Sync>> {
+    let full = RefreshOptions {
+        full: true,
+        force: true,
+        ..RefreshOptions::default()
+    };
+    Ok(fixture.mirror()?.refresh_in(&fixture.environment, &full)?)
+}
+
+#[test]
+fn a_full_resync_reads_its_three_lists_at_the_same_time() -> TestResult {
+    let (fixture, meeting) = changed_before_a_full_resync()?;
+
+    let refresh = full_resync(&fixture)?;
+
+    assert_eq!(refresh.outcome, Outcome::Full);
+    // No list has two pages under way.
+    assert_eq!(meeting.most(), 3);
+    // The events, two pages of comments and the milestones; three pages of
+    // issues, their three further pages of labels and the pull requests.
+    assert_eq!(refresh.cost.rest_calls, 4);
+    assert_eq!(refresh.cost.graphql_points, 7);
+    assert_changed_but_comments(&fixture)?;
+    assert_eq!(bodies(&fixture, 1)?, ["comment 4"]);
+    assert_eq!(bodies(&fixture, 2)?, ["comment 5"]);
+    Ok(())
+}
+
+/// The issues and milestones of [`change_everything`] are in the copy.
+fn assert_changed_but_comments(fixture: &Fixture) -> TestResult {
+    let mirror = fixture.mirror()?;
+    assert_eq!(mirror.issue(1)?.ok_or("no issue 1")?.body, "edited");
+    let parent = mirror.issue(2)?.ok_or("no issue 2")?;
+    assert_eq!(parent.sub_issues, [reference("r", 1)]);
+    assert_eq!(milestones(fixture)?, [(1, "M001".to_owned(), State::Open)]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_read_of_a_full_resync_waits_for_the_others_and_the_first_is_reported() -> TestResult {
+    let issues = Refused::new("newest:", 500, "", "no issues");
+    let pulls = Refused::new("pullRequests(", 500, "", "no pull requests");
+    let comments = Refused::new("/issues/comments?", 500, "", "no comments");
+    // The refused reads, the error that is returned, and the REST calls and
+    // GraphQL points of all of them: those that do not fail read all pages.
+    for (refused, message, calls, points) in [
+        (
+            vec![comments.clone(), pulls.clone(), issues.clone()],
+            "no issues",
+            2,
+            0,
+        ),
+        (
+            vec![comments.clone(), pulls.clone()],
+            "no pull requests",
+            2,
+            6,
+        ),
+        (vec![issues], "no issues", 3, 1),
+        (vec![pulls], "no pull requests", 3, 6),
+        (vec![comments], "no comments", 2, 7),
+    ] {
+        let (fixture, _) = changed_before_a_full_resync()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refused;
+            // The issues are answered last.
+            data.slow_request = Some(("newest:", Duration::from_millis(200)));
+        }
+        let copy = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let mirror = fixture.mirror()?;
+            Ok((
+                mirror.sync_state()?,
+                mirror.issue(1)?,
+                mirror.issue(2)?,
+                bodies(&fixture, 1)?,
+                pull_requests(&fixture)?,
+            ))
+        };
+        let before = copy()?;
+
+        let Err(error) = full_resync(&fixture) else {
+            return Err("the refresh did not fail".into());
+        };
+
+        assert!(error.to_string().ends_with(message), "{error}");
+        assert_eq!(copy()?, before, "{message}");
+        let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
+        let last = log.lines().last().ok_or("an empty log")?;
+        let columns: Vec<_> = last.split('\t').skip(2).take(2).collect();
+        assert_eq!(columns, [calls.to_string(), points.to_string()], "{log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_answer_to_one_read_of_a_full_resync_stops_the_others() -> TestResult {
+    for refused in ["newest:", "pullRequests(", "/issues/comments?"] {
+        let (fixture, _) = changed_before_a_full_resync()?;
+        {
+            let mut data = fixture.server.data();
+            data.refusals = vec![Refused::new(
+                refused,
+                429,
+                "retry-after: 600\r\n",
+                "slow down",
+            )];
+            // The others have their answers after the refusal, and further
+            // pages to read.
+            if refused != "newest:" {
+                data.slow_request = Some(("newest:", Duration::from_millis(200)));
+            }
+            if refused != "/issues/comments?" {
+                data.slow = Some(("comments", Duration::from_millis(200)));
+            }
+        }
+        fixture.server.take_requests();
+
+        assert!(full_resync(&fixture).is_err(), "{refused}");
+
+        // The events and the first page of each of the three.
+        assert_eq!(fixture.server.take_requests().len(), 4, "{refused}");
+        assert!(full_resync(&fixture).is_err(), "{refused}");
+        assert_eq!(fixture.server.take_requests().len(), 0, "{refused}");
+    }
+    Ok(())
+}
+
 fn fake_milestone(number: u64, title: &str) -> Value {
     json!({
         "number": number,

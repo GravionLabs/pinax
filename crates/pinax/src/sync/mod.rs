@@ -13,10 +13,11 @@
 //! While less than a fifth of the quota is left, that daily read waits, for
 //! 72 hours after the last one at most, and the refresh is incremental.
 //!
-//! The four lists of an incremental refresh are asked at the same time, then
-//! the changed issues and the changed pull requests, and the blockers in other
-//! repositories up to [`BLOCKER_READS`] at once, all in threads that end before
-//! the refresh does.
+//! A full resync reads the issues, the pull requests and the comments at the
+//! same time, after the events. The four lists of an incremental refresh are
+//! asked at the same time, then the changed issues and the changed pull
+//! requests. The blockers in other repositories are asked for up to
+//! [`BLOCKER_READS`] at once. All these threads end before the refresh does.
 //!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.
@@ -60,7 +61,7 @@ use serde_json::Value;
 pub use account::{Api, Environment, System, Token};
 pub(crate) use account::{LOGIN, gh_token_of, variable_kind};
 pub(crate) use failure::read as last_failure;
-use github::{Client, Page};
+use github::{AllIssues, Client, Page};
 pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
@@ -1096,9 +1097,7 @@ fn fetch_all(
     marks: Stale,
     now: SystemTime,
 ) -> Result<(Outcome, Update)> {
-    let all = client.all_issues()?;
-    let pull_requests = client.all_pull_requests()?;
-    let (comments, comments_since) = all_comments(client)?;
+    let (all, pull_requests, (comments, comments_since)) = read_all(client)?;
     let update = Update {
         issues: all.issues,
         comments,
@@ -1121,6 +1120,27 @@ fn fetch_all(
         stale: marks,
     };
     Ok((Outcome::Full, update))
+}
+
+/// Reads all issues, pull requests and comments at the same time. When some
+/// fail, all are waited for and the first error in this order is returned;
+/// `client` has the cost of all.
+fn read_all(
+    client: &mut Client<'_>,
+) -> Result<(AllIssues, Vec<PullRequest>, (Vec<Comment>, Option<String>))> {
+    let mut pulls = client.sibling();
+    let mut others = client.sibling();
+    // The issues are read with `client` itself: it keeps what their queries
+    // learn about the scope for the Projects.
+    let (issues, pull_requests, comments) = thread::scope(|scope| {
+        let pull_requests = scope.spawn(|| pulls.all_pull_requests());
+        let comments = scope.spawn(|| all_comments(&mut others));
+        (client.all_issues(), joined(pull_requests), joined(comments))
+    });
+    // The cost of all counts, also when one of them failed.
+    client.join(&pulls);
+    client.join(&others);
+    Ok((issues?, pull_requests?, comments?))
 }
 
 /// Reads the events newer than `last_id`; for a full resync only the first
