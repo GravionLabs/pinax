@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Homebrew, release archives, a build from source and what pinax needs to run.
+description: Homebrew, release archives, cargo binstall, a build from source and what pinax needs to run.
 ---
 
 pinax runs on Linux, macOS and Windows.
@@ -29,9 +29,19 @@ Download the archive for your system from the [latest release](https://github.co
 
 Each archive has a `.sha256` file to check the download.
 
+## cargo binstall
+
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads the release archive for your system instead of building:
+
+```sh
+cargo binstall --git https://github.com/GravionLabs/pinax pinax-cli
+```
+
+Keep `--git`: pinax is not published on crates.io. The systems are those of the table above.
+
 ## From source
 
-With a Rust toolchain:
+With a Rust toolchain of version 1.100.1 or newer:
 
 ```sh
 cargo install --git https://github.com/GravionLabs/pinax --locked pinax-cli

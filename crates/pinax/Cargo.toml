@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://gravionlabs.github.io/pinax/library"
+keywords.workspace = true
+categories = ["development-tools", "caching"]
 
 [dependencies]
 ring.workspace = true

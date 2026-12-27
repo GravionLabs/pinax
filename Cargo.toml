@@ -7,6 +7,12 @@ version = "0.23.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GravionLabs/pinax"
+# The channel of rust-toolchain.toml: CI builds with that toolchain and no other, so only that version is proven. The
+# two change together, and with them the version the library page of the site names.
+rust-version = "1.100.1"
+readme = "README.md"
+homepage = "https://gravionlabs.github.io/pinax/"
+keywords = ["github", "issues", "mirror", "cache", "agents"]
 
 [workspace.dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
