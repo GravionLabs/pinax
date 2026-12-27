@@ -37,7 +37,16 @@ pub(crate) fn log_directory() -> Option<PathBuf> {
     log::directory()
 }
 
-/// Removes the daily files of a log that are older than its retention.
+/// The `errors.log` of the call log in `directory`, empty when there is none.
+pub(crate) fn read_errors(directory: &Path) -> std::io::Result<String> {
+    log::read_errors(directory)
+}
+
+/// What a line of `errors.log` about a write starts with, behind its time.
+pub(crate) const NOT_MARKED: &str = stale::NOT_MARKED;
+
+/// Removes what of a log is older than its retention: daily files, and lines of
+/// an `errors.log`.
 pub(crate) fn prune_logs(directory: &Path, now: std::time::SystemTime) {
     log::prune_in(directory, now);
 }

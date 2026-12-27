@@ -544,10 +544,11 @@ impl Server {
                 None,
                 Interface::Mcp,
                 sought,
+                true,
             )?);
         }
         self.asked("search", repo, |mirror| {
-            value(&search(mirror, query, fts, state, limit)?)
+            value(&search(mirror, query, fts, state, limit, true)?)
         })
     }
 

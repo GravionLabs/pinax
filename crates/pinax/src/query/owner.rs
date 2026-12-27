@@ -290,9 +290,34 @@ pub fn search_across(
     query: &str,
     filter: &SearchFilter,
 ) -> Result<Across<Vec<InRepo<SearchHit>>>> {
+    hits_across(mirrors, query, filter, Mirror::search)
+}
+
+/// [`search_across`] with the snippets of [`Mirror::search_unmarked`].
+///
+/// # Errors
+///
+/// As [`search_across`].
+pub fn search_across_unmarked(
+    mirrors: &[Mirror],
+    query: &str,
+    filter: &SearchFilter,
+) -> Result<Across<Vec<InRepo<SearchHit>>>> {
+    hits_across(mirrors, query, filter, Mirror::search_unmarked)
+}
+
+/// [`Mirror::search`] or [`Mirror::search_unmarked`].
+type Search = fn(&Mirror, &str, &SearchFilter) -> Result<Answer<Vec<SearchHit>>>;
+
+fn hits_across(
+    mirrors: &[Mirror],
+    query: &str,
+    filter: &SearchFilter,
+    search: Search,
+) -> Result<Across<Vec<InRepo<SearchHit>>>> {
     let invalid = RefCell::new(None);
     let gathered = gather(mirrors, |mirror| {
-        let Answer { as_of, result } = match mirror.search(query, filter) {
+        let Answer { as_of, result } = match search(mirror, query, filter) {
             Err(Error::InvalidQuery(reason)) => {
                 invalid.replace(Some(reason));
                 return Ok(None);

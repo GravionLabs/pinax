@@ -9,6 +9,8 @@ The CLI is a thin shell over the library `pinax`, which other tools embed.
 cargo add pinax --git https://github.com/GravionLabs/pinax
 ```
 
+pinax needs Rust 1.100.1 or newer. Cargo refuses to build it with an older compiler and names that version.
+
 ## What pinax is and is not
 
 pinax is a read copy of the issues of GitHub repositories, with a [`gh` wrapper](/gh-wrapper), for one machine. It is no service: nothing runs while nobody asks. It is no dispatcher: it hands out no work and starts no agent.
@@ -102,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Each returns an `Across`:
 
-- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it. `issues_across`, `pull_requests_across` and `search_across` order their items by update time over all copies, the most recently updated first, then the higher number, and the limit of the filter counts over all. `search_across` takes the best hits of each copy up to the limit first, since the ranks of two indexes do not compare, and returns `Error::InvalidQuery` for a query that is not valid FTS5 syntax. Leave `IssuesFilter::parent` `None` for `issues_across`: a number names an issue of one repository.
+- `result`: the items, each an `InRepo` with its `repo` (`owner/repo`) and the `item`; those of `blocked_across` are `BlockedIn` with an `issue` of that kind and its `blockers`. They are in the order of the mirrors, then by number; `ready_across` with `ReadyOrder::Unblocks` puts the issues that the most wait for first, counted within each repository. `milestone_across` gives one `Option<MilestoneAcross>` of all copies that have the milestone: the fields of the first, the summed counts and the issues of all; `None` when no copy that answered has it. `issues_across`, `pull_requests_across` and `search_across` order their items by update time over all copies, the most recently updated first, then the higher number, and the limit of the filter counts over all. `search_across_unmarked` is `search_across` without the `**` around the matched words of a snippet. `search_across` takes the best hits of each copy up to the limit first, since the ranks of two indexes do not compare, and returns `Error::InvalidQuery` for a query that is not valid FTS5 syntax. Leave `IssuesFilter::parent` `None` for `issues_across`: a number names an issue of one repository.
 - `as_of`: that of the oldest copy in `answered`.
 - `failed`: the copies that could not be read, each a `Failed` with `repo` and `error`. The others still answer.
 - `answered`: the repositories whose answer is in `result`. With a milestone, `ready_across` and `issues_across` leave out the copies without it.
@@ -196,7 +198,7 @@ Comments, reviews, checks and files are not mirrored. See [Pull requests](/refre
 
 ## Search the text
 
-`Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
+`Mirror::search(query, &SearchFilter)` finds the issues whose title, body or comments match `query`, in [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax), the best match by `bm25` first. `SearchFilter` holds the `state`, as for `issues`, and the `limit`, the number of the best matches to keep (default `None`: all). Each `SearchHit` has `number`, `title`, `state`, `labels` and a `snippet` of the match with the matched words between `**`; `Mirror::search_unmarked` gives the same hits with a snippet without a mark. A query that is no valid FTS5 syntax fails with `Error::InvalidQuery` and the reason.
 
 `query_of_words(words)` turns plain words into such a query, as `pinax search` does: each term between white space is searched as it stands, all must occur, and a term without a letter or digit is left out. It returns `None` when no term is left.
 

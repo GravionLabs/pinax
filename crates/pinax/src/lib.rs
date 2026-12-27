@@ -16,7 +16,7 @@ pub use query::{
     Milestone, MilestoneAcross, PullRequestStateFilter, PullRequestsFilter, ReadyFilter,
     ReadyOrder, SearchFilter, SearchHit, StateFilter, TreeNode, blocked_across, issues_across,
     milestone_across, milestones_across, pull_requests_across, query_of_words, ready_across,
-    search_across,
+    search_across, search_across_unmarked,
 };
 pub use status::{LoggedCost, LoggedCount, Status};
 pub use store::{
