@@ -40,6 +40,13 @@ fn is_version(text: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// What the list of milestones is ordered by: the numbered titles by their
+/// number parts, then the other ones, each tie by the title.
+pub(super) fn order(title: &str) -> (bool, Vec<u32>, &str) {
+    let number = numbered(title).map(|title| title.number);
+    (number.is_none(), number.unwrap_or_default(), title)
+}
+
 /// The title `name` means: the exact one, else by the number of `M<n>`, else by
 /// the version. Of several milestones of one release the lowest number wins.
 pub(super) fn find<'a>(titles: &BTreeSet<&'a str>, name: &str) -> Option<&'a str> {

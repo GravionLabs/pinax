@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/GravionLabs/pinax/main/schema/milestones.schema.json",
   "title": "pinax milestone --json",
-  "description": "All milestones, open and closed, by number.",
+  "description": "The milestones by title, the numbers of an M<n> title read as numbers, then the other titles; open and closed unless state narrows them.",
   "type": "object",
   "required": [
     "as_of",

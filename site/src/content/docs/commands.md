@@ -159,14 +159,16 @@ pinax graph --milestone M3
 
 ### milestone
 
-With a title: number, title, description, state, due date, URL, the open and closed counts and the open and closed issues of the milestone. Without one: all milestones, open and closed, by number, with the same fields and without the issues.
+With a title: number, title, description, state, due date, URL, the open and closed counts and the open and closed issues of the milestone. Without one: all milestones, open and closed, by title, with the same fields and without the issues; `--state` narrows the list. Titles `M<n>[.<m>] [Topic] [(x.y.z)]` come first, their number parts read as numbers (`M048`, `M048.1`, `M049`), then the other titles.
 
 ```sh
 pinax milestone M3
+pinax milestone --state open
 ```
 
 | Option | Meaning |
 | --- | --- |
+| `--state open\|closed\|all` | Which milestones the list holds, by their state (default: `all`). With a title it exits 2. |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
 - The argument is the full title (in any case), `M<n>` for a title such as `M<n> Topic (x.y.z)`, or the version `x.y.z` in the parentheses of such a title; a leading `v` is allowed.
