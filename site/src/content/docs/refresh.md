@@ -63,7 +63,7 @@ A refresh that could not reach the host, or got a server error (HTTP 5xx), pause
 
 During the pause:
 
-- a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr says until when no attempt is made (`outage: no attempt before <time>`), also for a repository that did not fail itself,
+- a query of the command line and of the [MCP server](/mcp) answers from the copy with `"stale": true`, and stderr says until when no attempt is made (`outage: no attempt before <time>`), also for a repository that did not fail itself. A [query over an owner](/commands#across-repositories) refreshes up to 4 copies at once: those that already ask when one of them fails still ask, and one of them that GitHub then answers ends the pause,
 - a first query without a copy fails and names the time,
 - the [`gh` wrapper](/gh-wrapper) runs the real `gh` for a read that needs a refresh. The [read of one issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) of an old copy is no refresh and stays as it is,
 - `pinax refresh` (also `--full`, `--missing` and `--owner`), [`pinax init`](/commands) and the MCP tool `refresh` ignore the pause and ask GitHub.
@@ -72,7 +72,7 @@ No other failure starts a pause: no token, HTTP 401 or 404, a missing permission
 
 ## After a rate-limit answer
 
-A refresh remembers the time GitHub named, per host and token, and no refresh of any repository of that host with that token sends a request before it. A rate-limit answer is:
+A refresh remembers the time GitHub named, per host and token, and no refresh of any repository of that host with that token sends a request before it. The refreshes of the other copies that a [query over an owner](/commands#across-repositories) has already started by then, up to 3, still send theirs. A rate-limit answer is:
 
 - HTTP 429,
 - HTTP 403 with `retry-after`, with `x-ratelimit-remaining: 0` or with a message that names the rate limit,
