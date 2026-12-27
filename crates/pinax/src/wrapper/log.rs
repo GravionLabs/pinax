@@ -103,12 +103,17 @@ pub(super) fn append_error(message: &str) {
         .create(true)
         .open(directory.join(ERRORS));
     if let Ok(mut file) = file {
-        let message = message.replace(['\n', '\r'], " ");
-        let line = format!("{}\t{message}\n", rfc3339(SystemTime::now()));
+        let line = error_line(&rfc3339(SystemTime::now()), message);
         // Not while the old lines are removed. A lock that fails loses nothing.
         let _ = file.lock();
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+/// A line of `errors.log`; a message of several lines, as of an SQL error, would
+/// have lines without a time.
+fn error_line(time: &str, message: &str) -> String {
+    format!("{time}\t{}\n", message.replace(['\n', '\r'], " "))
 }
 
 /// `errors.log` of `directory`, empty when there is none.
@@ -544,7 +549,41 @@ fn process(pid: u32) -> Option<(u32, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::method_and_call;
+    use std::io::Write as _;
+
+    use super::{error_line, method_and_call, prune_errors};
+
+    #[test]
+    fn an_error_of_several_lines_is_one_line() {
+        assert_eq!(
+            error_line("2026-12-19T07:00:00Z", "a\r\nb\nc"),
+            "2026-12-19T07:00:00Z\ta  b c\n"
+        );
+    }
+
+    #[test]
+    fn pruning_waits_for_a_line_that_is_being_appended() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("pinax-errors-{}", std::process::id()));
+        std::fs::write(&path, "2026-01-01T00:00:00Z\told\n")?;
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        held.lock()?;
+        let pruned = path.clone();
+        let pruning = std::thread::spawn(move || prune_errors(&pruned, "2026-12-01T00:00:00Z"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!pruning.is_finished(), "pruned under the lock of another");
+        held.write_all(b"2026-12-19T00:00:00Z\tnew\n")?;
+        drop(held);
+        pruning.join().map_err(|_| "pruning panicked")??;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "2026-12-19T00:00:00Z\tnew\n"
+        );
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
 
     #[test]
     fn a_call_is_logged_as_command_words_and_route_only() {
