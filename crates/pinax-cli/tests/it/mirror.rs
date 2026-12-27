@@ -1080,6 +1080,8 @@ fn a_query_without_a_result_says_so_on_stderr_and_not_with_json() -> TestResult 
     // The only blocked issue is no longer blocked.
     let fixture = with_blockers(&json!({ "3": { "blockedBy": [] } }))?;
     fs::write(fixture.root.join("no-milestones"), "")?;
+    // A first sync says so on stderr, too.
+    fixture.text(&["refresh", "--repo", "o/r"])?;
 
     let none_ready = &["ready", "--labeled-ready", "--milestone", "M2"][..];
     for (args, sentence) in [
