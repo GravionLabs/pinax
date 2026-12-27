@@ -1,14 +1,15 @@
 //! A state directory, a current directory and a fake GitHub for the tests of
 //! the binary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use serde_json::{Value, json};
@@ -312,6 +313,10 @@ struct Log {
     requests: Vec<String>,
     /// Those that could change something on GitHub.
     writes: Vec<String>,
+    /// The repositories with a request held back by the file `together`.
+    held: BTreeSet<String>,
+    /// How many of them there were when the first one was answered.
+    together: Option<usize>,
 }
 
 /// The new body of each issue edited on the fake GitHub, read from the file
@@ -357,8 +362,63 @@ fn is_write(request: &str, body: &[u8]) -> bool {
     request != "POST /graphql" || query.is_none_or(|query| !query.trim_start().starts_with("query"))
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
+/// The repository a request reads: the one of its path, else the one its
+/// GraphQL query names.
+fn repository_of(request: &str, body: &[u8]) -> Option<String> {
+    let name = |text: &str, end: char| text.split(end).next().map(str::to_owned);
+    match request.split_once("/repos/o/") {
+        Some((_, path)) => name(path, '/'),
+        None => name(
+            String::from_utf8_lossy(body).split_once("\"repo\":\"")?.1,
+            '"',
+        ),
+    }
+}
+
+/// With the file `together` in the fixture root, which holds a number, no
+/// request for a repository is answered before those of that many repositories
+/// have arrived. `false` when they did not arrive in time.
+fn held_back((log_of, arrived): &Shared, root: &Path, repo: Option<String>) -> bool {
+    let count = fs::read_to_string(root.join("together"))
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok());
+    let (Some(wanted), Some(repo)) = (count, repo) else {
+        return true;
+    };
+    let mut log = log_of.lock().unwrap_or_else(PoisonError::into_inner);
+    log.held.insert(repo);
+    arrived.notify_all();
+    let (guard, timeout) = arrived
+        .wait_timeout_while(log, Duration::from_secs(10), |log| log.held.len() < wanted)
+        .unwrap_or_else(PoisonError::into_inner);
+    if timeout.timed_out() {
+        return false;
+    }
+    let first = guard.together.is_none();
+    drop(guard);
+    if first {
+        // Time for one more than wanted to arrive, when nothing holds it back.
+        thread::sleep(Duration::from_millis(500));
+        let mut log = log_of.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = log.held.len();
+        log.together.get_or_insert(held);
+    }
+    true
+}
+
+/// The delays of one request: that of the file `slow` in the fixture root,
+/// which holds the name of a repository whose answers take a while, then that
+/// of [`held_back`].
+fn delayed(shared: &Shared, root: &Path, repo: Option<String>) -> bool {
+    if fs::read_to_string(root.join("slow")).is_ok_and(|slow| Some(slow.trim()) == repo.as_deref())
+    {
+        thread::sleep(Duration::from_millis(500));
+    }
+    held_back(shared, root, repo)
+}
+
+/// The first line of a request, its body, and whether it has the token.
+fn read_request(reader: &mut BufReader<TcpStream>) -> std::io::Result<(String, Vec<u8>, bool)> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let (mut length, mut access) = (0, false);
@@ -377,6 +437,16 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
+    Ok((line, body, access))
+}
+
+/// The log of the requests, and the signal that one more is held back.
+type Shared = (Mutex<Log>, Condvar);
+
+fn serve(stream: TcpStream, shared: &Shared, root: &Path) -> std::io::Result<()> {
+    let log = &shared.0;
+    let mut reader = BufReader::new(stream);
+    let (line, body, access) = read_request(&mut reader)?;
     let request = line.rsplit_once(' ').map_or("", |(request, _)| request);
     let write = is_write(request, &body);
     {
@@ -385,6 +455,9 @@ fn serve(stream: TcpStream, log: &Mutex<Log>, root: &Path) -> std::io::Result<()
         if write {
             log.writes.push(request.to_owned());
         }
+    }
+    if !delayed(shared, root, repository_of(request, &body)) {
+        return fail(reader.get_mut(), "500");
     }
     let edits = edits(root);
     if access && let Some(failure) = broken(root, request, &body) {
@@ -502,7 +575,7 @@ fn fail(stream: &mut TcpStream, failure: &str) -> std::io::Result<()> {
 pub struct Fixture {
     pub root: PathBuf,
     url: String,
-    log: Arc<Mutex<Log>>,
+    log: Arc<Shared>,
 }
 
 impl Fixture {
@@ -517,12 +590,17 @@ impl Fixture {
         fs::create_dir_all(root.join("work"))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
-        let log = Arc::<Mutex<Log>>::default();
+        let log = Arc::<Shared>::default();
         let (shared, server_root) = (Arc::clone(&log), root.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                // A broken connection shows as a failed request in the test.
-                let _ = serve(stream, &shared, &server_root);
+                let shared = Arc::clone(&shared);
+                let root = server_root.clone();
+                // A thread each: one that is held back stops no other.
+                thread::spawn(move || {
+                    // A broken connection shows as a failed request in the test.
+                    let _ = serve(stream, &shared, &root);
+                });
             }
         });
         Ok(Self { root, url, log })
@@ -555,14 +633,26 @@ impl Fixture {
 
     pub fn requests(&self) -> Vec<String> {
         self.log
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .requests
             .clone()
     }
 
+    /// How many repositories had a request waiting when the file `together`
+    /// let the first one go; `None` before that.
+    pub fn together(&self) -> Option<usize> {
+        self.log
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .together
+    }
+
     pub fn writes(&self) -> Vec<String> {
         self.log
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .writes
