@@ -214,7 +214,29 @@ pub fn remove(directory: &Path) -> Result<String, String> {
     }
 }
 
-/// Whether the wrapper is in `directory` and the first `gh` on `PATH`.
+/// The line of [`status`] for a Windows copy of another build than the running
+/// binary; `None` when they are the same or one of them cannot be read.
+fn other_build(directory: &Path) -> Option<String> {
+    let target = directory.join(GH);
+    let running = env::current_exe().ok()?;
+    if fs::read(&target).ok()? == fs::read(&running).ok()? {
+        return None;
+    }
+    // `setup-wrapper` without `--dir` would leave a copy elsewhere as it is.
+    let dir = if default_directory().as_deref() == Some(directory) {
+        String::new()
+    } else {
+        format!(" --dir \"{}\"", directory.display())
+    };
+    Some(format!(
+        "outdated: {} differs from the running pinax ({}): run `pinax setup-wrapper{dir}`",
+        target.display(),
+        running.display()
+    ))
+}
+
+/// Whether the wrapper is in `directory` and the first `gh` on `PATH`, and on
+/// Windows, in a further line, whether it is another build than this binary.
 #[must_use]
 pub fn status(directory: &Path) -> String {
     let target = directory.join(GH);
@@ -234,14 +256,24 @@ pub fn status(directory: &Path) -> String {
     let name = |file: Option<PathBuf>, none: &str| {
         file.map_or_else(|| none.to_owned(), |file| file.display().to_string())
     };
-    format!(
+    let mut report = format!(
         "wrapper: {} {label}\nfirst on PATH: {} (gh runs {})\nreal gh: {}\nlog: {}",
         target.display(),
         if is_first { "yes" } else { "no" },
         name(first, "nothing"),
         name(find_real(&path, std::slice::from_ref(&target)), "none"),
         log_directory()
-    )
+    );
+    // Last, so the other lines keep their place. On Unix the wrapper is a
+    // script that runs the installed binary.
+    if cfg!(windows)
+        && installed == Some(Kind::Pinax)
+        && let Some(line) = other_build(directory)
+    {
+        report.push('\n');
+        report.push_str(&line);
+    }
+    report
 }
 
 fn log_directory() -> String {

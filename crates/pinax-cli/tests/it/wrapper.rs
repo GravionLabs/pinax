@@ -4073,6 +4073,56 @@ mod windows {
     use super::*;
 
     #[test]
+    fn wrapper_status_says_when_gh_exe_is_another_build() -> Outcome {
+        let sandbox = Sandbox::new()?;
+        let bin = sandbox.root.join("bin");
+        let run = |pinax: &Path, command: &str| {
+            sandbox
+                .command(pinax)
+                .args([command, "--dir"])
+                .arg(&bin)
+                .env("PATH", sandbox.path(&["bin", "fake"]))
+                .output()
+        };
+        let installed = run(Path::new(PINAX), "setup-wrapper")?;
+        assert_eq!(installed.status.code(), Some(0), "{installed:?}");
+
+        let same = printed(&run(Path::new(PINAX), "wrapper-status")?).0;
+        assert!(same.contains(" installed\n"), "{same}");
+        assert!(!same.contains("differs"), "{same}");
+        assert!(!same.contains("setup-wrapper"), "{same}");
+
+        // As after an update: a binary of other bytes, which still runs.
+        let updated = sandbox.root.join("updated");
+        fs::create_dir_all(&updated)?;
+        let updated = updated.join("pinax.exe");
+        fs::copy(PINAX, &updated)?;
+        File::options()
+            .append(true)
+            .open(&updated)?
+            .write_all(b"another build")?;
+        let other = printed(&run(&updated, "wrapper-status")?).0;
+        let last = other.lines().last().unwrap_or_default();
+        let gh = bin.join(GH);
+        assert!(
+            last.starts_with(&format!(
+                "outdated: {} differs from the running pinax",
+                gh.display()
+            )),
+            "{other}"
+        );
+        assert!(last.contains("`pinax setup-wrapper --dir "), "{other}");
+        // The other lines are as before.
+        assert_eq!(other.lines().count(), same.lines().count() + 1, "{other}");
+
+        let fixed = run(&updated, "setup-wrapper")?;
+        assert_eq!(fixed.status.code(), Some(0), "{fixed:?}");
+        let fixed = printed(&run(&updated, "wrapper-status")?).0;
+        assert!(!fixed.contains("differs"), "{fixed}");
+        Ok(())
+    }
+
+    #[test]
     fn gh_from_powershell_cmd_and_node_each_write_one_line() -> Outcome {
         let sandbox = Sandbox::new()?;
         let bin = sandbox.root.join("bin");

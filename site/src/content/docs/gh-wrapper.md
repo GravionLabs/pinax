@@ -35,7 +35,7 @@ pinax remove-wrapper [--dir <dir>]  # delete it; the log stays
 ```
 
 - macOS and Linux: `<dir>` is `~/.local/bin`; the `gh` there is a `sh` script that calls this `pinax`. Run `setup-wrapper` again when the binary moves.
-- Windows: `<dir>` is `%LOCALAPPDATA%\pinax\bin`; the `gh.exe` there is a copy of the binary. Run `setup-wrapper` again after an update.
+- Windows: `<dir>` is `%LOCALAPPDATA%\pinax\bin`; the `gh.exe` there is a copy of the binary. Run `setup-wrapper` again after an update. When the copy differs from the `pinax` that runs `wrapper-status`, it says so in a last line, which names `pinax setup-wrapper` (with `--dir` for a `<dir>` other than this one).
 - `setup-wrapper` needs a real `gh` on `PATH`. It overwrites only its own file and the wrapper of the `github-quota` skill, which it replaces.
 - It changes no shell profile or `PATH` setting: when `<dir>` is not before the real `gh`, it prints what to do.
 
