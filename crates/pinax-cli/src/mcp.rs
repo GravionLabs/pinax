@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 
 use crate::mirror::{
     Current, Failure, ListState, Owner, PrState, ReadySort, Refreshed, Repository, Sought,
-    blocked_of_owner, copy_of, current, found, found_issue, found_pull_request, issues,
-    issues_of_owner, milestone_of_owner, milestones, milestones_of_owner, open, prs, prs_of_owner,
-    ready_filter, ready_of_owner, refresh, search, search_of_owner, status_across, status_of,
+    blocked_of_owner, copy_of, current, dependencies, found, found_issue, found_pull_request,
+    issues, issues_of_owner, milestone_of_owner, milestones, milestones_of_owner, open, prs,
+    prs_of_owner, ready_filter, ready_of_owner, refresh, search, search_of_owner, status_across,
+    status_of,
 };
 use crate::since;
 
@@ -32,11 +33,50 @@ const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
+/// One argument of a tool.
+struct Argument {
+    name: &'static str,
+    kind: &'static str,
+    required: bool,
+    description: &'static str,
+}
+
+const fn optional(name: &'static str, kind: &'static str, description: &'static str) -> Argument {
+    Argument {
+        name,
+        kind,
+        required: false,
+        description,
+    }
+}
+
+const fn required(name: &'static str, kind: &'static str, description: &'static str) -> Argument {
+    Argument {
+        required: true,
+        ..optional(name, kind, description)
+    }
+}
+
+const OWNER: Argument = optional(
+    "owner",
+    "string",
+    "A user or organization on the host of the server: answer over every mirrored \
+     repository of it; not together with repo",
+);
+
+const NUMBER: Argument = required("nr", "integer", "The number of the issue");
+
+const STATE: Argument = optional(
+    "state",
+    "string",
+    "Which issues by their state; open when left out",
+);
+
 struct Tool {
     name: &'static str,
     description: &'static str,
-    /// Its arguments with type and whether each is required.
-    arguments: &'static [(&'static str, &'static str, bool)],
+    /// Its arguments beside `repo`.
+    arguments: &'static [Argument],
     /// The file of `schema/` its answer follows.
     schema: &'static str,
     /// The schema of its other form, when its `result` may also be that.
@@ -45,7 +85,7 @@ struct Tool {
     across: Option<&'static str>,
 }
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
     Tool {
         name: "ready",
         description: "Open PBIs and Bugs that nothing holds back; the user may have configured \
@@ -53,10 +93,22 @@ const TOOLS: [Tool; 11] = [
                       open issues wait for first; replaces `gh issue list --label ready` \
                       and a read of each blocker",
         arguments: &[
-            ("labeled_ready", "boolean", false),
-            ("milestone", "string", false),
-            ("owner", "string", false),
-            ("sort", "string", false),
+            optional(
+                "labeled_ready",
+                "boolean",
+                "Only the issues with the label ready",
+            ),
+            optional(
+                "milestone",
+                "string",
+                "Only the issues of this milestone (title, M<n> or version) and those below its open Features",
+            ),
+            OWNER,
+            optional(
+                "sort",
+                "string",
+                "number (default), or unblocks: what most open issues wait for first",
+            ),
         ],
         schema: include_str!("../../../schema/ready.schema.json"),
         other: None,
@@ -66,7 +118,7 @@ const TOOLS: [Tool; 11] = [
         name: "blocked",
         description: "Open issues with an open or unknown blocker; replaces `gh issue list` and \
                       a read of each blocker",
-        arguments: &[("owner", "string", false)],
+        arguments: &[OWNER],
         schema: include_str!("../../../schema/blocked.schema.json"),
         other: None,
         across: None,
@@ -74,7 +126,7 @@ const TOOLS: [Tool; 11] = [
     Tool {
         name: "show",
         description: "One issue with body, links and comments; replaces `gh issue view`",
-        arguments: &[("nr", "integer", true)],
+        arguments: &[NUMBER],
         schema: include_str!("../../../schema/show.schema.json"),
         other: None,
         across: None,
@@ -83,7 +135,7 @@ const TOOLS: [Tool; 11] = [
         name: "tree",
         description: "An issue and its sub-issues; replaces \
                       `gh api repos/{owner}/{repo}/issues/{nr}/sub_issues`",
-        arguments: &[("nr", "integer", true)],
+        arguments: &[NUMBER],
         schema: include_str!("../../../schema/tree.schema.json"),
         other: None,
         across: None,
@@ -95,9 +147,17 @@ const TOOLS: [Tool; 11] = [
                       state is all unless named; replaces \
                       `gh api repos/{owner}/{repo}/milestones`",
         arguments: &[
-            ("title", "string", false),
-            ("state", "string", false),
-            ("owner", "string", false),
+            optional(
+                "title",
+                "string",
+                "The title, M<n> or version of the milestone; all milestones when left out",
+            ),
+            optional(
+                "state",
+                "string",
+                "Which milestones of the list by their state; all when left out; not with title",
+            ),
+            OWNER,
         ],
         schema: include_str!("../../../schema/milestone.schema.json"),
         other: Some(include_str!("../../../schema/milestones.schema.json")),
@@ -107,7 +167,11 @@ const TOOLS: [Tool; 11] = [
         name: "refresh",
         description: "Bring the local copy up to date now; full reads all issues again; replaces \
                       reading them anew with `gh issue list`",
-        arguments: &[("full", "boolean", false)],
+        arguments: &[optional(
+            "full",
+            "boolean",
+            "Read all issues and comments again",
+        )],
         schema: include_str!("../../../schema/refresh.schema.json"),
         other: None,
         across: None,
@@ -116,7 +180,7 @@ const TOOLS: [Tool; 11] = [
         name: "status",
         description: "Store path, age, last full resync, last quota cost and rate-limit wait; \
                       with owner those of every copy of the owner; replaces `gh api rate_limit`",
-        arguments: &[("owner", "string", false)],
+        arguments: &[OWNER],
         schema: include_str!("../../../schema/status.schema.json"),
         other: None,
         across: Some(include_str!("../../../schema/statuses.schema.json")),
@@ -124,22 +188,73 @@ const TOOLS: [Tool; 11] = [
     Tool {
         name: "list",
         description: "All issues with parent and blockers, the most recently updated first; \
-                      state is open unless named; only those with every one of the labels, \
-                      the milestone, the assignee, the parent issue and a change since \
+                      state is open unless named; only those with the Project Status, every \
+                      one of the labels, the milestone, the assignee, the parent issue and a change since \
                       updated_since (<n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339); \
                       with owner those of every copy of the owner, without parent; \
                       replaces `gh issue list`",
         arguments: &[
-            ("state", "string", false),
-            ("limit", "integer", false),
-            ("labels", "array", false),
-            ("milestone", "string", false),
-            ("assignee", "string", false),
-            ("parent", "integer", false),
-            ("updated_since", "string", false),
-            ("owner", "string", false),
+            STATE,
+            optional(
+                "status",
+                "string",
+                "Only issues with this Project Status, in any case and any Project",
+            ),
+            optional(
+                "limit",
+                "integer",
+                "At most this many, the most recently updated; all when left out",
+            ),
+            optional(
+                "labels",
+                "array",
+                "Only issues with every one of these labels, in any case",
+            ),
+            optional(
+                "milestone",
+                "string",
+                "Only issues that have this milestone themselves (title, M<n> or version)",
+            ),
+            optional(
+                "assignee",
+                "string",
+                "Only issues assigned to this login, in any case",
+            ),
+            optional(
+                "parent",
+                "integer",
+                "Only the direct sub-issues of this issue",
+            ),
+            optional(
+                "updated_since",
+                "string",
+                "Only issues updated since: <n>m, <n>h or <n>d ago, YYYY-MM-DD or RFC 3339",
+            ),
+            OWNER,
         ],
         schema: include_str!("../../../schema/list.schema.json"),
+        other: None,
+        across: None,
+    },
+    Tool {
+        name: "graph",
+        description: "Which open issue blocks which: the nodes and the edges, an edge as \
+                      indexes into the nodes; replaces a read of the blockers of each \
+                      issue of `gh issue list`",
+        arguments: &[
+            optional(
+                "milestone",
+                "string",
+                "Only what blocks the issues of this milestone (title, M<n> or version) \
+                 and those below its open Features",
+            ),
+            optional(
+                "parent",
+                "integer",
+                "Only what blocks the issues below this one, at any depth",
+            ),
+        ],
+        schema: include_str!("../../../schema/graph.schema.json"),
         other: None,
         across: None,
     },
@@ -152,11 +267,23 @@ const TOOLS: [Tool; 11] = [
                       copy of the owner, the most recently updated first; \
                       replaces `gh search issues`",
         arguments: &[
-            ("query", "string", true),
-            ("fts", "boolean", false),
-            ("state", "string", false),
-            ("limit", "integer", false),
-            ("owner", "string", false),
+            required(
+                "query",
+                "string",
+                "What to search for: plain words, all of which must occur, unless fts is true",
+            ),
+            optional(
+                "fts",
+                "boolean",
+                "Read query as FTS5 query syntax: phrases, OR, NOT, prefixes word*",
+            ),
+            STATE,
+            optional(
+                "limit",
+                "integer",
+                "At most this many, the best; 20 when left out",
+            ),
+            OWNER,
         ],
         schema: include_str!("../../../schema/search.schema.json"),
         other: None,
@@ -168,9 +295,17 @@ const TOOLS: [Tool; 11] = [
                       first; state is open unless named; with owner those of every copy of \
                       the owner; replaces `gh pr list`",
         arguments: &[
-            ("state", "string", false),
-            ("limit", "integer", false),
-            ("owner", "string", false),
+            optional(
+                "state",
+                "string",
+                "Which pull requests by their state; open when left out",
+            ),
+            optional(
+                "limit",
+                "integer",
+                "At most this many, the most recently updated; all when left out",
+            ),
+            OWNER,
         ],
         schema: include_str!("../../../schema/prs.schema.json"),
         other: None,
@@ -180,7 +315,7 @@ const TOOLS: [Tool; 11] = [
         name: "pr",
         description: "One pull request with the issues it closes; replaces `gh pr view`, \
                       but without comments, reviews, checks and files",
-        arguments: &[("nr", "integer", true)],
+        arguments: &[required("nr", "integer", "The number of the pull request")],
         schema: include_str!("../../../schema/pr.schema.json"),
         other: None,
         across: None,
@@ -192,8 +327,14 @@ impl Tool {
     fn definition(&self) -> Result<Value, serde_json::Error> {
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
-        for &(name, kind, needed) in self.arguments {
-            let mut property = json!({ "type": kind });
+        for &Argument {
+            name,
+            kind,
+            required: needed,
+            description,
+        } in self.arguments
+        {
+            let mut property = json!({ "type": kind, "description": description });
             if kind == "integer" {
                 property["minimum"] = json!(0);
             }
@@ -306,6 +447,7 @@ struct OwnerArguments {
 struct ListArguments {
     #[serde(default)]
     state: ListState,
+    status: Option<String>,
     limit: Option<usize>,
     #[serde(default)]
     labels: Vec<String>,
@@ -325,7 +467,7 @@ impl ListArguments {
             .map_err(|reason| Failure::Usage(format!("invalid updated_since: {reason}")))?;
         Ok(IssuesFilter {
             state: self.state.into(),
-            status: None,
+            status: self.status,
             labels: self.labels,
             milestone: self.milestone,
             assignee: self.assignee,
@@ -334,6 +476,13 @@ impl ListArguments {
             limit: self.limit,
         })
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphArguments {
+    milestone: Option<String>,
+    parent: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -402,6 +551,11 @@ impl Server {
             "pr" => arguments_of(arguments).and_then(|Number { nr }| {
                 self.asked(name, repo, |mirror| {
                     value(&found_pull_request(mirror, nr, mirror.pull_request(nr)?)?)
+                })
+            }),
+            "graph" => arguments_of(arguments).and_then(|GraphArguments { milestone, parent }| {
+                self.asked(name, repo, |mirror| {
+                    value(&dependencies(mirror, milestone, parent)?)
                 })
             }),
             "search" => arguments_of(arguments).and_then(|asked| self.search(repo, &asked)),

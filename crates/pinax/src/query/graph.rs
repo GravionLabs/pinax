@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
+
 use super::{Answer, Mirror, ReadyFilter, Stores};
 use crate::store::{Issue, IssueRef, Result, State};
 
@@ -19,7 +21,7 @@ pub struct GraphFilter {
 }
 
 /// The open issues with a dependency between them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Graph {
     /// Those of this repository by number, then the others by repository and
     /// number.
@@ -29,7 +31,7 @@ pub struct Graph {
 }
 
 /// An issue that blocks or is blocked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphNode {
     /// `owner/repo` for an issue of another repository.
     pub repo: Option<String>,
@@ -41,7 +43,7 @@ pub struct GraphNode {
 }
 
 /// A dependency, as indexes into [`Graph::nodes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct GraphEdge {
     pub blocker: usize,
     pub blocked: usize,

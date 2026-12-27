@@ -156,7 +156,7 @@ pinax graph --milestone M3
 - An issue that [`ready`](#ready) lists has the class `ready` and is green.
 - Titles stay text: what Mermaid would read in them is written as entity codes.
 - Without a dependency it prints nothing, says so on stderr and exits 0, see [Queries](#queries).
-- There is no `--json`.
+- There is no `--json`; the MCP tool [`graph`](/mcp#tools) answers the nodes and edges as JSON.
 
 ### milestone
 

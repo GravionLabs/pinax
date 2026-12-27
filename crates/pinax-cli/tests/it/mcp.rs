@@ -130,6 +130,7 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
             "refresh",
             "status",
             "list",
+            "graph",
             "search",
             "prs",
             "pr"
@@ -173,9 +174,10 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
     assert_eq!(answers[5]["outcome"], "full");
     assert_eq!(answers[6]["repository"], "github.com/o/r");
     assert_eq!(answers[7]["result"][0]["number"], 4);
-    assert_eq!(answers[8]["result"][0]["number"], 2);
-    assert_eq!(answers[9]["result"][0]["number"], 10);
-    assert_eq!(answers[10]["result"]["number"], 10);
+    assert_eq!(answers[8]["result"]["nodes"][1]["number"], 3);
+    assert_eq!(answers[9]["result"][0]["number"], 2);
+    assert_eq!(answers[10]["result"][0]["number"], 10);
+    assert_eq!(answers[11]["result"]["number"], 10);
 
     assert_ne!(fixture.requests(), Vec::<String>::new());
     assert_eq!(fixture.writes(), Vec::<String>::new());
@@ -303,7 +305,11 @@ fn ready_takes_its_sort_argument() -> TestResult {
         .ok_or("no ready")?;
     assert_eq!(
         ready["inputSchema"]["properties"]["sort"],
-        json!({ "type": "string", "enum": ["number", "unblocks"] })
+        json!({
+            "type": "string",
+            "enum": ["number", "unblocks"],
+            "description": "number (default), or unblocks: what most open issues wait for first",
+        })
     );
 
     let schema: Value = serde_json::from_str(include_str!("../../../../schema/ready.schema.json"))?;
@@ -497,6 +503,147 @@ fn list_answers_as_the_command_with_each_filter_argument() -> TestResult {
         assert_eq!(result["isError"], true, "{arguments}");
         let text = result["content"][0]["text"].as_str().ok_or("no text")?;
         assert!(text.contains(message), "{arguments}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn list_takes_a_status_and_answers_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Issues 4 and 5 keep the Status `Todo` of the fixture; 5 is closed.
+    let item = |status: Value| {
+        json!({ "project": { "number": 17, "owner": { "login": "o" } },
+                "fieldValueByName": status })
+    };
+    fs::write(
+        fixture.root.join("projects.json"),
+        json!({ "1": [], "2": [item(json!({ "name": "In Progress" }))], "3": [item(Value::Null)] })
+            .to_string(),
+    )?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let list = tools
+        .iter()
+        .find(|tool| tool["name"] == "list")
+        .ok_or("no list")?;
+    assert_eq!(
+        list["inputSchema"]["properties"]["status"]["type"],
+        "string"
+    );
+
+    // The name counts in any case.
+    for (status, expected) in [("in progress", &[2][..]), ("Todo", &[4]), ("Done", &[])] {
+        let result = server.call("list", &json!({ "status": status }))?;
+        check(&result["structuredContent"], &list["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(["list", "--repo", "o/r", "--json", "--status", status])
+            .output()?;
+        assert_eq!(
+            result["structuredContent"],
+            serde_json::from_slice::<Value>(&out.stdout)?,
+            "{status}"
+        );
+        let numbers: Vec<u64> = result["structuredContent"]["result"]
+            .as_array()
+            .ok_or("no result")?
+            .iter()
+            .filter_map(|issue| issue["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, expected, "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn graph_answers_the_nodes_and_edges_with_its_milestone_and_parent_arguments() -> TestResult {
+    let fixture = Fixture::new()?;
+    // Issue 4, of the milestone M2 and below no issue, waits for 2.
+    fs::write(
+        fixture.root.join("changed.json"),
+        json!({ "3": { "blockedBy": [4] }, "4": { "blockedBy": [2] } }).to_string(),
+    )?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let graph = tools
+        .iter()
+        .find(|tool| tool["name"] == "graph")
+        .ok_or("no graph")?;
+    let properties = &graph["inputSchema"]["properties"];
+    assert_eq!(properties["milestone"]["type"], "string");
+    assert_eq!(properties["parent"]["type"], "integer");
+    assert_eq!(graph["inputSchema"]["required"], json!([]));
+
+    let node = |number: u64, title: &str, ready: bool| json!({ "repo": null, "number": number, "title": title, "ready": ready });
+    let edge = |blocker: u64, blocked: u64| json!({ "blocker": blocker, "blocked": blocked });
+    let (two, three, four) = (
+        node(2, "two", true),
+        node(3, "three", false),
+        node(4, "four", false),
+    );
+    for (arguments, expected) in [
+        (
+            json!({}),
+            json!({ "nodes": [two, three, four], "edges": [edge(0, 2), edge(2, 1)] }),
+        ),
+        (
+            json!({ "milestone": "M2" }),
+            json!({ "nodes": [two, four], "edges": [edge(0, 1)] }),
+        ),
+        (
+            json!({ "parent": 1 }),
+            json!({ "nodes": [three, four], "edges": [edge(1, 0)] }),
+        ),
+        (
+            json!({ "milestone": "M2", "parent": 1 }),
+            json!({ "nodes": [], "edges": [] }),
+        ),
+    ] {
+        let result = server.call("graph", &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{arguments}: {result}");
+        let answer = &result["structuredContent"];
+        check(answer, &graph["outputSchema"])?;
+        assert!(answer["as_of"].is_string(), "{arguments}");
+        assert_eq!(answer["result"], expected, "{arguments}");
+    }
+
+    for (arguments, message) in [
+        (json!({ "milestone": "M9" }), "no milestone \"M9\""),
+        (json!({ "parent": 99 }), "no issue #99"),
+        (json!({ "parent": -1 }), "invalid value"),
+        (json!({ "owner": "o" }), "unknown field"),
+    ] {
+        let text = server.call("graph", &arguments)?;
+        let text = error_of(&text)?;
+        assert!(text.contains(message), "{arguments}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_argument_of_every_tool_has_a_description() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    assert_eq!(tools.len(), EACH.len());
+    for tool in tools {
+        let properties = tool["inputSchema"]["properties"]
+            .as_object()
+            .ok_or("no properties")?;
+        for (argument, property) in properties {
+            assert!(
+                property["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "{} {argument}: {property}",
+                tool["name"]
+            );
+        }
     }
     Ok(())
 }
@@ -1121,6 +1268,7 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
         ("show", json!({ "nr": 2 })),
         ("search", json!({ "query": "comment" })),
         ("ready", json!({ "owner": "o" })),
+        ("graph", json!({})),
         // Neither of these appends a line.
         ("show", json!({ "nr": 99 })),
         ("status", json!({})),
@@ -1139,14 +1287,15 @@ fn a_tool_call_that_answers_appends_a_line_with_mcp() -> TestResult {
     }
     assert_eq!(
         lines,
-        ["show", "search", "ready"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
+        ["show", "search", "ready", "graph"].map(|name| format!("github.com/o/r\tmcp\t{name}"))
     );
     Ok(())
 }
 
 /// Each tool with arguments it answers.
-const EACH: [(&str, &str); 11] = [
+const EACH: [(&str, &str); 12] = [
     ("list", "{}"),
+    ("graph", "{}"),
     ("ready", "{}"),
     ("blocked", "{}"),
     ("show", r#"{"nr":2}"#),
@@ -1331,6 +1480,7 @@ fn each_description_names_the_gh_command_it_replaces() -> TestResult {
     let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
     let replaced = [
         ("list", "`gh issue list`"),
+        ("graph", "`gh issue list`"),
         ("ready", "`gh issue list --label ready`"),
         ("blocked", "`gh issue list`"),
         ("show", "`gh issue view`"),
