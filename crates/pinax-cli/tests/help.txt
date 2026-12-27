@@ -135,6 +135,7 @@ Arguments:
   [TITLE]  The title, `M<n>` or the version of the milestone
 
 Options:
+      --state <STATE>             Which milestones the list without a title holds, by their state [default: all] [possible values: open, closed, all]
       --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object

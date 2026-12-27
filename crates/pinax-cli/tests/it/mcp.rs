@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, check};
+use crate::fixture::{Fixture, check, unordered_milestones};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -178,6 +178,63 @@ fn each_tool_answers_from_the_store_with_as_of_and_writes_nothing() -> TestResul
 
     assert_ne!(fixture.requests(), Vec::<String>::new());
     assert_eq!(fixture.writes(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn milestone_lists_by_title_and_takes_its_state_argument() -> TestResult {
+    let fixture = Fixture::new()?;
+    unordered_milestones(&fixture)?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+
+    let listed = server.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"].as_array().ok_or("no tools")?;
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "milestone")
+        .ok_or("no milestone")?;
+    assert_eq!(
+        tool["inputSchema"]["properties"]["state"]["enum"],
+        json!(["open", "closed", "all"])
+    );
+
+    let titles = |result: &Value| -> Vec<String> {
+        result["structuredContent"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|milestone| Some(milestone["title"].as_str()?.to_owned()))
+            .collect()
+    };
+    let all = ["M001 first", "M001.1 inserted", "M002 second", "Backlog"];
+    let open = ["M001 first", "M002 second", "Backlog"];
+    for owner in [None, Some("o")] {
+        for (state, expected) in [
+            (None, &all[..]),
+            (Some("all"), &all),
+            (Some("open"), &open),
+            (Some("closed"), &["M001.1 inserted"]),
+        ] {
+            let mut arguments = json!({});
+            if let Some(owner) = owner {
+                arguments["owner"] = json!(owner);
+            }
+            if let Some(state) = state {
+                arguments["state"] = json!(state);
+            }
+            let answer = server.call("milestone", &arguments)?;
+            assert_eq!(titles(&answer), expected, "{arguments}");
+        }
+    }
+
+    for arguments in [
+        json!({ "title": "M1", "state": "open" }),
+        json!({ "title": "M1", "state": "all", "owner": "o" }),
+        json!({ "state": "merged" }),
+    ] {
+        let answer = server.call("milestone", &arguments)?;
+        assert_eq!(answer["isError"], true, "{arguments}");
+    }
     Ok(())
 }
 
