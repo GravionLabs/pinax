@@ -605,6 +605,9 @@ pub(crate) struct Update {
     pub(crate) comments: Vec<Comment>,
     /// With `replace_all` all there are, as `issues`.
     pub(crate) pull_requests: Vec<PullRequest>,
+    /// Issues and pull requests GitHub no longer has: their copies are removed,
+    /// also what this update holds of them.
+    pub(crate) removed: BTreeSet<u64>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
     /// Read with `replace_all` only; `None` keeps the copy.
@@ -1282,6 +1285,33 @@ impl Mirror {
         Ok(blockers)
     }
 
+    /// The stored issues that are linked to one of the issues `numbers`: as
+    /// parent, sub-issue or blocked by it.
+    pub(crate) fn linked_to(&self, numbers: &BTreeSet<u64>) -> Result<BTreeSet<u64>> {
+        let mut statement = self.connection.prepare(
+            "SELECT number FROM issue WHERE number IN (
+                 SELECT number FROM blocked_by
+                     WHERE repo = ?1 AND blocker_repo = ?1 AND blocker_number = ?2
+                 UNION SELECT parent_number FROM sub_issue
+                     WHERE parent_repo = ?1 AND child_repo = ?1 AND child_number = ?2
+                 UNION SELECT child_number FROM sub_issue
+                     WHERE parent_repo = ?1 AND parent_number = ?2 AND child_repo = ?1
+                 UNION SELECT number FROM issue
+                     WHERE parent_repo = ?1 AND parent_number = ?2
+             )",
+        )?;
+        let mut linked = BTreeSet::new();
+        for &number in numbers {
+            let rows = statement.query_map(params![self.repo, sql_number(number)?], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                linked.insert(row?.unsigned_abs());
+            }
+        }
+        Ok(linked)
+    }
+
     pub(crate) fn apply(&mut self, update: &Update) -> Result<()> {
         let repo = self.repo.clone();
         let transaction = self.write_transaction()?;
@@ -1309,6 +1339,10 @@ impl Mirror {
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
         }
+        // After all of the above, which may still name a removed one.
+        for &number in &update.removed {
+            remove(&transaction, &repo, number)?;
+        }
         // After the comments, which are part of the text of their issue.
         if update.replace_all {
             transaction.execute("DELETE FROM issue_search", [])?;
@@ -1319,6 +1353,7 @@ impl Mirror {
                 .iter()
                 .map(|issue| issue.number)
                 .chain(update.comments.iter().map(|comment| comment.issue))
+                .chain(update.removed.iter().copied())
                 .collect();
             for number in changed {
                 reindex(&transaction, number)?;
@@ -2017,6 +2052,33 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     Ok(())
 }
 
+/// Removes the issue or pull request `number` of the repository `repo`, with
+/// its comments and every link from or to it. Its entry in the search index
+/// goes with [`reindex`].
+fn remove(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<()> {
+    let number = sql_number(number)?;
+    // The cascades remove the labels, assignees, Project items and closed issues.
+    for delete in [
+        "DELETE FROM issue WHERE number = ?1",
+        "DELETE FROM pull_request WHERE number = ?1",
+        "DELETE FROM comment WHERE issue = ?1",
+    ] {
+        transaction.execute(delete, [number])?;
+    }
+    for delete in [
+        "DELETE FROM sub_issue WHERE parent_repo = ?1 AND parent_number = ?2",
+        "DELETE FROM sub_issue WHERE child_repo = ?1 AND child_number = ?2",
+        "DELETE FROM blocked_by WHERE repo = ?1 AND number = ?2",
+        "DELETE FROM blocked_by WHERE blocker_repo = ?1 AND blocker_number = ?2",
+        "DELETE FROM closes WHERE issue_repo = ?1 AND issue_number = ?2",
+        "UPDATE issue SET parent_repo = NULL, parent_number = NULL
+         WHERE parent_repo = ?1 AND parent_number = ?2",
+    ] {
+        transaction.execute(delete, params![repo, number])?;
+    }
+    Ok(())
+}
+
 /// Replaces the entry of issue `number` in the search index with its stored
 /// copy; without one the entry is removed.
 fn reindex(transaction: &Transaction<'_>, number: u64) -> Result<()> {
@@ -2291,6 +2353,7 @@ mod tests {
             repository: None,
             blockers: BTreeMap::new(),
             replace_all,
+            removed: BTreeSet::new(),
             lists: true,
             state: SyncState::default(),
             refresh: RefreshState::default(),
