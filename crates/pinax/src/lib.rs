@@ -14,8 +14,9 @@ pub use query::{
     Across, Answer, Blocked, BlockedIn, Blocker, ClosingPullRequest, Failed, Graph, GraphEdge,
     GraphFilter, GraphNode, InRepo, IssueDetail, IssueSummary, IssuesFilter, ListedIssue,
     Milestone, MilestoneAcross, PullRequestStateFilter, PullRequestsFilter, ReadyFilter,
-    ReadyOrder, SearchFilter, SearchHit, StateFilter, TreeNode, blocked_across, milestone_across,
-    milestones_across, query_of_words, ready_across,
+    ReadyOrder, SearchFilter, SearchHit, StateFilter, TreeNode, blocked_across, issues_across,
+    milestone_across, milestones_across, pull_requests_across, query_of_words, ready_across,
+    search_across, search_across_unmarked,
 };
 pub use status::{LoggedCost, LoggedCount, Status};
 pub use store::{

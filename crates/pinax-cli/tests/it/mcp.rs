@@ -937,6 +937,54 @@ fn ready_blocked_and_milestone_take_an_owner_of_the_host_of_the_repository() -> 
 }
 
 #[test]
+fn list_search_and_prs_take_an_owner_and_answer_as_the_command() -> TestResult {
+    let fixture = Fixture::new()?;
+    filled(&fixture, "o/r")?;
+    filled(&fixture, "o/r2")?;
+    let mut server = Server::start(&fixture, &REPOSITORY, None)?;
+    let listed = server.request("tools/list", &json!({}))?;
+    for (name, arguments, command) in [
+        (
+            "list",
+            json!({ "owner": "o", "limit": 3 }),
+            &["list", "--limit", "3"][..],
+        ),
+        (
+            "search",
+            json!({ "owner": "o", "query": "body", "limit": 3 }),
+            &["search", "body", "--limit", "3"],
+        ),
+        ("prs", json!({ "owner": "o" }), &["prs"]),
+    ] {
+        let tool = listed["result"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["name"] == name))
+            .ok_or("no tool")?;
+        assert_eq!(tool["inputSchema"]["properties"]["owner"]["type"], "string");
+        let result = server.call(name, &arguments)?;
+        assert_eq!(result["isError"], Value::Null, "{name}: {result}");
+        check(&result["structuredContent"], &tool["outputSchema"])?;
+        let out = fixture
+            .command(env!("CARGO_BIN_EXE_pinax"))
+            .args(command)
+            .args(["--owner", "o", "--json"])
+            .output()?;
+        let command: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["structuredContent"], command, "{name}");
+        assert!(
+            command["result"][0]["repo"].is_string(),
+            "{name}: {command}"
+        );
+        assert_eq!(command["failed"], json!([]), "{name}");
+    }
+
+    let both = server.call("list", &json!({ "owner": "o", "parent": 1 }))?;
+    let text = error_of(&both)?;
+    assert!(text.contains("either `parent` or `owner`"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn the_tools_over_an_owner_refresh_its_copies_at_the_same_time() -> TestResult {
     for (name, arguments) in [
         ("ready", json!({ "owner": "o" })),
@@ -1163,7 +1211,7 @@ fn a_repo_that_is_wrong_or_comes_with_an_owner_is_an_error() -> TestResult {
     let fixture = Fixture::new()?;
     filled(&fixture, "o/r")?;
     let mut server = Server::start(&fixture, &REPOSITORY, None)?;
-    for name in ["ready", "blocked", "milestone", "list"] {
+    for name in ["ready", "blocked", "milestone", "list", "search", "prs"] {
         let result = server.call(name, &json!({ "repo": "o/r", "owner": "o" }))?;
         let text = error_of(&result)?;
         assert!(text.contains("either `repo` or `owner`"), "{name}: {text}");
