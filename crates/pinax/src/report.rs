@@ -1,6 +1,7 @@
 //! Who uses the quota: one UTC day of the call log of the wrapper and of the
 //! refresh log of the mirror, as `github-quota report` shows the former, and
-//! with the query log what the mirror answered for that cost.
+//! with the query log what the mirror answered for that cost, and from the
+//! `errors.log` of the wrapper the writes it could not mark stale.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -75,6 +76,7 @@ pub struct Report {
     pub answers: Answers,
     pub not_mirrored: NotMirrored,
     pub not_cached: NotCached,
+    pub not_marked: NotMarked,
     /// The hours with a call, a refresh or an answer, in order.
     pub hours: Vec<Hour>,
 }
@@ -295,6 +297,23 @@ pub struct NotCached {
     pub reasons: Vec<ReasonCount>,
 }
 
+/// The writes through the wrapper after which the copy could not be marked
+/// stale, one for each repository of a `gh` call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotMarked {
+    pub writes: u64,
+    /// The most frequent first, then by repository and reason.
+    pub groups: Vec<MarkFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkFailure {
+    /// `<host>/<owner>/<repo>`; `None` when the wrapper could not name one.
+    pub repo: Option<String>,
+    pub reason: String,
+    pub writes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReasonCount {
     /// As in the log, `no-store` and `refresh` without their repository.
@@ -507,7 +526,8 @@ fn is_day(day: &str) -> bool {
 }
 
 /// The report of `day` (`None`: today, UTC). Then removes the daily files of
-/// the three logs that are older than 14 days.
+/// the three logs that are older than 14 days, and the lines of that age of
+/// `errors.log`.
 ///
 /// # Errors
 ///
@@ -525,10 +545,20 @@ pub fn report(day: Option<&str>) -> Result<Report, Error> {
     let call_log = read_day(calls.as_deref(), &day).map_err(Error::Io)?;
     let refresh_log = read_day(refreshes.as_deref(), &day).map_err(Error::Io)?;
     let query_log = read_day(queries.as_deref(), &day).map_err(Error::Io)?;
+    let errors = calls
+        .as_deref()
+        .map_or_else(|| Ok(String::new()), wrapper::read_errors)
+        .map_err(Error::Io)?;
     for directory in [calls, refreshes, queries].into_iter().flatten() {
         wrapper::prune_logs(&directory, now);
     }
-    Ok(Report::new(day, &call_log, &refresh_log, &query_log))
+    Ok(Report::new(
+        day,
+        &call_log,
+        &refresh_log,
+        &query_log,
+        &errors,
+    ))
 }
 
 /// The repositories of one UTC day that were asked for at least
@@ -623,7 +653,8 @@ fn read_day(directory: Option<&Path>, day: &str) -> io::Result<String> {
 }
 
 impl Report {
-    fn new(day: String, call_log: &str, refresh_log: &str, query_log: &str) -> Self {
+    fn new(day: String, call_log: &str, refresh_log: &str, query_log: &str, errors: &str) -> Self {
+        let not_marked = NotMarked::of(errors, &day);
         let entries = entries(call_log, &day);
         let mut hours: BTreeMap<u8, Vec<&Entry>> = BTreeMap::new();
         for entry in &entries {
@@ -692,6 +723,7 @@ impl Report {
             answers,
             not_mirrored: NotMirrored::of(&entries),
             not_cached: NotCached::of(&entries),
+            not_marked,
             hours,
             day,
         }
@@ -864,6 +896,62 @@ impl NotCached {
             calls: reasons.len() as u64,
             reasons: reason_counts(reasons.into_iter()),
         }
+    }
+}
+
+impl NotMarked {
+    /// The lines of `errors.log` of `day` about a write.
+    fn of(errors: &str, day: &str) -> Self {
+        let failures = errors.lines().filter_map(|line| {
+            let (time, message) = line.split_once('\t')?;
+            if !is_time(time) || !time.starts_with(day) {
+                return None;
+            }
+            let message = message.strip_prefix(wrapper::NOT_MARKED)?;
+            Some(match message.split_once(": ") {
+                Some((repo, reason)) if repo.split('/').count() == 3 && !repo.contains(' ') => {
+                    (Some(repo), reason)
+                }
+                _ => (None, message),
+            })
+        });
+        let groups: Vec<MarkFailure> = tally(failures, |(repo, reason)| {
+            format!("{}  {reason}", repo.unwrap_or_default())
+        })
+        .into_iter()
+        .map(|((repo, reason), writes)| MarkFailure {
+            repo: repo.map(str::to_owned),
+            reason: reason.to_owned(),
+            writes,
+        })
+        .collect();
+        Self {
+            writes: groups.iter().map(|group| group.writes).sum(),
+            groups,
+        }
+    }
+}
+
+/// The lines under the totals of the day, none without such a write.
+impl fmt::Display for NotMarked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.writes == 0 {
+            return Ok(());
+        }
+        let plural = if self.writes == 1 { "" } else { "s" };
+        writeln!(f, "not marked stale: {} write{plural}", self.writes)?;
+        for MarkFailure {
+            repo,
+            reason,
+            writes,
+        } in &self.groups
+        {
+            match repo {
+                Some(repo) => writeln!(f, "{writes:>6}  {repo}: {reason}")?,
+                None => writeln!(f, "{writes:>6}  {reason}")?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1234,7 +1322,11 @@ impl fmt::Display for Report {
             self.mirror.write_charged(f)?;
         }
         write_balance(f, "", self.answers, self.mirror)?;
-        write!(f, "{}{}", self.not_mirrored, self.not_cached)?;
+        write!(
+            f,
+            "{}{}{}",
+            self.not_mirrored, self.not_cached, self.not_marked
+        )?;
         for hour in &self.hours {
             writeln!(f, "\n{:02}:00 UTC: {}", hour.hour, hour.calls)?;
             if hour.calls.total > 0 {
