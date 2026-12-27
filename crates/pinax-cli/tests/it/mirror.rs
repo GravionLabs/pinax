@@ -2514,3 +2514,130 @@ fn status_over_an_owner_without_a_copy_is_empty_and_with_a_repository_exits_2() 
     assert_eq!(out.status.code(), Some(2));
     Ok(())
 }
+
+fn refreshed_names(answer: &Value) -> Vec<&str> {
+    answer["refreshed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|one| one["repo"].as_str())
+        .collect()
+}
+
+#[test]
+fn refresh_over_an_owner_refreshes_every_copy_by_name() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/a"])?;
+    empty_store(&fixture, "empty")?;
+    let requests = fixture.requests().len();
+
+    let text = fixture.text(&["refresh", "--owner", "O"])?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for (line, repo) in lines.iter().zip(["o/a", "o/r", "o/r2"]) {
+        assert!(
+            line.starts_with(&format!("{repo}: incremental: REST calls ")),
+            "{text}"
+        );
+        assert!(line.contains(", GraphQL points "), "{text}");
+    }
+    let asked = fixture.requests().split_off(requests);
+    assert_ne!(asked, Vec::<String>::new());
+    assert!(
+        !asked
+            .iter()
+            .any(|one| one.contains("/o/empty") || one.contains("/p/")),
+        "{asked:?}"
+    );
+    assert!(database(&fixture, "empty").is_file(), "not removed");
+
+    let answer = owner_json(
+        &fixture,
+        "refresh-owner",
+        &["refresh", "--owner", "github.com/o"],
+    )?;
+    assert_eq!(answer["owner"], "github.com/o");
+    assert_eq!(answer["failed"], json!([]));
+    assert_eq!(refreshed_names(&answer), ["o/a", "o/r", "o/r2"]);
+    assert_eq!(answer["refreshed"][0]["outcome"], "incremental");
+    assert!(answer["refreshed"][0]["rest_calls"].as_u64() > Some(0));
+    Ok(())
+}
+
+#[test]
+fn refresh_over_an_owner_names_what_failed_refreshes_the_others_and_exits_1() -> TestResult {
+    let fixture = two_repositories()?;
+    fixture.text(&["refresh", "--repo", "o/a"])?;
+    let broken = database(&fixture, "broken");
+    fs::create_dir_all(broken.parent().ok_or("no parent")?)?;
+    fs::write(&broken, "not a database, only some text".repeat(10))?;
+    fs::write(fixture.root.join("broken"), "r 404\n")?;
+
+    let out = fixture.pinax(&["refresh", "--owner", "o"])?;
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let repos: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once(": ").map(|(repo, _)| repo))
+        .collect();
+    assert_eq!(repos, ["o/a", "o/r2"], "{text}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("pinax: o/broken: failed: "), "{said}");
+    assert!(said.contains("pinax: o/r: failed: "), "{said}");
+    assert!(said.contains("404"), "{said}");
+    assert!(database(&fixture, "r").is_file(), "the copy stays");
+
+    let out = fixture.pinax(&["refresh", "--owner", "o", "--json"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let answer: Value = serde_json::from_slice(&out.stdout)?;
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../schema/refresh-owner.schema.json"))?;
+    check(&answer, &schema)?;
+    assert_eq!(refreshed_names(&answer), ["o/a", "o/r2"]);
+    assert_eq!(answer["failed"][0]["repo"], "o/broken");
+    assert_eq!(answer["failed"][1]["repo"], "o/r");
+    assert!(
+        answer["failed"][1]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("404"))
+    );
+    Ok(())
+}
+
+#[test]
+fn refresh_over_an_owner_without_a_copy_says_so_and_creates_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    assert_eq!(
+        fixture.text(&["refresh", "--owner", "nobody"])?,
+        "nothing to refresh: no copy of github.com/nobody\n"
+    );
+    let answer = owner_json(&fixture, "refresh-owner", &["refresh", "--owner", "nobody"])?;
+    assert_eq!(
+        answer,
+        json!({ "owner": "github.com/nobody", "refreshed": [], "failed": [] })
+    );
+    assert!(!fixture.root.join("pinax/github.com/nobody").exists());
+    assert_eq!(fixture.requests(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn refresh_over_an_owner_with_an_excluded_option_exits_2() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (option, named) in [
+        (&["--repo", "o/r"][..], "--repo"),
+        (&["--missing"], "--missing"),
+        (&["--full"], "--full"),
+        (&["--day", "2026-01-15"], "--day"),
+    ] {
+        let out = fixture.pinax(&[&["refresh", "--owner", "o"], option].concat())?;
+        assert_eq!(out.status.code(), Some(2), "{option:?}");
+        assert!(out.stdout.is_empty(), "{option:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(named), "{option:?}: {said}");
+    }
+    assert_eq!(fixture.requests(), Vec::<String>::new());
+    Ok(())
+}
