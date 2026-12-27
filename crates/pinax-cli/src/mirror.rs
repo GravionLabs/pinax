@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
@@ -766,19 +768,41 @@ fn is_false(value: &bool) -> bool {
 
 /// The store, refreshed first when it is older than `--max-age`. During an
 /// outage of GitHub it is the copy as it is, when there is one, and stderr says
-/// so; `repo` names the repository there, for a query over many.
+/// so; `repo` names the repository there, for a call that chose it.
 pub(crate) fn current(
-    mut mirror: Mirror,
+    mirror: Mirror,
     account: Option<String>,
     max_age: Option<u64>,
     repo: Option<&str>,
 ) -> Result<Current, Failure> {
+    let (current, said) = current_unsaid(mirror, account, max_age, repo)?;
+    say(said.as_deref());
+    Ok(current)
+}
+
+/// The lines of [`current_unsaid`] on standard error.
+fn say(said: Option<&str>) {
+    if let Some(text) = said {
+        // The MCP server goes on when nobody reads its stderr.
+        let _ = std::io::stderr().write_all(text.as_bytes());
+    }
+}
+
+/// [`current`], with the line of an answer from the copy returned instead of
+/// written.
+fn current_unsaid(
+    mut mirror: Mirror,
+    account: Option<String>,
+    max_age: Option<u64>,
+    repo: Option<&str>,
+) -> Result<(Current, Option<String>), Failure> {
     announce_first_sync(&mirror);
     let Err(error) = mirror.refresh_by_age_in(&Process, account, max_age) else {
-        return Ok(Current {
+        let current = Current {
             mirror,
             stale: false,
-        });
+        };
+        return Ok((current, None));
     };
     if error.is_outage() {
         let status = mirror.status()?;
@@ -793,12 +817,11 @@ pub(crate) fn current(
                 &mut text,
                 &format!("answered from the copy of {time} ({age} old): {error}"),
             );
-            // The MCP server goes on when nobody reads its stderr.
-            let _ = std::io::stderr().write_all(text.as_bytes());
-            return Ok(Current {
+            let current = Current {
                 mirror,
                 stale: true,
-            });
+            };
+            return Ok((current, Some(text)));
         }
     }
     discard_unfilled(mirror);
@@ -1100,7 +1123,59 @@ pub(crate) struct Merged<T> {
     failed: Vec<Failed>,
 }
 
-/// Refreshes each store of `owner` by `max_age`, then asks them together. Each
+/// How many copies of an owner are refreshed at once: as many as one refresh
+/// reads blockers at once.
+const OWNER_REFRESHES: usize = 4;
+
+/// What [`current_unsaid`] returns for one store of an owner.
+type Unsaid = Result<(Current, Option<String>), Failure>;
+
+/// [`current_unsaid`] of each store, up to [`OWNER_REFRESHES`] at once, each
+/// with the name of its repository and in the order of `mirrors`.
+fn current_of_each(
+    mirrors: Vec<Mirror>,
+    account: Option<&str>,
+    max_age: Option<u64>,
+) -> Vec<(String, Unsaid)> {
+    let threads = mirrors.len().min(OWNER_REFRESHES);
+    // A store is not `Sync`: each goes to the one thread that takes it.
+    let queue = Mutex::new(mirrors.into_iter().enumerate());
+    let mut done: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        // The queue is free again before the refresh.
+                        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                        let Some((at, mirror)) = next else {
+                            return done;
+                        };
+                        let repo = mirror.full_name();
+                        let account = account.map(str::to_owned);
+                        let current = current_unsaid(mirror, account, max_age, Some(&repo));
+                        done.push((at, repo, current));
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_by_key(|&(at, ..)| at);
+    done.into_iter()
+        .map(|(_, repo, current)| (repo, current))
+        .collect()
+}
+
+/// Refreshes each store of `owner` by `max_age`, several at once, then asks them
+/// together. Each
 /// answer is logged as `name`, asked through `interface`. A store that fails to
 /// refresh or to answer is listed as failed. Returns also whether no
 /// repository answered or failed.
@@ -1121,11 +1196,11 @@ fn over<T>(
         )));
     }
     let (mut copies, mut stale, mut failed) = (Vec::new(), Vec::new(), Vec::new());
-    for mirror in mirrors {
-        let repo = mirror.full_name();
-        let account = account.map(str::to_owned);
-        match current(mirror, account, max_age, Some(&repo)) {
-            Ok(current) => {
+    for (repo, current) in current_of_each(mirrors, account, max_age) {
+        match current {
+            Ok((current, said)) => {
+                // Here, not in the threads: in the order of the repositories.
+                say(said.as_deref());
                 if current.stale {
                     stale.push(repo);
                 }
