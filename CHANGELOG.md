@@ -5,7 +5,51 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.25.0] — 2026-12-27
+
+### Bug Fixes
+- **wrapper**: A gh api read that GitHub refuses is asked once, not twice (#275)
+- **sync**: Remove an issue GitHub no longer has from the copy (#279)
+- **sync**: Name the new repository when a renamed one answers 301 (#281)
+- **cli**: Search snippets and issue references read the same in every text output (#293)
+
+
+### Documentation
+- AGENTS.md is audited, and CI keeps it small (#307) (#309)
+
+
+### Features
+- **cli**: Pinax status --owner lists every copy of an owner (#241)
+- **wrapper**: Gh api --paginate of an answer with one page is a free conditional read (#242)
+- **cli**: Pinax show and tree of a pull request say so (#280)
+- **library**: The queries over an owner are in the library (#283)
+- **wrapper**: Gh pr view --json mergeCommit is a free conditional read (#285)
+- **wrapper**: Wrapper-status says when the Windows gh.exe copy is another build (#287)
+- **cli**: Pinax refresh --owner brings every copy of an owner up to date (#294)
+- **cli**: A first sync says on stderr what it does (#295)
+- **wrapper**: The call log says what a pr view named that the copy lacks (#298)
+- **report**: Show the writes that could not be marked stale (#292)
+- **cli**: List, search and prs take --owner (#297)
+- **cli**: Pinax milestone lists by title and takes --state (#300)
+- **mcp**: List takes status, a graph tool, and every argument has a description (#299)
+- **cli**: Pinax pr <n> and the MCP tool pr show one pull request (#302)
+
+
+### Performance
+- **wrapper**: Gh api rate_limit runs without the ETag cache (#276)
+- **sync**: A full resync reads issues, pull requests and comments at the same time (#282)
+- **cli**: A query over an owner refreshes its copies at the same time (#296)
+
+
+### Refactoring
+- **library**: Name the owner example of the library page `owner` (#304)
+
+
 ## [0.24.0] — 2026-12-25
+
+### Documentation
+- Update CHANGELOG.md for v0.24.0 [skip ci]
+
 
 ### Features
 - **report**: The quota of the token as GitHub counts it, beside the local estimate (#238)
