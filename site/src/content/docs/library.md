@@ -9,6 +9,8 @@ The CLI is a thin shell over the library `pinax`, which other tools embed.
 cargo add pinax --git https://github.com/GravionLabs/pinax
 ```
 
+pinax needs Rust 1.100.1 or newer. Cargo refuses to build it with an older compiler and names that version.
+
 ## What pinax is and is not
 
 pinax is a read copy of the issues of GitHub repositories, with a [`gh` wrapper](/gh-wrapper), for one machine. It is no service: nothing runs while nobody asks. It is no dispatcher: it hands out no work and starts no agent.
