@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{io, process, thread};
 
-use pinax::{Interface, IssuesFilter, Mirror, RefreshOptions};
+use pinax::{Interface, IssuesFilter, Mirror, PullRequestsFilter, RefreshOptions};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -297,13 +297,41 @@ const TOOLS: [Tool; 12] = [
     Tool {
         name: "prs",
         description: "Pull requests with the issues they close, the most recently updated \
-                      first; state is open unless named; with owner those of every copy of \
-                      the owner; replaces `gh pr list`",
+                      first; state is open unless named; only those with every one of the \
+                      labels, the base and head branch, the author, draft or not and the \
+                      issue they close; with owner those of every copy of the owner, \
+                      without closes; replaces `gh pr list`",
         arguments: &[
             optional(
                 "state",
                 "string",
                 "Which pull requests by their state; open when left out",
+            ),
+            optional(
+                "labels",
+                "array",
+                "Only pull requests with every one of these labels, in any case",
+            ),
+            optional(
+                "base",
+                "string",
+                "Only pull requests that merge into this branch",
+            ),
+            optional("head", "string", "Only pull requests of this branch"),
+            optional(
+                "author",
+                "string",
+                "Only pull requests of this login, in any case",
+            ),
+            optional(
+                "draft",
+                "boolean",
+                "Only drafts with true, only the others with false; both when left out",
+            ),
+            optional(
+                "closes",
+                "integer",
+                "Only pull requests that close this issue",
             ),
             optional(
                 "limit",
@@ -497,6 +525,13 @@ struct GraphArguments {
 struct PrsArguments {
     #[serde(default)]
     state: PrState,
+    #[serde(default)]
+    labels: Vec<String>,
+    base: Option<String>,
+    head: Option<String>,
+    author: Option<String>,
+    draft: Option<bool>,
+    closes: Option<u64>,
     limit: Option<usize>,
     owner: Option<String>,
 }
@@ -554,7 +589,7 @@ impl Server {
         let repo = repo.as_ref();
         Some(match name {
             "list" => arguments_of(arguments).and_then(|asked| self.list(repo, asked)),
-            "prs" => arguments_of(arguments).and_then(|asked| self.prs(repo, &asked)),
+            "prs" => arguments_of(arguments).and_then(|asked| self.prs(repo, asked)),
             "pr" => arguments_of(arguments).and_then(|Number { nr }| {
                 self.asked(name, repo, |mirror| {
                     value(&found_pull_request(mirror, nr, mirror.pull_request(nr)?)?)
@@ -706,23 +741,43 @@ impl Server {
         self.asked("list", repo, |mirror| value(&issues(mirror, &filter)?))
     }
 
-    fn prs(&self, repo: Option<&Repository>, arguments: &PrsArguments) -> Result<Value, Failure> {
-        let &PrsArguments {
+    fn prs(&self, repo: Option<&Repository>, arguments: PrsArguments) -> Result<Value, Failure> {
+        let PrsArguments {
             state,
+            labels,
+            base,
+            head,
+            author,
+            draft,
+            closes,
             limit,
-            ref owner,
+            owner,
         } = arguments;
+        if owner.is_some() && closes.is_some() {
+            return Err(Failure::Usage(
+                "invalid arguments: name either `closes` or `owner`".to_owned(),
+            ));
+        }
+        let filter = PullRequestsFilter {
+            state: state.into(),
+            labels,
+            base,
+            head,
+            author,
+            draft,
+            closes,
+            limit,
+        };
         if let Some(owner) = owner {
             return value(&prs_of_owner(
-                &self.owner(owner)?,
+                &self.owner(&owner)?,
                 self.account.as_deref(),
                 None,
                 Interface::Mcp,
-                state,
-                limit,
+                &filter,
             )?);
         }
-        self.asked("prs", repo, |mirror| value(&prs(mirror, state, limit)?))
+        self.asked("prs", repo, |mirror| value(&prs(mirror, &filter)?))
     }
 
     fn search(

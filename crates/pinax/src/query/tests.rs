@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::store::{
-    BlockerState, PullRequest, PullRequestState, RefreshState, Stale, SyncState, Update,
+    BlockerState, Label, PullRequest, PullRequestState, RefreshState, Stale, SyncState, Update,
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -832,7 +832,11 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
         stale: Stale::default(),
     })?;
     let numbers = |state, limit| -> Result<Vec<u64>> {
-        let filter = PullRequestsFilter { state, limit };
+        let filter = PullRequestsFilter {
+            state,
+            limit,
+            ..PullRequestsFilter::default()
+        };
         let answer = mirror.pull_requests(&filter)?;
         assert_eq!(answer.as_of.as_deref(), Some("2026-12-20T10:00:00Z"));
         Ok(answer.result.iter().map(|found| found.number).collect())
@@ -847,5 +851,134 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
         numbers(PullRequestStateFilter::default(), Some(0))?,
         Vec::<u64>::new()
     );
+    Ok(())
+}
+
+/// A pull request that has something for every filter to match.
+fn narrowable(number: u64) -> PullRequest {
+    PullRequest {
+        is_draft: true,
+        author: Some("Octocat".to_owned()),
+        labels: ["Bug", "ready"]
+            .map(|name| Label {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                color: "000000".to_owned(),
+                description: None,
+            })
+            .to_vec(),
+        closes: vec![
+            IssueRef {
+                repo: "other".to_owned(),
+                number: 8,
+            },
+            IssueRef {
+                repo: "pinax".to_owned(),
+                number: 7,
+            },
+        ],
+        ..pull_request(number, PullRequestState::Open, "2026-12-03T00:00:00Z")
+    }
+}
+
+#[test]
+fn a_pull_request_matches_when_it_meets_every_filter_that_is_set() {
+    let found = narrowable(1);
+    let all = PullRequestsFilter::default;
+    let labels = |names: &[&str]| PullRequestsFilter {
+        labels: names.iter().map(|&name| name.to_owned()).collect(),
+        ..all()
+    };
+    let base = |base: &str| PullRequestsFilter {
+        base: Some(base.to_owned()),
+        ..all()
+    };
+    let head = |head: &str| PullRequestsFilter {
+        head: Some(head.to_owned()),
+        ..all()
+    };
+    let author = |login: &str| PullRequestsFilter {
+        author: Some(login.to_owned()),
+        ..all()
+    };
+    let draft = |draft| PullRequestsFilter {
+        draft: Some(draft),
+        ..all()
+    };
+    let closes = |number| PullRequestsFilter {
+        closes: Some(number),
+        ..all()
+    };
+    let matches = |filter: PullRequestsFilter| filter.matches(&found, "pinax");
+
+    assert!(matches(all()));
+    assert!(matches(labels(&["bug"])));
+    assert!(matches(labels(&["BUG", "Ready"])));
+    assert!(!matches(labels(&["bug", "docs"])));
+    assert!(matches(base("main")));
+    assert!(!matches(base("Main")));
+    assert!(matches(head("feat/x")));
+    assert!(!matches(head("feat/X")));
+    assert!(matches(author("octocat")));
+    assert!(!matches(author("hubot")));
+    assert!(matches(draft(true)));
+    assert!(!matches(draft(false)));
+    assert!(matches(closes(7)));
+    // Issue 8 is one of another repository.
+    assert!(!matches(closes(8)));
+    let unnamed = PullRequest {
+        author: None,
+        ..narrowable(2)
+    };
+    assert!(!author("octocat").matches(&unnamed, "pinax"));
+
+    let together = PullRequestsFilter {
+        labels: vec!["bug".to_owned()],
+        base: Some("main".to_owned()),
+        head: Some("feat/x".to_owned()),
+        author: Some("octocat".to_owned()),
+        draft: Some(true),
+        closes: Some(7),
+        ..all()
+    };
+    assert!(matches(together.clone()));
+    assert!(!matches(PullRequestsFilter {
+        state: PullRequestStateFilter::Merged,
+        ..together.clone()
+    }));
+    assert!(!matches(PullRequestsFilter {
+        base: Some("dev".to_owned()),
+        ..together
+    }));
+}
+
+#[test]
+fn the_limit_counts_the_pull_requests_the_filters_leave() -> TestResult {
+    let root = TempDir::new()?;
+    let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
+    let newer = pull_request(1, PullRequestState::Open, "2026-12-04T00:00:00Z");
+    mirror.apply(&Update {
+        milestones: None,
+        repository: None,
+        issues: Vec::new(),
+        comments: Vec::new(),
+        pull_requests: vec![newer, narrowable(2), narrowable(3)],
+        blockers: BTreeMap::new(),
+        replace_all: false,
+        removed: std::collections::BTreeSet::new(),
+        lists: true,
+        state: SyncState::default(),
+        refresh: RefreshState::default(),
+        stale: Stale::default(),
+    })?;
+
+    let answer = mirror.pull_requests(&PullRequestsFilter {
+        closes: Some(7),
+        limit: Some(1),
+        ..PullRequestsFilter::default()
+    })?;
+
+    let numbers: Vec<u64> = answer.result.iter().map(|found| found.number).collect();
+    assert_eq!(numbers, [3]);
     Ok(())
 }
