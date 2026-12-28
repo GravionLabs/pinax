@@ -1,0 +1,40 @@
+# cargo-deny checks the dependencies: advisories, licenses, bans and sources. CI runs it (job `deny` of
+# .github/workflows/ci.yml); by hand: `cargo deny --all-features --locked check`.
+
+[graph]
+# The targets of the released archives (.github/workflows/release-binaries.yml).
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+# An advisory is ignored only with `id` and `reason`: why it does not apply and what removes the entry.
+ignore = []
+
+[licenses]
+# What the dependency graph uses; all of them fit `MIT OR Apache-2.0`. Another license is added after a review.
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+]
+
+[bans]
+# Two versions of a crate come from what the dependencies ask for, which this repository does not decide.
+multiple-versions = "allow"
+# `pinax-cli` names the library by its path alone, which cargo-deny counts as a wildcard.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
