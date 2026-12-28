@@ -60,7 +60,7 @@ A store that was never refreshed is no copy, `Mirror::is_refreshed` tells. `Mirr
 | Method | Answer |
 | --- | --- |
 | `refresh` | Brings the copy up to date, see [Refresh and freshness](/refresh). Returns the outcome and the cost. |
-| `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready` and to a milestone (with the work below its open Features); its `kinds` and `hold_labels` replace what counts as such. `pinax::sync::configured_ready_filter` returns the filter with the [settings of the user](/configuration#what-ready-lists). |
+| `ready` | The open PBIs and Bugs that nothing holds back. `ReadyFilter` narrows them to the label `ready`, to issues without an assignee (`unassigned`, `false` by default) and to a milestone (with the work below its open Features); its `kinds` and `hold_labels` replace what counts as such. `pinax::sync::configured_ready_filter` returns the filter with the [settings of the user](/configuration#what-ready-lists). |
 | `blocked` | Open issues with their open or unknown blockers, as `owner/repo#n`. |
 | `show` | One issue with links, comments and the [details](#issue-details) of author, milestone, labels and assignees. `parent` is the `IssueRef` of its parent, also in another repository, or `None`. |
 | `tree` | An issue and its sub-issues with state and level. |

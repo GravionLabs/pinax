@@ -66,6 +66,10 @@ pub struct IssueSummary {
     pub state: State,
     pub labels: Vec<String>,
     pub milestone: Option<String>,
+    /// The logins it is assigned to.
+    pub assignees: Vec<String>,
+    /// When it was last updated, as RFC 3339.
+    pub updated_at: String,
     /// The open pull requests that close it; only [`Mirror::ready`] reads
     /// them, and the field is left out of the JSON when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -86,6 +90,8 @@ impl From<&Issue> for IssueSummary {
             state: issue.state,
             labels: issue.labels.clone(),
             milestone: issue.milestone.clone(),
+            assignees: issue.assignees.clone(),
+            updated_at: issue.updated_at.clone(),
             pull_requests: Vec::new(),
             unblocks: None,
         }
@@ -118,6 +124,8 @@ pub struct ReadyFilter {
     /// An issue with one of these labels, in any case, is left out; a `*` at
     /// the end matches any rest. Empty: no label holds an issue back.
     pub hold_labels: Vec<String>,
+    /// Only issues without an assignee.
+    pub unassigned: bool,
     pub order: ReadyOrder,
 }
 
@@ -128,6 +136,7 @@ impl Default for ReadyFilter {
             milestone: None,
             kinds: READY_KINDS.map(str::to_owned).into(),
             hold_labels: HOLD_LABELS.map(str::to_owned).into(),
+            unassigned: false,
             order: ReadyOrder::Number,
         }
     }
@@ -473,6 +482,7 @@ impl Mirror {
                         || filter.kinds.iter().any(|kind| is_kind(issue, kind)))
                     && !is_held(issue, &filter.hold_labels)
                     && (!filter.ready_label || has_ready_label(issue))
+                    && (!filter.unassigned || issue.assignees.is_empty())
                     && in_milestone
                         .as_ref()
                         .is_none_or(|numbers| numbers.contains(&issue.number))

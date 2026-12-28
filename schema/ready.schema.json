@@ -58,7 +58,9 @@
         "level",
         "state",
         "labels",
-        "milestone"
+        "milestone",
+        "assignees",
+        "updated_at"
       ],
       "additionalProperties": false,
       "properties": {
@@ -92,6 +94,17 @@
             "string",
             "null"
           ]
+        },
+        "assignees": {
+          "type": "array",
+          "description": "The logins the issue is assigned to.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "When the issue was last updated, RFC 3339."
         },
         "pull_requests": {
           "description": "The open pull requests that close the issue, by number; left out when there are none.",

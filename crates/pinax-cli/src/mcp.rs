@@ -99,6 +99,11 @@ const TOOLS: [Tool; 12] = [
                 "Only the issues with the label ready",
             ),
             optional(
+                "unassigned",
+                "boolean",
+                "Only the issues without an assignee",
+            ),
+            optional(
                 "milestone",
                 "string",
                 "Only the issues of this milestone (title, M<n> or version) and those below its open Features",
@@ -430,6 +435,8 @@ struct Number {
 struct ReadyArguments {
     #[serde(default)]
     labeled_ready: bool,
+    #[serde(default)]
+    unassigned: bool,
     milestone: Option<String>,
     owner: Option<String>,
     #[serde(default)]
@@ -562,11 +569,12 @@ impl Server {
             "ready" => arguments_of(arguments).and_then(
                 |ReadyArguments {
                      labeled_ready,
+                     unassigned,
                      milestone,
                      owner,
                      sort,
                  }| {
-                    let filter = ready_filter(labeled_ready, milestone, sort)?;
+                    let filter = ready_filter(labeled_ready, unassigned, milestone, sort)?;
                     if let Some(owner) = owner {
                         return value(&ready_of_owner(
                             &self.owner(&owner)?,

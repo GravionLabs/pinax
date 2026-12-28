@@ -92,13 +92,15 @@ pinax ready --labeled-ready --milestone M3
 | Option | Meaning |
 | --- | --- |
 | `--labeled-ready` | Only the issues with the label `ready`. |
+| `--unassigned` | Only the issues without an assignee. |
 | `--milestone <title>` | Only the issues of that milestone and those below its open Features. The milestone is found as by [`milestone`](#milestone); an unknown one exits 1. |
 | `--sort <number\|unblocks>` | The order, `number` by default. `unblocks` lists first the issues that the most open issues wait for, then by number. |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
 - With `--sort unblocks`, each issue has in `unblocks` the number of open issues of its repository that wait for it, directly or through other open issues, each counted once; a cycle of blockers ends the count. The text line ends with `(unblocks <n>)` when it is not 0. With `--owner` the order is over all repositories. `--milestone` narrows the list, not the count.
 - It checks neither the label `ready` nor `Requires:` lines.
-- `--labeled-ready` and `--milestone` together keep the issues that meet both.
+- `--labeled-ready`, `--unassigned` and `--milestone` together keep the issues that meet all of them.
+- Without `--unassigned` an assigned issue is listed too. In JSON, each issue of `ready`, `blocked` and `milestone <title>` names its `assignees` and its `updated_at`.
 - An issue that an open pull request closes stays in the list and carries `pull_requests` as `show` does, so that nobody starts it twice.
 
 ### blocked
@@ -382,7 +384,7 @@ With `--owner`, `list`, `ready`, `blocked`, `milestone`, `search` and `prs` add 
 `as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). The queries add `"stale": true` when GitHub [could not be reached](/refresh#when-github-cannot-be-reached) and the answer is from the copy; the field is left out otherwise. For example:
 
 ```json
-{"as_of":"2026-01-15T09:30:00Z","result":[{"number":12,"title":"[PBI] feat: an example","level":"PBI","state":"open","labels":[],"milestone":null}]}
+{"as_of":"2026-01-15T09:30:00Z","result":[{"number":12,"title":"[PBI] feat: an example","level":"PBI","state":"open","labels":[],"milestone":null,"assignees":[],"updated_at":"2026-01-14T17:05:00Z"}]}
 ```
 
 ## Exit codes

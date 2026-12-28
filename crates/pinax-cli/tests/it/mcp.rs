@@ -263,6 +263,7 @@ fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
     let properties = &ready["inputSchema"]["properties"];
     assert_eq!(properties["labeled_ready"]["type"], "boolean");
     assert_eq!(properties["milestone"]["type"], "string");
+    assert_eq!(properties["unassigned"]["type"], "boolean");
     assert_eq!(ready["inputSchema"]["required"], json!([]));
 
     assert_eq!(numbers(&server.call("ready", &json!({}))?), [2, 4]);
@@ -280,6 +281,9 @@ fn ready_takes_its_label_and_milestone_arguments() -> TestResult {
     )?;
     assert_eq!(numbers(&both), Vec::<u64>::new());
     assert_eq!(both["isError"], Value::Null);
+
+    let free = server.call("ready", &json!({ "unassigned": true }))?;
+    assert_eq!(numbers(&free), Vec::<u64>::new());
 
     let unknown = server.call("ready", &json!({ "milestone": "M9" }))?;
     assert_eq!(unknown["isError"], true);
