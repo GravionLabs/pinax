@@ -144,6 +144,8 @@ enum Verb {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
         #[command(flatten)]
+        narrow: PrNarrow,
+        #[command(flatten)]
         scope: Scope,
         #[command(flatten)]
         query: Query,
@@ -312,6 +314,45 @@ struct Narrow {
     /// Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
     #[arg(long, value_name = "TIME", value_parser = since::parse)]
     updated_since: Option<SystemTime>,
+}
+
+/// The filters of `prs` beside its state and limit.
+#[derive(Args)]
+struct PrNarrow {
+    /// Only pull requests with this label, in any case; repeat for all of
+    /// several
+    #[arg(long = "label", value_name = "NAME")]
+    labels: Vec<String>,
+    /// Only pull requests that merge into this branch
+    #[arg(long, value_name = "BRANCH")]
+    base: Option<String>,
+    /// Only pull requests of this branch
+    #[arg(long, value_name = "BRANCH")]
+    head: Option<String>,
+    /// Only pull requests of this login, in any case
+    #[arg(long, value_name = "LOGIN")]
+    author: Option<String>,
+    /// Only drafts; with --draft=false only the others
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    draft: Option<bool>,
+    /// Only pull requests that close this issue
+    #[arg(long, value_name = "NR", conflicts_with = "owner")]
+    closes: Option<u64>,
+}
+
+impl PrNarrow {
+    fn filter(self, state: PrState, limit: Option<usize>) -> PullRequestsFilter {
+        PullRequestsFilter {
+            state: state.into(),
+            labels: self.labels,
+            base: self.base,
+            head: self.head,
+            author: self.author,
+            draft: self.draft,
+            closes: self.closes,
+            limit,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1066,14 +1107,9 @@ fn list(query: &Query, scope: Scope, filter: &IssuesFilter) -> Result<String, Fa
 /// The answer of `prs` and of the MCP tool.
 pub(crate) fn prs(
     mirror: &Mirror,
-    state: PrState,
-    limit: Option<usize>,
+    filter: &PullRequestsFilter,
 ) -> Result<Answer<Vec<PullRequest>>, Failure> {
-    let filter = PullRequestsFilter {
-        state: state.into(),
-        limit,
-    };
-    Ok(mirror.pull_requests(&filter)?)
+    Ok(mirror.pull_requests(filter)?)
 }
 
 /// `pr`: one pull request with all its fields.
@@ -1138,13 +1174,12 @@ fn pull_request_detail(own: &str, pull_request: &PullRequest) -> String {
 fn prs_command(
     query: &Query,
     scope: Scope,
-    state: PrState,
-    limit: Option<usize>,
+    filter: &PullRequestsFilter,
 ) -> Result<String, Failure> {
     if let Some(owner) = scope.owner {
-        return print_prs(&owner, query, state, limit);
+        return print_prs(&owner, query, filter);
     }
-    let answer = asked(query, "prs", |mirror| prs(mirror, state, limit))?;
+    let answer = asked(query, "prs", |mirror| prs(mirror, filter))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for pull_request in &answer.result {
@@ -1499,15 +1534,10 @@ pub(crate) fn prs_of_owner(
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
-    state: PrState,
-    limit: Option<usize>,
+    filter: &PullRequestsFilter,
 ) -> Result<Merged<Vec<InRepo<PullRequest>>>, Failure> {
-    let filter = PullRequestsFilter {
-        state: state.into(),
-        limit,
-    };
     let (answer, _) = over(owner, account, max_age, (interface, "prs"), |mirrors| {
-        Ok(pull_requests_across(mirrors, &filter))
+        Ok(pull_requests_across(mirrors, filter))
     })?;
     Ok(answer)
 }
@@ -1567,19 +1597,13 @@ fn print_list(owner: &Owner, query: &Query, filter: &IssuesFilter) -> Result<Str
     })
 }
 
-fn print_prs(
-    owner: &Owner,
-    query: &Query,
-    state: PrState,
-    limit: Option<usize>,
-) -> Result<String, Failure> {
+fn print_prs(owner: &Owner, query: &Query, filter: &PullRequestsFilter) -> Result<String, Failure> {
     let answer = prs_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
         Interface::Cli,
-        state,
-        limit,
+        filter,
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
@@ -1964,9 +1988,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
         Verb::Prs {
             state,
             limit,
+            narrow,
             scope,
             query,
-        } => prs_command(&query, scope, state, limit),
+        } => prs_command(&query, scope, &narrow.filter(state, limit)),
         Verb::Refresh {
             full,
             day,

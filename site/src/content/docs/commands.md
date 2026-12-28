@@ -220,13 +220,23 @@ The pull requests of the repository, the most recently updated first; of two upd
 
 ```sh
 pinax prs --state merged --limit 10
+pinax prs --base release/next --label bug
+pinax prs --state all --closes 7
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `--state open\|closed\|merged\|all` | Which pull requests by their state (default: `open`); `closed` includes the merged ones, as `gh pr list --state closed`. |
-| `--limit <n>` | At most this many, the most recently updated (default: all). |
+| `--label <name>` | Only pull requests with this label, in any case; repeat it for all of several. |
+| `--base <branch>` | Only pull requests that merge into this branch, as it is written. |
+| `--head <branch>` | Only pull requests of this branch, as it is written. |
+| `--author <login>` | Only pull requests of this login, in any case. |
+| `--draft`, `--draft=false` | Only drafts, or only the others (default: both). |
+| `--closes <nr>` | Only pull requests that close this issue of the repository; not with `--owner`. |
+| `--limit <n>` | At most this many of those the filters leave, the most recently updated (default: all). |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
+
+A pull request is listed when it matches every filter that is set.
 
 In JSON each pull request has its number, node id, title, state (`open`, `closed` without a merge, or `merged`), draft flag, head and base branch, author, review decision (`null`: none required), URL, timestamps, labels and the issues it closes. Comments, reviews and checks are not mirrored.
 
@@ -237,7 +247,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 - A repository without a [copy](#copies) is not part of it, also not in `failed`, and none at all exits 1.
 - Each is refreshed by `max-age` as for one repository, up to 4 at the same time (so up to 16 requests at once, see [What a refresh reads](/refresh#what-a-refresh-reads)), which can spend the quota of all of them, and the answers are merged: each item carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `list`, `search` and `prs` are ordered by update time over all repositories, the most recently updated first (of two updated at the same time, the higher number first), and `--limit` counts over all.
-- The filters of `list` work with `--owner`, except `--parent`: a number names an issue of one repository, so the two together exit 2. `--milestone` is found in each repository; one without it is left out, and none with it exits 1.
+- The filters of `list` work with `--owner`, except `--parent`: a number names an issue of one repository, so the two together exit 2. The filters of `prs` work with `--owner` too, except `--closes`, for the same reason. `--milestone` is found in each repository; one without it is left out, and none with it exits 1.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
 - A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.

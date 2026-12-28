@@ -41,12 +41,63 @@ impl PullRequestStateFilter {
     }
 }
 
-/// What narrows [`Mirror::pull_requests`].
-#[derive(Debug, Clone, Copy, Default)]
+/// What narrows [`Mirror::pull_requests`]; a pull request has to meet every
+/// filter that is set.
+#[derive(Debug, Clone, Default)]
 pub struct PullRequestsFilter {
     pub state: PullRequestStateFilter,
-    /// At most this many, the newest; all without one.
+    /// Only pull requests with every one of these labels, in any case.
+    pub labels: Vec<String>,
+    /// Only pull requests that merge into this branch, as it is written.
+    pub base: Option<String>,
+    /// Only pull requests of this branch, as it is written.
+    pub head: Option<String>,
+    /// Only pull requests of this login, in any case.
+    pub author: Option<String>,
+    /// Only drafts with `true`, only others with `false`.
+    pub draft: Option<bool>,
+    /// Only pull requests that close this issue of the repository.
+    pub closes: Option<u64>,
+    /// At most this many of those the other filters leave, the newest; all
+    /// without one.
     pub limit: Option<usize>,
+}
+
+impl PullRequestsFilter {
+    /// Whether `pull_request` of the repository `repository`, as
+    /// [`IssueRef::repo`](crate::IssueRef::repo) names it, meets every filter;
+    /// the `limit` is none.
+    pub(super) fn matches(&self, pull_request: &PullRequest, repository: &str) -> bool {
+        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        self.state.matches(pull_request.state)
+            && self
+                .labels
+                .iter()
+                .all(|wanted| pull_request.labels.iter().any(|l| same(&l.name, wanted)))
+            && self
+                .base
+                .as_ref()
+                .is_none_or(|base| pull_request.base_ref_name == *base)
+            && self
+                .head
+                .as_ref()
+                .is_none_or(|head| pull_request.head_ref_name == *head)
+            && self.author.as_ref().is_none_or(|wanted| {
+                pull_request
+                    .author
+                    .as_ref()
+                    .is_some_and(|author| same(author, wanted))
+            })
+            && self
+                .draft
+                .is_none_or(|draft| pull_request.is_draft == draft)
+            && self.closes.is_none_or(|number| {
+                pull_request
+                    .closes
+                    .iter()
+                    .any(|issue| issue.repo == repository && issue.number == number)
+            })
+    }
 }
 
 impl Mirror {
@@ -60,7 +111,7 @@ impl Mirror {
         let (pull_requests, last_refresh) = self.pull_request_snapshot()?;
         let mut selected: Vec<PullRequest> = pull_requests
             .into_values()
-            .filter(|pull_request| filter.state.matches(pull_request.state))
+            .filter(|pull_request| filter.matches(pull_request, self.names().2))
             .collect();
         selected.sort_by(|a, b| (&b.updated_at, b.number).cmp(&(&a.updated_at, a.number)));
         selected.truncate(filter.limit.unwrap_or(usize::MAX));
