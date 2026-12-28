@@ -68,7 +68,7 @@ The [documentation](https://gravionlabs.github.io/pinax/) has the rest:
 
 [AGENTS.md](AGENTS.md) has the rules and the commands that verify a change.
 
-CI tests a pull request on Linux. macOS and Windows run too when the changed code differs per system, or when a `Cargo.toml`, the lockfile, the toolchain or `ci.yml` changed; a change of documents runs no Rust job. After the merge and for a release all three run. The label `ci:all-systems` runs all three once, for the present head of a pull request; to repeat it after a push, remove it and set it again.
+CI tests a pull request on Linux. macOS and Windows run too when the changed code differs per system, or when a `Cargo.toml`, the lockfile, the toolchain or `ci.yml` changed; a change of documents runs no Rust job. After the merge and for a release all three run. A push to `release/next` does not cancel a running run; of the waiting ones only the newest is kept, and it covers the commits between. A rerun of an older run displaces that waiting run. The label `ci:all-systems` runs all three once, for the present head of a pull request; to repeat it after a push, remove it and set it again.
 
 ## License
 
