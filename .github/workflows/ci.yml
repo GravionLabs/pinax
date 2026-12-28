@@ -5,7 +5,7 @@
 # A pull request runs the Rust jobs on Linux, and on macOS and Windows only when it changes code that differs per system,
 # a Cargo.toml, the lockfile, the toolchain or this file; one that changes only documents runs none
 # (.github/scripts/ci-changes.sh). The label `ci:all-systems` runs all three once (all-systems-label.yml). A push to a
-# release branch and a release run everything.
+# release branch and a release run everything; a push to a release branch waits for a running run and does not cancel it.
 # Pushes to main run these through release.yml (workflow_call).
 name: CI
 
@@ -23,8 +23,11 @@ permissions:
 concurrency:
   # The event of the label ci:all-systems has the ref of the pull request too: its name keeps the two runs apart.
   group: ci-${{ github.ref }}-${{ github.event.label.name }}
-  # never cancel the checks of a release run (workflow_call from release.yml on main)
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A pull request cancels its older run. A push to a release branch never cancels a running run: of the waiting
+  # ones GitHub keeps the newest, which covers the commits between, as a push selects nothing (ci-changes.sh). A
+  # rerun of an older run displaces that waiting run. Never cancel a release run (workflow_call from release.yml on
+  # main), nor a run by hand on main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/')) }}
 
 jobs:
   changes:
