@@ -137,6 +137,32 @@ fn ready_takes_the_label_and_the_milestone_alone_or_together() -> TestResult {
 }
 
 #[test]
+fn ready_blocked_and_milestone_name_assignees_and_leave_them_out_on_request() -> TestResult {
+    let fixture = with_blockers(&json!({
+        "2": { "assignees": [] },
+        "4": { "updatedAt": "2026-12-01T12:00:00Z" },
+    }))?;
+
+    let free = fixture.json("ready", &["ready", "--unassigned"])?;
+    assert_eq!(numbers(&free), [2]);
+    let all = fixture.json("ready", &["ready"])?;
+    assert_eq!(numbers(&all), [2, 4]);
+    assert_eq!(all["result"][1]["assignees"], json!(["hubot"]));
+    assert_eq!(all["result"][1]["updated_at"], "2026-12-01T12:00:00Z");
+
+    let blocked = fixture.json("blocked", &["blocked"])?;
+    let issue = &blocked["result"][0]["issue"];
+    assert_eq!(issue["assignees"], json!(["hubot"]));
+    assert_eq!(issue["updated_at"], "2026-12-01T00:00:00Z");
+
+    let milestone = fixture.json("milestone", &["milestone", "M1"])?;
+    let issue = &milestone["result"]["issues"][1];
+    assert_eq!(issue["assignees"], json!([]));
+    assert_eq!(issue["updated_at"], "2026-12-01T00:00:00Z");
+    Ok(())
+}
+
+#[test]
 fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture.pinax(&["ready", "--milestone", "M9", "--repo", "o/r"])?;

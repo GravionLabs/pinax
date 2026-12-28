@@ -64,7 +64,7 @@ Besides these arguments each tool takes [`repo`](#repositories). Each argument h
 | Tool | Arguments | Answer |
 | --- | --- | --- |
 | `list` | `state` (`open`, `closed` or `all`; default `open`), `status`, `limit`, `labels` (array), `milestone`, `assignee`, `parent`, `updated_since`, `owner` (all optional; `parent` not with `owner`) | as the command with `--json` and the same options; `labels` is `--label` once per name |
-| `ready` | `labeled_ready` (boolean, optional), `milestone` (optional), `owner` (optional), `sort` (`number` or `unblocks`, optional) | as the command with `--json` and the same options |
+| `ready` | `labeled_ready` (boolean, optional), `unassigned` (boolean, optional), `milestone` (optional), `owner` (optional), `sort` (`number` or `unblocks`, optional) | as the command with `--json` and the same options |
 | `blocked` | `owner` (optional) | as the command with `--json` |
 | `show`, `tree` | `nr` | as the command with `--json` |
 | `milestone` | `title` (optional), `state` (`open`, `closed` or `all`; default `all`), `owner` (optional) | as the command with `--json` and the same options; all milestones by title without `title`; `state` with `title` fails |

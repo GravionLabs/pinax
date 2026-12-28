@@ -177,6 +177,37 @@ fn ready_matches_the_loop_rules_on_a_real_repository() -> TestResult {
 }
 
 #[test]
+fn an_issue_summary_carries_the_assignees_and_the_update_time() {
+    let mut taken = updated(pbi(1), 9);
+    taken.assignees = vec!["hubot".to_owned(), "octocat".to_owned()];
+
+    let summary = IssueSummary::from(&taken);
+    let free = IssueSummary::from(&pbi(2));
+
+    assert_eq!(summary.assignees, ["hubot", "octocat"]);
+    assert_eq!(summary.updated_at, "2026-12-09T10:00:00Z");
+    assert_eq!(free.assignees, Vec::<String>::new());
+}
+
+#[test]
+fn ready_leaves_out_assigned_issues_only_when_asked() -> TestResult {
+    let root = TempDir::new()?;
+    let mut taken = pbi(1);
+    taken.assignees = vec!["hubot".to_owned()];
+    let mirror = store(&root.0, "pinax", Some(NOW), vec![taken, pbi(2)])?;
+
+    let all = mirror.ready(&ReadyFilter::default())?;
+    let free = mirror.ready(&ReadyFilter {
+        unassigned: true,
+        ..ReadyFilter::default()
+    })?;
+
+    assert_eq!(numbers(&all.result), [1, 2]);
+    assert_eq!(numbers(&free.result), [2]);
+    Ok(())
+}
+
+#[test]
 fn blocked_names_open_blockers_of_every_repository() -> TestResult {
     let root = TempDir::new()?;
     let answer = fixture(&root.0)?.blocked()?;

@@ -3335,17 +3335,19 @@ mod tests {
                 option::of(word(&["M1", "M2", "v3", "none"])),
                 vec(word(&["pbi", "bug", "feature"]), 0..3),
                 vec(word(&["needs-decision", "decision:*"]), 0..3),
+                any::<bool>(),
                 select(orders.to_vec()),
             )
-                .prop_map(|(ready_label, milestone, kinds, hold_labels, order)| {
-                    ReadyFilter {
+                .prop_map(
+                    |(ready_label, milestone, kinds, hold_labels, unassigned, order)| ReadyFilter {
                         ready_label,
                         milestone,
                         kinds,
                         hold_labels,
+                        unassigned,
                         order,
-                    }
-                })
+                    },
+                )
         }
 
         proptest! {

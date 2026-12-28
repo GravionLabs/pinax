@@ -258,6 +258,9 @@ struct ReadyOptions {
     /// Only issues with the label `ready`
     #[arg(long)]
     labeled_ready: bool,
+    /// Only issues without an assignee
+    #[arg(long)]
+    unassigned: bool,
     /// Only issues of this milestone, found as by `milestone`
     #[arg(long, value_name = "TITLE")]
     milestone: Option<String>,
@@ -938,6 +941,7 @@ fn asked<T>(
 /// options.
 pub(crate) fn ready_filter(
     labeled_ready: bool,
+    unassigned: bool,
     milestone: Option<String>,
     sort: ReadySort,
 ) -> Result<ReadyFilter, Failure> {
@@ -945,6 +949,7 @@ pub(crate) fn ready_filter(
         .map_err(|error| Failure::Error(error.to_string()))?;
     Ok(ReadyFilter {
         ready_label: labeled_ready,
+        unassigned,
         milestone,
         order: sort.into(),
         ..configured
@@ -953,7 +958,12 @@ pub(crate) fn ready_filter(
 
 /// `ready` of one repository or of those of an owner.
 fn ready_command(query: &Query, scope: Scope, options: ReadyOptions) -> Result<String, Failure> {
-    let filter = ready_filter(options.labeled_ready, options.milestone, options.sort)?;
+    let filter = ready_filter(
+        options.labeled_ready,
+        options.unassigned,
+        options.milestone,
+        options.sort,
+    )?;
     match scope.owner {
         Some(owner) => print_ready(&owner, query, &filter),
         None => ready(query, &filter),
@@ -1795,7 +1805,7 @@ pub(crate) fn dependencies(
     let filter = GraphFilter {
         milestone,
         parent,
-        ready: ready_filter(false, None, ReadySort::Number)?,
+        ready: ready_filter(false, false, None, ReadySort::Number)?,
     };
     Ok(mirror.graph(&filter)?)
 }
