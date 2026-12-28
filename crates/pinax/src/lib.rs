@@ -21,6 +21,7 @@ pub use query::{
 pub use status::{LoggedCost, LoggedCount, Status};
 pub use store::{
     Actor, Comment, Error, Issue, IssueMilestone, IssueRef, Label, MilestoneInfo, Mirror,
-    ProjectItem, PullRequest, PullRequestState, RepositoryInfo, Result, Stale, State, SyncState,
+    ProjectItem, PullRequest, PullRequestState, Removal, RepositoryInfo, Result, Stale, State,
+    SyncState,
 };
 pub use sync::{Cost, Count, Interface, Outcome, Refresh, RefreshOptions};

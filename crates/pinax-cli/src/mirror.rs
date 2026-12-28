@@ -16,9 +16,10 @@ use pinax::{
     Across, Answer, BlockedIn, Failed, Graph, GraphFilter, InRepo, Interface, IssueDetail,
     IssueSummary, IssuesFilter, ListedIssue, MilestoneAcross, MilestoneInfo, Mirror, Outcome,
     PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter,
-    ReadyOrder, RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode,
-    blocked_across, issues_across, milestone_across, milestones_across, pull_requests_across,
-    query_of_words, ready_across, report, search_across, search_across_unmarked, wrapper,
+    ReadyOrder, RefreshOptions, Removal, SearchFilter, SearchHit, State, StateFilter, Status,
+    TreeNode, blocked_across, issues_across, milestone_across, milestones_across,
+    pull_requests_across, query_of_words, ready_across, report, search_across,
+    search_across_unmarked, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +186,12 @@ enum Verb {
             conflicts_with = "repo"
         )]
         owner: Option<Owner>,
+    },
+    /// Delete the copy of a repository
+    Remove {
+        /// The repository; never taken from the current directory
+        #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
+        repo: Repository,
     },
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
@@ -1996,6 +2003,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             Some(owner) => status_of_owner(&owner, target.json),
             None => status_command(&target),
         },
+        Verb::Remove { repo } => remove_command(&repo),
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
@@ -2046,6 +2054,27 @@ fn refresh_command(
     let (_, done) = refresh(open(target.repo.as_ref())?, &options)?;
     let done = Refreshed::from(done);
     render(target.json, &done, || done.summary() + "\n")
+}
+
+/// `remove`: deletes the store of `repository` and names its directory.
+fn remove_command(repository: &Repository) -> Result<String, Failure> {
+    let Repository { host, owner, name } = repository;
+    let reason = match Mirror::remove(host, owner, name)? {
+        Removal::Removed(directory) => {
+            return Ok(format!(
+                "removed the copy of {repository}: {}\n",
+                directory.display()
+            ));
+        }
+        Removal::NoStore => format!("no copy of {repository}"),
+        Removal::Refreshing => format!(
+            "the copy of {repository} is being refreshed by another process: nothing was removed"
+        ),
+        Removal::InUse => {
+            format!("the copy of {repository} is open in another process: nothing was removed")
+        }
+    };
+    Err(Failure::Error(reason))
 }
 
 /// The completion script of `shell`, of the commands of [`Cli`].

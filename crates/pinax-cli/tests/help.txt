@@ -17,6 +17,7 @@ Commands:
   prs             Pull requests, the most recently updated first
   refresh         Bring the copy up to date now
   status          Store path, age, last full resync, last quota cost and rate-limit wait
+  remove          Delete the copy of a repository
   mcp             Serve the queries over MCP on stdio until stdin closes
   init            Set up pinax for a repository: first sync, gh wrapper, MCP server
   config          Read and change the configuration file
@@ -224,6 +225,15 @@ Options:
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --owner <[HOST/]OWNER>      Every copy of this owner instead of one, without a request to GitHub
+  -h, --help                      Print help
+
+$ pinax remove --help
+Delete the copy of a repository
+
+Usage: pinax remove --repo <[HOST/]OWNER/REPO>
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  The repository; never taken from the current directory
   -h, --help                      Print help
 
 $ pinax mcp --help
