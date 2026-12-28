@@ -15,6 +15,8 @@ categories = ["command-line-utilities", "development-tools"]
 [[bin]]
 name = "pinax"
 path = "src/main.rs"
+# The library has the same name: both would write their documentation to target/doc/pinax.
+doc = false
 
 # Where `cargo binstall` finds the binary: the archives of .github/workflows/release-binaries.yml.
 [package.metadata.binstall]

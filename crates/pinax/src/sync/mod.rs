@@ -21,7 +21,7 @@
 //! same time, after the events. The four lists of an incremental refresh are
 //! asked at the same time, then the changed issues and the changed pull
 //! requests. The blockers in other repositories are asked for up to
-//! [`BLOCKER_READS`] at once. All these threads end before the refresh does.
+//! `BLOCKER_READS` at once. All these threads end before the refresh does.
 //!
 //! The milestones are a short list, asked for in full by every refresh, with
 //! the `ETag` of each page.

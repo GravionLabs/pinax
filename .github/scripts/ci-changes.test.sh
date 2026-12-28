@@ -111,7 +111,7 @@ workflows="$(cd "$(dirname "$script")/../workflows" && pwd)"
 if grep -q labeled "$workflows/ci.yml"; then echo "FAIL: ci.yml has the event of a label" >&2; failures=$((failures + 1)); fi
 grep -qF "if: github.event.label.name == 'ci:all-systems'" "$workflows/all-systems-label.yml" ||
   { echo "FAIL: another label starts a job" >&2; failures=$((failures + 1)); }
-grep -qE '^    needs: \[changes, check\]$' "$workflows/ci.yml" || { echo "FAIL: ci does not need every job" >&2; failures=$((failures + 1)); }
+grep -qE '^    needs: \[changes, check, doc, deny\]$' "$workflows/ci.yml" || { echo "FAIL: ci does not need every job" >&2; failures=$((failures + 1)); }
 
 [ "$failures" -eq 0 ] || exit 1
 echo "ci-changes.sh: ok"
