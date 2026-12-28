@@ -419,11 +419,7 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
         );
     }
 
-    for arguments in [
-        json!({ "state": "x" }),
-        json!({ "limit": -1 }),
-        json!({ "owner": "o", "closes": 2 }),
-    ] {
+    for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
         let result = server.call("list", &arguments)?;
         assert_eq!(result["isError"], true, "{arguments}");
     }
@@ -1204,6 +1200,9 @@ fn list_search_and_prs_take_an_owner_and_answer_as_the_command() -> TestResult {
     let both = server.call("list", &json!({ "owner": "o", "parent": 1 }))?;
     let text = error_of(&both)?;
     assert!(text.contains("either `parent` or `owner`"), "{text}");
+    let both = server.call("prs", &json!({ "owner": "o", "closes": 2 }))?;
+    let text = error_of(&both)?;
+    assert!(text.contains("either `closes` or `owner`"), "{text}");
     Ok(())
 }
 
