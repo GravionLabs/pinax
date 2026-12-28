@@ -384,7 +384,7 @@ fn a_store_of_version_9_keeps_its_issues_and_is_due_for_a_full_resync() -> TestR
     assert_eq!(mirror.issue(5)?, Some(issue_without_projects(5)));
     let all = PullRequestsFilter {
         state: PullRequestStateFilter::All,
-        limit: None,
+        ..PullRequestsFilter::default()
     };
     assert_eq!(mirror.pull_requests(&all)?.result, []);
     let state = mirror.sync_state()?;

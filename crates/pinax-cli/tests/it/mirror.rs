@@ -1539,6 +1539,30 @@ fn prs_lists_each_state_as_json_of_its_schema() -> TestResult {
 }
 
 #[test]
+fn prs_narrows_by_each_option() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (options, expected) in [
+        (&["--label", "BUG"][..], &[10, 13][..]),
+        (&["--label", "bug", "--label", "ready"], &[10]),
+        (&["--base", "release/next"], &[13]),
+        (&["--head", "feat/11-x"], &[11]),
+        (&["--author", "OctoCat"], &[10, 11, 12, 13]),
+        (&["--author", "hubot"], &[]),
+        (&["--draft"], &[11]),
+        (&["--draft=false"], &[10, 12, 13]),
+        (&["--closes", "2"], &[10, 11]),
+        // Pull request 11 closes issue 4 of another repository.
+        (&["--closes", "4"], &[13]),
+        (&["--label", "bug", "--limit", "1"], &[10]),
+    ] {
+        let args = [&["prs", "--state", "all"][..], options].concat();
+        let answer = fixture.json("prs", &args)?;
+        assert_eq!(numbers(&answer), expected, "{options:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn prs_prints_a_short_table_and_rejects_a_wrong_state() -> TestResult {
     let fixture = Fixture::new()?;
     assert_eq!(
@@ -2030,6 +2054,7 @@ fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() ->
         &["search", "\"", "--fts", "--owner", "o"],
         &["search", "-", "--owner", "o"],
         &["prs", "--owner", "o", "--repo", "o/r"],
+        &["prs", "--owner", "o", "--closes", "2"],
     ] {
         let out = fixture.pinax(args)?;
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -2143,6 +2168,8 @@ fn list_and_prs_over_an_owner_are_ordered_and_limited_over_all_repositories() ->
     );
     let text = fixture.text(&["prs", "--owner", "o", "--limit", "1"])?;
     assert_eq!(text, "o/r#11  draft  feat: pull request 11  (feat/11-x)\n");
+    let drafts = owner_json(&fixture, "prs", &["prs", "--owner", "o", "--draft"])?;
+    assert_eq!(pairs(&drafts), in_order(&[("o/r", 11), ("o/r2", 11)]));
     Ok(())
 }
 

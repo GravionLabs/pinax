@@ -3577,7 +3577,7 @@ fn a_comment_of_a_pull_request_is_not_stored() -> TestResult {
 fn all_pull_requests() -> PullRequestsFilter {
     PullRequestsFilter {
         state: PullRequestStateFilter::All,
-        limit: None,
+        ..PullRequestsFilter::default()
     }
 }
 

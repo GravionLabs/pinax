@@ -419,7 +419,11 @@ fn list_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResul
         );
     }
 
-    for arguments in [json!({ "state": "x" }), json!({ "limit": -1 })] {
+    for arguments in [
+        json!({ "state": "x" }),
+        json!({ "limit": -1 }),
+        json!({ "owner": "o", "closes": 2 }),
+    ] {
         let result = server.call("list", &arguments)?;
         assert_eq!(result["isError"], true, "{arguments}");
     }
@@ -665,6 +669,9 @@ fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult
         json!(["open", "closed", "merged", "all"])
     );
     assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(properties["labels"]["items"]["type"], "string");
+    assert_eq!(properties["draft"]["type"], "boolean");
+    assert_eq!(properties["closes"]["type"], "integer");
     assert_eq!(prs["inputSchema"]["required"], json!([]));
 
     for (arguments, options) in [
@@ -675,6 +682,18 @@ fn prs_answers_as_the_command_with_its_state_and_limit_arguments() -> TestResult
             json!({ "state": "all", "limit": 3 }),
             &["--state", "all", "--limit", "3"],
         ),
+        (
+            json!({ "state": "all", "labels": ["bug", "ready"] }),
+            &["--state", "all", "--label", "bug", "--label", "ready"],
+        ),
+        (
+            json!({ "state": "all", "base": "release/next" }),
+            &["--state", "all", "--base", "release/next"],
+        ),
+        (json!({ "head": "feat/11-x" }), &["--head", "feat/11-x"]),
+        (json!({ "author": "hubot" }), &["--author", "hubot"]),
+        (json!({ "draft": false }), &["--draft=false"]),
+        (json!({ "closes": 2 }), &["--closes", "2"]),
     ] {
         let result = server.call("prs", &arguments)?;
         check(&result["structuredContent"], &prs["outputSchema"])?;
