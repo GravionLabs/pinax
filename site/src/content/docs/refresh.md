@@ -53,7 +53,7 @@ GitHub answers the REST requests for the old name of a repository that was renam
 <url> answered 301 the repository was renamed or transferred to <new owner>/<new repo>
 ```
 
-Query the repository under its new name, for example with `--repo <new owner>/<new repo>`; in a clone, point the remote at it with `git remote set-url origin <URL>`. The copy under the new name is read in full by its first refresh. The copy under the old name stays as it is, and [`pinax status`](/commands#refresh-and-status) shows the reason for it.
+Query the repository under its new name, for example with `--repo <new owner>/<new repo>`; in a clone, point the remote at it with `git remote set-url origin <URL>`. The copy under the new name is read in full by its first refresh. The copy under the old name stays as it is, and [`pinax status`](/commands#refresh-and-status) shows the reason for it. [`pinax remove`](/commands#remove-a-copy) deletes it.
 
 The new name is asked of GraphQL, which follows a rename, with one query of the host's own API. When it gives none, the message ends after `transferred`.
 

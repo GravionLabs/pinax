@@ -21,6 +21,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
 | [`pinax refresh --owner <[host/]owner>`](#refresh-every-copy-of-an-owner) | Bring every copy of an owner up to date |
 | [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost and what was left, rate-limit wait, last failed refresh |
+| [`pinax remove --repo <[host/]owner/repo>`](#remove-a-copy) | Delete the copy of a repository |
 | [`pinax init`](#init) | First sync, then gh wrapper and MCP server |
 | [`pinax mcp`](/mcp) | Serve the queries over MCP on stdio |
 | [`pinax config list`](/configuration#configuration-file) | The settings of the configuration file |
@@ -42,7 +43,7 @@ description: Every command and option of pinax, its output and its exit codes.
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. `mcp` also starts without one, and its tools take a [`repo`](/mcp#repositories) per call. |
+| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `remove`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory, except for [`remove`](#remove-a-copy), which requires the option. `mcp` also starts without one, and its tools take a [`repo`](/mcp#repositories) per call. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
 | `--json` | queries except `graph`, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
@@ -249,7 +250,7 @@ A sub-issue in another repository of the same owner is looked up in the local co
 
 ## Copies
 
-A repository has a copy once a refresh of it succeeded. The first one reads the whole repository, so a query, `refresh` (also with `--missing`), `init` or an MCP tool that finds no finished one writes one line to stderr before it asks GitHub, `pinax: owner/name: first sync, this can take a while`; stdout and the JSON output are the same as without it. A refresh of a copy writes no such line, its daily [full resync](/refresh#full-resync) included, and [`pinax gh`](/gh-wrapper) never does. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
+A repository has a copy once a refresh of it succeeded. The first one reads the whole repository, so a query, `refresh` (also with `--missing`), `init` or an MCP tool that finds no finished one writes one line to stderr before it asks GitHub, `pinax: owner/name: first sync, this can take a while`; stdout and the JSON output are the same as without it. A refresh of a copy writes no such line, its daily [full resync](/refresh#full-resync) included, and [`pinax gh`](/gh-wrapper) never does. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is removed only by [`pinax remove`](#remove-a-copy).
 
 ## Refresh and status
 
@@ -306,6 +307,20 @@ pinax refresh --missing --day 2026-01-15
 - A repository that fails is named with its error on stderr, leaves no copy behind, and the others go on. The exit code is then 1, else 0, also when there is nothing to do, which one line says.
 - The log has no host: the repositories are taken to be on github.com. One of another host is created with `--repo <host>/<owner>/<repo>`.
 - `--account` applies as for one repository.
+
+## Remove a copy
+
+`remove` deletes the copy of one repository, for example of one that was archived or renamed, so that queries with `--owner` no longer refresh and list it. It asks GitHub nothing.
+
+```sh
+pinax remove --repo gravionlabs/pinax
+```
+
+- `--repo` is required, also in a clone of the repository: without it the command exits 2.
+- It deletes the [directory of the store](/configuration#where-the-data-is) with every file in it and prints its path. That includes a store that was never refreshed or cannot be read. The logs, the pauses and the [cache of the gh wrapper](/gh-wrapper#cache) stay.
+- While another process refreshes the copy, it removes nothing and exits 1. On Windows the same holds while another process has the store open.
+- A repository without a copy exits 1, and nothing is created.
+- The next query or `refresh` of the repository creates the copy again, with a first sync that reads all of it.
 
 ## Init
 
@@ -392,7 +407,7 @@ With `--owner`, `list`, `ready`, `blocked`, `milestone`, `search` and `prs` add 
 | Code | Meaning |
 | --- | --- |
 | 0 | ok; also a query answered from the copy because GitHub [cannot be reached](/refresh#when-github-cannot-be-reached), see `stale`. |
-| 1 | Error, with a message on stderr (`refresh --missing --json` and `refresh --owner --json` name it in `failed`); also an unknown issue, pull request or milestone, an unknown or unset key, an invalid value and an unknown account. |
-| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
+| 1 | Error, with a message on stderr (`refresh --missing --json` and `refresh --owner --json` name it in `failed`); also an unknown issue, pull request or milestone, a `remove` that removed nothing, an unknown or unset key, an invalid value and an unknown account. |
+| 2 | Usage error; also no `--repo` outside a repository with an `origin`, `remove` without `--repo`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

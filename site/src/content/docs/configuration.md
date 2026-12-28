@@ -92,13 +92,13 @@ The [gh wrapper](/gh-wrapper) leaves the network to `gh`, which has its own rule
 
 ## Repository
 
-`--repo [host/]owner/repo` names the repository; the host is github.com when left out. Without it pinax reads the remote `origin` of the current directory. For a GitHub Enterprise Server host, name the host: `--repo ghe.example.com/owner/repo`.
+`--repo [host/]owner/repo` names the repository; the host is github.com when left out. Without it pinax reads the remote `origin` of the current directory; only [`pinax remove`](/commands#remove-a-copy) requires it. For a GitHub Enterprise Server host, name the host: `--repo ghe.example.com/owner/repo`.
 
 ## Where the data is
 
 The state directory of the mirror is `${XDG_STATE_HOME:-~/.local/state}/pinax`, on Windows `%LOCALAPPDATA%\pinax`:
 
-- `<host>/<owner>/<repo>/store.db`: the copy of one repository, shared by all checkouts and worktrees. [`pinax status`](/commands#refresh-and-status) prints its path.
+- `<host>/<owner>/<repo>/store.db`: the copy of one repository, shared by all checkouts and worktrees. [`pinax status`](/commands#refresh-and-status) prints its path, [`pinax remove`](/commands#remove-a-copy) deletes it.
 - `refresh/<UTC day>.tsv`: the [cost of the refreshes](/refresh#cost).
 - `query/<UTC day>.tsv`: the [queries answered](/report#what-the-mirror-answered), without their arguments.
 - `<host>/<owner>/<repo>/last-failure.json`: the time and reason of the [last failed refresh](/refresh#what-a-failed-refresh-leaves) of the copy, until one succeeds.
