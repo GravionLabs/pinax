@@ -637,6 +637,20 @@ pub(crate) struct Snapshot {
     pub(crate) last_refresh: Option<u64>,
 }
 
+/// What [`Mirror::remove`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// The store is gone, with this directory that held all its files.
+    Removed(PathBuf),
+    /// The repository has no store.
+    NoStore,
+    /// Nothing was removed: another process refreshes the store.
+    Refreshing,
+    /// Nothing was removed: another process has the database open, which
+    /// keeps Windows from removing it.
+    InUse,
+}
+
 /// The local copy of one repository.
 #[derive(Debug)]
 pub struct Mirror {
@@ -883,13 +897,57 @@ impl Mirror {
         } = self;
         // Windows cannot remove an open file.
         drop(connection);
-        // The database first: when another process has it open on Windows,
-        // nothing else is removed.
-        fs::remove_file(&path)?;
-        if let Some(directory) = path.parent() {
-            fs::remove_dir_all(directory)?;
+        Ok(remove_store(&path)?)
+    }
+
+    /// Removes the store of a repository with all its files, filled or not.
+    /// The database is not opened, so a store that cannot be read is removed
+    /// too. One that a refresh holds the `refresh.lock` of stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, without a state directory and when a file
+    /// cannot be locked or removed. A later call removes what is left then.
+    pub fn remove(host: &str, owner: &str, repo: &str) -> Result<Removal> {
+        Self::remove_in(&state_directory()?, host, owner, repo)
+    }
+
+    /// Like [`Mirror::remove`], with `root` instead of the `pinax` state
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// See [`Mirror::remove`].
+    pub fn remove_in(root: &Path, host: &str, owner: &str, repo: &str) -> Result<Removal> {
+        let (_, path) = store_path(root, host, owner, repo)?;
+        let lock_path = path.with_file_name(REFRESH_LOCK_FILE);
+        // The lock without a database is what an interrupted removal left. Any
+        // other directory at this place is not a store.
+        if !path.is_file() && !lock_path.is_file() {
+            return Ok(Removal::NoStore);
         }
-        Ok(())
+        // Held until the store is gone.
+        let lock = match lock_file(&lock_path, Duration::ZERO) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(Removal::Refreshing),
+            // Another process removed the store meanwhile.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::NoStore),
+            Err(error) => return Err(error.into()),
+        };
+        // Another process removed the store meanwhile, and a refresh may have
+        // created it again: that one has a lock of its own.
+        let held = identity(&lock.0.metadata()?);
+        if !fs::metadata(&lock_path).is_ok_and(|metadata| identity(&metadata) == held) {
+            return Ok(Removal::Refreshing);
+        }
+        match remove_store(&path) {
+            Ok(()) => {
+                let directory = path.parent().unwrap_or(&path);
+                Ok(Removal::Removed(directory.to_owned()))
+            }
+            Err(error) if is_open_elsewhere(&error) && path.is_file() => Ok(Removal::InUse),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// `owner/repo`, in lower case.
@@ -1137,21 +1195,9 @@ impl Mirror {
     /// a time, until the result is dropped or its process dies. `None` when
     /// another one still holds it then, or when the file cannot be used.
     pub(crate) fn lock_refresh(&self, limit: Duration) -> Option<RefreshLock> {
-        let file = create_private(&self.path.with_file_name(REFRESH_LOCK_FILE)).ok()?;
-        let started = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(RefreshLock(file)),
-                Err(TryLockError::WouldBlock) => {
-                    let left = limit.saturating_sub(started.elapsed());
-                    if left.is_zero() {
-                        return None;
-                    }
-                    thread::sleep(left.min(REFRESH_LOCK_POLL));
-                }
-                Err(TryLockError::Error(_)) => return None,
-            }
-        }
+        lock_file(&self.path.with_file_name(REFRESH_LOCK_FILE), limit)
+            .ok()
+            .flatten()
     }
 
     /// To watch the statements a query runs.
@@ -2207,6 +2253,46 @@ pub(crate) fn store_path(
         .join(&repo)
         .join(DATABASE_FILE);
     Ok((format!("{host}/{owner}/{repo}"), path))
+}
+
+/// Waits up to `limit` for the lock on the file `path`, which is created when
+/// it is missing. `None` when another process still holds it then.
+fn lock_file(path: &Path, limit: Duration) -> io::Result<Option<RefreshLock>> {
+    let file = create_private(path)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(RefreshLock(file))),
+            Err(TryLockError::WouldBlock) => {
+                let left = limit.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                thread::sleep(left.min(REFRESH_LOCK_POLL));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Removes the database file `path` and the directory of its store. The caller
+/// holds the refresh lock and has no connection open.
+fn remove_store(path: &Path) -> io::Result<()> {
+    // The database first: when another process has it open on Windows, nothing
+    // else is removed.
+    match fs::remove_file(path) {
+        // An interrupted removal got this far.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        removed => removed?,
+    }
+    path.parent().map_or(Ok(()), fs::remove_dir_all)
+}
+
+/// Whether a file could not be removed because a process has it open, which
+/// only Windows refuses.
+fn is_open_elsewhere(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 /// A name as one directory of the store path, in lower case.
@@ -3335,17 +3421,19 @@ mod tests {
                 option::of(word(&["M1", "M2", "v3", "none"])),
                 vec(word(&["pbi", "bug", "feature"]), 0..3),
                 vec(word(&["needs-decision", "decision:*"]), 0..3),
+                any::<bool>(),
                 select(orders.to_vec()),
             )
-                .prop_map(|(ready_label, milestone, kinds, hold_labels, order)| {
-                    ReadyFilter {
+                .prop_map(
+                    |(ready_label, milestone, kinds, hold_labels, unassigned, order)| ReadyFilter {
                         ready_label,
                         milestone,
                         kinds,
                         hold_labels,
+                        unassigned,
                         order,
-                    }
-                })
+                    },
+                )
         }
 
         proptest! {

@@ -137,6 +137,32 @@ fn ready_takes_the_label_and_the_milestone_alone_or_together() -> TestResult {
 }
 
 #[test]
+fn ready_blocked_and_milestone_name_assignees_and_leave_them_out_on_request() -> TestResult {
+    let fixture = with_blockers(&json!({
+        "2": { "assignees": [] },
+        "4": { "updatedAt": "2026-12-01T12:00:00Z" },
+    }))?;
+
+    let free = fixture.json("ready", &["ready", "--unassigned"])?;
+    assert_eq!(numbers(&free), [2]);
+    let all = fixture.json("ready", &["ready"])?;
+    assert_eq!(numbers(&all), [2, 4]);
+    assert_eq!(all["result"][1]["assignees"], json!(["hubot"]));
+    assert_eq!(all["result"][1]["updated_at"], "2026-12-01T12:00:00Z");
+
+    let blocked = fixture.json("blocked", &["blocked"])?;
+    let issue = &blocked["result"][0]["issue"];
+    assert_eq!(issue["assignees"], json!(["hubot"]));
+    assert_eq!(issue["updated_at"], "2026-12-01T00:00:00Z");
+
+    let milestone = fixture.json("milestone", &["milestone", "M1"])?;
+    let issue = &milestone["result"]["issues"][1];
+    assert_eq!(issue["assignees"], json!([]));
+    assert_eq!(issue["updated_at"], "2026-12-01T00:00:00Z");
+    Ok(())
+}
+
+#[test]
 fn ready_with_an_unknown_milestone_exits_1() -> TestResult {
     let fixture = Fixture::new()?;
     let out = fixture.pinax(&["ready", "--milestone", "M9", "--repo", "o/r"])?;
@@ -1539,6 +1565,30 @@ fn prs_lists_each_state_as_json_of_its_schema() -> TestResult {
 }
 
 #[test]
+fn prs_narrows_by_each_option() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (options, expected) in [
+        (&["--label", "BUG"][..], &[10, 13][..]),
+        (&["--label", "bug", "--label", "ready"], &[10]),
+        (&["--base", "release/next"], &[13]),
+        (&["--head", "feat/11-x"], &[11]),
+        (&["--author", "OctoCat"], &[10, 11, 12, 13]),
+        (&["--author", "hubot"], &[]),
+        (&["--draft"], &[11]),
+        (&["--draft=false"], &[10, 12, 13]),
+        (&["--closes", "2"], &[10, 11]),
+        // Pull request 11 closes issue 4 of another repository.
+        (&["--closes", "4"], &[13]),
+        (&["--label", "bug", "--limit", "1"], &[10]),
+    ] {
+        let args = [&["prs", "--state", "all"][..], options].concat();
+        let answer = fixture.json("prs", &args)?;
+        assert_eq!(numbers(&answer), expected, "{options:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn prs_prints_a_short_table_and_rejects_a_wrong_state() -> TestResult {
     let fixture = Fixture::new()?;
     assert_eq!(
@@ -2030,6 +2080,7 @@ fn an_owner_with_a_repository_or_without_a_store_or_a_milestone_is_an_error() ->
         &["search", "\"", "--fts", "--owner", "o"],
         &["search", "-", "--owner", "o"],
         &["prs", "--owner", "o", "--repo", "o/r"],
+        &["prs", "--owner", "o", "--closes", "2"],
     ] {
         let out = fixture.pinax(args)?;
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -2143,6 +2194,8 @@ fn list_and_prs_over_an_owner_are_ordered_and_limited_over_all_repositories() ->
     );
     let text = fixture.text(&["prs", "--owner", "o", "--limit", "1"])?;
     assert_eq!(text, "o/r#11  draft  feat: pull request 11  (feat/11-x)\n");
+    let drafts = owner_json(&fixture, "prs", &["prs", "--owner", "o", "--draft"])?;
+    assert_eq!(pairs(&drafts), in_order(&[("o/r", 11), ("o/r2", 11)]));
     Ok(())
 }
 
@@ -3144,5 +3197,148 @@ fn refresh_over_an_owner_with_an_excluded_option_exits_2() -> TestResult {
         assert!(said.contains(named), "{option:?}: {said}");
     }
     assert_eq!(fixture.requests(), Vec::<String>::new());
+    Ok(())
+}
+
+/// The names of the files of the store of `o/<name>`, sorted.
+fn store_files(fixture: &Fixture, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let database = database(fixture, name);
+    let mut names = Vec::new();
+    for entry in fs::read_dir(database.parent().ok_or("no directory")?)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+fn remove_deletes_every_file_of_one_copy_and_nothing_else() -> TestResult {
+    let fixture = two_repositories()?;
+    for repo in ["o/r", "o/s"] {
+        fixture.text(&["refresh", "--repo", repo])?;
+    }
+    let store = database(&fixture, "r");
+    for name in ["store.db-wal", "store.db-shm", "last-failure.json"] {
+        fs::write(store.with_file_name(name), "")?;
+    }
+    let mut kept = vec![database(&fixture, "s")];
+    for directory in ["gh-calls", "gh-cache", "pinax/refresh"] {
+        let file = fixture.root.join(directory).join("kept");
+        fs::create_dir_all(fixture.root.join(directory))?;
+        fs::write(&file, "")?;
+        kept.push(file);
+    }
+    let directory = store.parent().ok_or("no directory")?;
+
+    let said = fixture.text(&["remove", "--repo", "O/R"])?;
+
+    assert_eq!(
+        said,
+        format!(
+            "removed the copy of github.com/O/R: {}\n",
+            directory.display()
+        )
+    );
+    assert!(!directory.exists());
+    for file in kept {
+        assert!(file.is_file(), "{}", file.display());
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_takes_a_store_that_cannot_be_read_and_the_rest_of_an_interrupted_removal() -> TestResult {
+    let fixture = Fixture::new()?;
+    for file in ["store.db", "refresh.lock"] {
+        let path = database(&fixture, "r").with_file_name(file);
+        let directory = path.parent().ok_or("no directory")?;
+        fs::create_dir_all(directory)?;
+        fs::write(&path, "no database")?;
+
+        fixture.text(&["remove", "--repo", "o/r"])?;
+
+        assert!(!directory.exists(), "{file}");
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_without_repo_exits_2_and_does_not_take_the_origin() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.origin("https://github.com/o/r.git")?;
+    fixture.text(&["refresh"])?;
+
+    let out = fixture.pinax(&["remove"])?;
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--repo"));
+    assert!(database(&fixture, "r").is_file());
+    Ok(())
+}
+
+#[test]
+fn remove_during_a_refresh_of_another_process_removes_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    // As the process that refreshes holds it.
+    let lock = fs::File::create(database(&fixture, "r").with_file_name("refresh.lock"))?;
+    lock.try_lock()?;
+    let before = store_files(&fixture, "r")?;
+
+    let out = fixture.pinax(&["remove", "--repo", "o/r"])?;
+
+    assert_eq!(
+        failure(&out),
+        "pinax: the copy of github.com/o/r is being refreshed by another process: \
+         nothing was removed\n"
+    );
+    assert_eq!(store_files(&fixture, "r")?, before);
+    Ok(())
+}
+
+#[test]
+fn remove_of_a_repository_without_a_copy_exits_1_and_creates_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let out = fixture.pinax(&["remove", "--repo", "o/r"])?;
+
+    assert_eq!(failure(&out), "pinax: no copy of github.com/o/r\n");
+    assert!(!fixture.root.join("pinax").exists());
+    Ok(())
+}
+
+/// A directory of the state that three valid names reach, but no store.
+#[test]
+fn remove_leaves_a_directory_that_is_no_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let record = fixture.root.join("pinax/rate-limit/github.com/abc/1");
+    fs::create_dir_all(record.parent().ok_or("no directory")?)?;
+    fs::write(&record, "")?;
+
+    failure(&fixture.pinax(&["remove", "--repo", "rate-limit/github.com/abc"])?);
+
+    assert!(record.is_file());
+    Ok(())
+}
+
+/// Windows only: elsewhere an open file can be removed.
+#[cfg(windows)]
+#[test]
+fn remove_of_a_store_another_process_has_open_removes_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.text(&["refresh", "--repo", "o/r"])?;
+    let open = Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r")?;
+    let before = store_files(&fixture, "r")?;
+
+    let out = fixture.pinax(&["remove", "--repo", "o/r"])?;
+
+    assert_eq!(
+        failure(&out),
+        "pinax: the copy of github.com/o/r is open in another process: nothing was removed\n"
+    );
+    assert_eq!(store_files(&fixture, "r")?, before);
+    drop(open);
+    fixture.text(&["remove", "--repo", "o/r"])?;
+    assert!(!database(&fixture, "r").exists());
     Ok(())
 }

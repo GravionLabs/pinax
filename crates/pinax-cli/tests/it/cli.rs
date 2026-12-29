@@ -26,6 +26,7 @@ const HELP: &[&str] = &[
     "prs",
     "refresh",
     "status",
+    "remove",
     "mcp",
     "init",
     "config",

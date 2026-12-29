@@ -17,6 +17,7 @@ Commands:
   prs             Pull requests, the most recently updated first
   refresh         Bring the copy up to date now
   status          Store path, age, last full resync, last quota cost and rate-limit wait
+  remove          Delete the copy of a repository
   mcp             Serve the queries over MCP on stdio until stdin closes
   init            Set up pinax for a repository: first sync, gh wrapper, MCP server
   config          Read and change the configuration file
@@ -60,6 +61,7 @@ Usage: pinax ready [OPTIONS]
 
 Options:
       --labeled-ready             Only issues with the label `ready`
+      --unassigned                Only issues without an assignee
       --milestone <TITLE>         Only issues of this milestone, found as by `milestone`
       --sort <SORT>               The order: by number, or what most open issues wait for first [default: number] [possible values: number, unblocks]
       --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
@@ -186,6 +188,12 @@ Usage: pinax prs [OPTIONS]
 Options:
       --state <STATE>             [default: open] [possible values: open, closed, merged, all]
       --limit <N>                 At most this many, the most recently updated [default: all]
+      --label <NAME>              Only pull requests with this label, in any case; repeat for all of several
+      --base <BRANCH>             Only pull requests that merge into this branch
+      --head <BRANCH>             Only pull requests of this branch
+      --author <LOGIN>            Only pull requests of this login, in any case
+      --draft[=<DRAFT>]           Only drafts; with --draft=false only the others [possible values: true, false]
+      --closes <NR>               Only pull requests that close this issue
       --owner <[HOST/]OWNER>      Every mirrored repository of this owner instead of one; each is refreshed by `max-age`, and each item carries its `repo`
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
@@ -217,6 +225,15 @@ Options:
       --repo <[HOST/]OWNER/REPO>  Default: the git remote `origin` of the current directory
       --json                      Print one JSON object
       --owner <[HOST/]OWNER>      Every copy of this owner instead of one, without a request to GitHub
+  -h, --help                      Print help
+
+$ pinax remove --help
+Delete the copy of a repository
+
+Usage: pinax remove --repo <[HOST/]OWNER/REPO>
+
+Options:
+      --repo <[HOST/]OWNER/REPO>  The repository; never taken from the current directory
   -h, --help                      Print help
 
 $ pinax mcp --help

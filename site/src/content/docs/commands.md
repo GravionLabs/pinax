@@ -21,6 +21,7 @@ description: Every command and option of pinax, its output and its exit codes.
 | [`pinax refresh --missing [--day <YYYY-MM-DD>]`](#create-the-missing-copies) | Create the copies that calls of one day lacked |
 | [`pinax refresh --owner <[host/]owner>`](#refresh-every-copy-of-an-owner) | Bring every copy of an owner up to date |
 | [`pinax status`](#refresh-and-status) | Store path, age, last full resync, last quota cost and what was left, rate-limit wait, last failed refresh |
+| [`pinax remove --repo <[host/]owner/repo>`](#remove-a-copy) | Delete the copy of a repository |
 | [`pinax init`](#init) | First sync, then gh wrapper and MCP server |
 | [`pinax mcp`](/mcp) | Serve the queries over MCP on stdio |
 | [`pinax config list`](/configuration#configuration-file) | The settings of the configuration file |
@@ -42,7 +43,7 @@ description: Every command and option of pinax, its output and its exit codes.
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory. `mcp` also starts without one, and its tools take a [`repo`](/mcp#repositories) per call. |
+| `--repo [host/]owner/repo` | queries, `refresh`, `status`, `remove`, `mcp`, `init` | The repository; the host is github.com when left out. Default: the git remote `origin` of the current directory, except for [`remove`](#remove-a-copy), which requires the option. `mcp` also starts without one, and its tools take a [`repo`](/mcp#repositories) per call. |
 | `--account <name>` | queries, `refresh`, `mcp`, `init` | The `gh` account, see [Accounts](/configuration#accounts). |
 | `--max-age <s>` | queries | Refresh first when the copy is older, in seconds (default: [`max-age`](/configuration#configuration-file), else 30), see [Refresh and freshness](/refresh). |
 | `--json` | queries except `graph`, `refresh`, `status`, `report`, `init`, `config` | Print one JSON object instead of text. |
@@ -92,13 +93,15 @@ pinax ready --labeled-ready --milestone M3
 | Option | Meaning |
 | --- | --- |
 | `--labeled-ready` | Only the issues with the label `ready`. |
+| `--unassigned` | Only the issues without an assignee. |
 | `--milestone <title>` | Only the issues of that milestone and those below its open Features. The milestone is found as by [`milestone`](#milestone); an unknown one exits 1. |
 | `--sort <number\|unblocks>` | The order, `number` by default. `unblocks` lists first the issues that the most open issues wait for, then by number. |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
 
 - With `--sort unblocks`, each issue has in `unblocks` the number of open issues of its repository that wait for it, directly or through other open issues, each counted once; a cycle of blockers ends the count. The text line ends with `(unblocks <n>)` when it is not 0. With `--owner` the order is over all repositories. `--milestone` narrows the list, not the count.
 - It checks neither the label `ready` nor `Requires:` lines.
-- `--labeled-ready` and `--milestone` together keep the issues that meet both.
+- `--labeled-ready`, `--unassigned` and `--milestone` together keep the issues that meet all of them.
+- Without `--unassigned` an assigned issue is listed too. In JSON, each issue of `ready`, `blocked` and `milestone <title>` names its `assignees` and its `updated_at`.
 - An issue that an open pull request closes stays in the list and carries `pull_requests` as `show` does, so that nobody starts it twice.
 
 ### blocked
@@ -217,13 +220,23 @@ The pull requests of the repository, the most recently updated first; of two upd
 
 ```sh
 pinax prs --state merged --limit 10
+pinax prs --base release/next --label bug
+pinax prs --state all --closes 7
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `--state open\|closed\|merged\|all` | Which pull requests by their state (default: `open`); `closed` includes the merged ones, as `gh pr list --state closed`. |
-| `--limit <n>` | At most this many, the most recently updated (default: all). |
+| `--label <name>` | Only pull requests with this label, in any case; repeat it for all of several. |
+| `--base <branch>` | Only pull requests that merge into this branch, as it is written. |
+| `--head <branch>` | Only pull requests of this branch, as it is written. |
+| `--author <login>` | Only pull requests of this login, in any case. |
+| `--draft`, `--draft=false` | Only drafts, or only the others (default: both). |
+| `--closes <nr>` | Only pull requests that close this issue of the repository; not with `--owner`. |
+| `--limit <n>` | At most this many of those the filters leave, the most recently updated (default: all). |
 | `--owner <[host/]owner>` | Every mirrored repository of this owner instead of one, see [Across repositories](#across-repositories). |
+
+A pull request is listed when it matches every filter that is set.
 
 In JSON each pull request has its number, node id, title, state (`open`, `closed` without a merge, or `merged`), draft flag, head and base branch, author, review decision (`null`: none required), URL, timestamps, labels and the issues it closes. Comments, reviews and checks are not mirrored.
 
@@ -234,7 +247,7 @@ In JSON each pull request has its number, node id, title, state (`open`, `closed
 - A repository without a [copy](#copies) is not part of it, also not in `failed`, and none at all exits 1.
 - Each is refreshed by `max-age` as for one repository, up to 4 at the same time (so up to 16 requests at once, see [What a refresh reads](/refresh#what-a-refresh-reads)), which can spend the quota of all of them, and the answers are merged: each item carries `repo` (`owner/name`) and the text lines read `owner/name#<nr>`.
 - `list`, `search` and `prs` are ordered by update time over all repositories, the most recently updated first (of two updated at the same time, the higher number first), and `--limit` counts over all.
-- The filters of `list` work with `--owner`, except `--parent`: a number names an issue of one repository, so the two together exit 2. `--milestone` is found in each repository; one without it is left out, and none with it exits 1.
+- The filters of `list` work with `--owner`, except `--parent`: a number names an issue of one repository, so the two together exit 2. The filters of `prs` work with `--owner` too, except `--closes`, for the same reason. `--milestone` is found in each repository; one without it is left out, and none with it exits 1.
 - `milestone <title>` merges the milestones of that title: the fields of the first, the counts added up, the issues of all; a repository without it is left out.
 - A repository whose refresh or read fails is listed in `failed` (`{"repo", "error"}`; each also on stderr), and the others still answer with exit 0.
 - A repository that [cannot be reached](/refresh#when-github-cannot-be-reached) answers from its copy and is not in `failed`; `stale` is then `true` for the whole answer, and stderr names the repository.
@@ -247,7 +260,7 @@ A sub-issue in another repository of the same owner is looked up in the local co
 
 ## Copies
 
-A repository has a copy once a refresh of it succeeded. The first one reads the whole repository, so a query, `refresh` (also with `--missing`), `init` or an MCP tool that finds no finished one writes one line to stderr before it asks GitHub, `pinax: owner/name: first sync, this can take a while`; stdout and the JSON output are the same as without it. A refresh of a copy writes no such line, its daily [full resync](/refresh#full-resync) included, and [`pinax gh`](/gh-wrapper) never does. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is never removed.
+A repository has a copy once a refresh of it succeeded. The first one reads the whole repository, so a query, `refresh` (also with `--missing`), `init` or an MCP tool that finds no finished one writes one line to stderr before it asks GitHub, `pinax: owner/name: first sync, this can take a while`; stdout and the JSON output are the same as without it. A refresh of a copy writes no such line, its daily [full resync](/refresh#full-resync) included, and [`pinax gh`](/gh-wrapper) never does. A query, an MCP tool, `refresh` or `init` whose first refresh fails leaves no store behind; its error and exit code stay those of the refresh. An older pinax could leave an empty store: the next `status`, query or `refresh` of that repository that does not fill it removes it, but never while another process refreshes it. A store that cannot be removed is named in one line on stderr and changes nothing else. A store with a finished refresh is removed only by [`pinax remove`](#remove-a-copy).
 
 ## Refresh and status
 
@@ -304,6 +317,20 @@ pinax refresh --missing --day 2026-01-15
 - A repository that fails is named with its error on stderr, leaves no copy behind, and the others go on. The exit code is then 1, else 0, also when there is nothing to do, which one line says.
 - The log has no host: the repositories are taken to be on github.com. One of another host is created with `--repo <host>/<owner>/<repo>`.
 - `--account` applies as for one repository.
+
+## Remove a copy
+
+`remove` deletes the copy of one repository, for example of one that was archived or renamed, so that queries with `--owner` no longer refresh and list it. It asks GitHub nothing.
+
+```sh
+pinax remove --repo gravionlabs/pinax
+```
+
+- `--repo` is required, also in a clone of the repository: without it the command exits 2.
+- It deletes the [directory of the store](/configuration#where-the-data-is) with every file in it and prints its path. That includes a store that was never refreshed or cannot be read. The logs, the pauses and the [cache of the gh wrapper](/gh-wrapper#cache) stay.
+- While another process refreshes the copy, it removes nothing and exits 1. On Windows the same holds while another process has the store open.
+- A repository without a copy exits 1, and nothing is created.
+- The next query or `refresh` of the repository creates the copy again, with a first sync that reads all of it.
 
 ## Init
 
@@ -382,7 +409,7 @@ With `--owner`, `list`, `ready`, `blocked`, `milestone`, `search` and `prs` add 
 `as_of` is the time of the last refresh of the oldest copy the answer read (`null`: never refreshed). The queries add `"stale": true` when GitHub [could not be reached](/refresh#when-github-cannot-be-reached) and the answer is from the copy; the field is left out otherwise. For example:
 
 ```json
-{"as_of":"2026-01-15T09:30:00Z","result":[{"number":12,"title":"[PBI] feat: an example","level":"PBI","state":"open","labels":[],"milestone":null}]}
+{"as_of":"2026-01-15T09:30:00Z","result":[{"number":12,"title":"[PBI] feat: an example","level":"PBI","state":"open","labels":[],"milestone":null,"assignees":[],"updated_at":"2026-01-14T17:05:00Z"}]}
 ```
 
 ## Exit codes
@@ -390,7 +417,7 @@ With `--owner`, `list`, `ready`, `blocked`, `milestone`, `search` and `prs` add 
 | Code | Meaning |
 | --- | --- |
 | 0 | ok; also a query answered from the copy because GitHub [cannot be reached](/refresh#when-github-cannot-be-reached), see `stale`. |
-| 1 | Error, with a message on stderr (`refresh --missing --json` and `refresh --owner --json` name it in `failed`); also an unknown issue, pull request or milestone, an unknown or unset key, an invalid value and an unknown account. |
-| 2 | Usage error; also no `--repo` outside a repository with an `origin`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
+| 1 | Error, with a message on stderr (`refresh --missing --json` and `refresh --owner --json` name it in `failed`); also an unknown issue, pull request or milestone, a `remove` that removed nothing, an unknown or unset key, an invalid value and an unknown account. |
+| 2 | Usage error; also no `--repo` outside a repository with an `origin`, `remove` without `--repo`, a `--day` that is no date, a `search` without a word, and a `search --fts` query that is no valid FTS5 syntax. |
 
 `pinax gh` exits with the code of `gh`, see [gh wrapper](/gh-wrapper#exit-code).

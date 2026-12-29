@@ -1,11 +1,12 @@
-# fmt, clippy and tests on the three supported systems, and the tests of .github/scripts. The job `ci` always runs last
+# fmt, clippy and tests on the three supported systems, rustdoc and cargo-deny (deny.toml) on Linux, and the tests of
+# .github/scripts. The job `ci` always runs last
 # and is the single check to require on a branch (with `pr-checks / PR checks`), never a system by its name: a pull
 # request does not run them all, and a check that does not run stays pending.
 #
-# A pull request runs the Rust jobs on Linux, and on macOS and Windows only when it changes code that differs per system,
-# a Cargo.toml, the lockfile, the toolchain or this file; one that changes only documents runs none
+# A pull request runs the Rust jobs on Linux, and `check` on macOS and Windows too only when it changes code that
+# differs per system, a Cargo.toml, the lockfile, the toolchain or this file; one that changes only documents runs none
 # (.github/scripts/ci-changes.sh). The label `ci:all-systems` runs all three once (all-systems-label.yml). A push to a
-# release branch and a release run everything.
+# release branch and a release run everything; a push to a release branch waits for a running run and does not cancel it.
 # Pushes to main run these through release.yml (workflow_call).
 name: CI
 
@@ -23,8 +24,11 @@ permissions:
 concurrency:
   # The event of the label ci:all-systems has the ref of the pull request too: its name keeps the two runs apart.
   group: ci-${{ github.ref }}-${{ github.event.label.name }}
-  # never cancel the checks of a release run (workflow_call from release.yml on main)
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A pull request cancels its older run. A push to a release branch never cancels a running run: of the waiting
+  # ones GitHub keeps the newest, which covers the commits between, as a push selects nothing (ci-changes.sh). A
+  # rerun of an older run displaces that waiting run. Never cancel a release run (workflow_call from release.yml on
+  # main), nor a run by hand on main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/')) }}
 
 jobs:
   changes:
@@ -67,11 +71,44 @@ jobs:
           persist-credentials: false
       - uses: GravionLabs/ci/rust/ci@v1
 
+  # A warning of rustdoc, such as a broken link between items of the library, fails.
+  doc:
+    name: doc
+    needs: changes
+    if: needs.changes.outputs.systems != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cargo installs the toolchain of rust-toolchain.toml.
+      - name: Build the documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+  # Advisories, licenses, bans and sources of the dependencies (deny.toml).
+  deny:
+    name: cargo-deny
+    needs: changes
+    if: needs.changes.outputs.systems != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features --locked
+
   # The one check to require: red when a needed job failed or was cancelled.
   ci:
     name: ci
     if: always()
-    needs: [changes, check]
+    needs: [changes, check, doc, deny]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

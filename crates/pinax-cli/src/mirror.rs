@@ -16,9 +16,10 @@ use pinax::{
     Across, Answer, BlockedIn, Failed, Graph, GraphFilter, InRepo, Interface, IssueDetail,
     IssueSummary, IssuesFilter, ListedIssue, MilestoneAcross, MilestoneInfo, Mirror, Outcome,
     PullRequest, PullRequestState, PullRequestStateFilter, PullRequestsFilter, ReadyFilter,
-    ReadyOrder, RefreshOptions, SearchFilter, SearchHit, State, StateFilter, Status, TreeNode,
-    blocked_across, issues_across, milestone_across, milestones_across, pull_requests_across,
-    query_of_words, ready_across, report, search_across, search_across_unmarked, wrapper,
+    ReadyOrder, RefreshOptions, Removal, SearchFilter, SearchHit, State, StateFilter, Status,
+    TreeNode, blocked_across, issues_across, milestone_across, milestones_across,
+    pull_requests_across, query_of_words, ready_across, report, search_across,
+    search_across_unmarked, wrapper,
 };
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +144,8 @@ enum Verb {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
         #[command(flatten)]
+        narrow: PrNarrow,
+        #[command(flatten)]
         scope: Scope,
         #[command(flatten)]
         query: Query,
@@ -183,6 +186,12 @@ enum Verb {
             conflicts_with = "repo"
         )]
         owner: Option<Owner>,
+    },
+    /// Delete the copy of a repository
+    Remove {
+        /// The repository; never taken from the current directory
+        #[arg(long, value_name = "[HOST/]OWNER/REPO", value_parser = Repository::parse)]
+        repo: Repository,
     },
     /// Serve the queries over MCP on stdio until stdin closes
     Mcp {
@@ -256,6 +265,9 @@ struct ReadyOptions {
     /// Only issues with the label `ready`
     #[arg(long)]
     labeled_ready: bool,
+    /// Only issues without an assignee
+    #[arg(long)]
+    unassigned: bool,
     /// Only issues of this milestone, found as by `milestone`
     #[arg(long, value_name = "TITLE")]
     milestone: Option<String>,
@@ -302,6 +314,45 @@ struct Narrow {
     /// Only issues updated since: <n>m, <n>h, <n>d ago, YYYY-MM-DD or RFC 3339
     #[arg(long, value_name = "TIME", value_parser = since::parse)]
     updated_since: Option<SystemTime>,
+}
+
+/// The filters of `prs` beside its state and limit.
+#[derive(Args)]
+struct PrNarrow {
+    /// Only pull requests with this label, in any case; repeat for all of
+    /// several
+    #[arg(long = "label", value_name = "NAME")]
+    labels: Vec<String>,
+    /// Only pull requests that merge into this branch
+    #[arg(long, value_name = "BRANCH")]
+    base: Option<String>,
+    /// Only pull requests of this branch
+    #[arg(long, value_name = "BRANCH")]
+    head: Option<String>,
+    /// Only pull requests of this login, in any case
+    #[arg(long, value_name = "LOGIN")]
+    author: Option<String>,
+    /// Only drafts; with --draft=false only the others
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    draft: Option<bool>,
+    /// Only pull requests that close this issue
+    #[arg(long, value_name = "NR", conflicts_with = "owner")]
+    closes: Option<u64>,
+}
+
+impl PrNarrow {
+    fn filter(self, state: PrState, limit: Option<usize>) -> PullRequestsFilter {
+        PullRequestsFilter {
+            state: state.into(),
+            labels: self.labels,
+            base: self.base,
+            head: self.head,
+            author: self.author,
+            draft: self.draft,
+            closes: self.closes,
+            limit,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -897,6 +948,7 @@ fn asked<T>(
 /// options.
 pub(crate) fn ready_filter(
     labeled_ready: bool,
+    unassigned: bool,
     milestone: Option<String>,
     sort: ReadySort,
 ) -> Result<ReadyFilter, Failure> {
@@ -904,6 +956,7 @@ pub(crate) fn ready_filter(
         .map_err(|error| Failure::Error(error.to_string()))?;
     Ok(ReadyFilter {
         ready_label: labeled_ready,
+        unassigned,
         milestone,
         order: sort.into(),
         ..configured
@@ -912,7 +965,12 @@ pub(crate) fn ready_filter(
 
 /// `ready` of one repository or of those of an owner.
 fn ready_command(query: &Query, scope: Scope, options: ReadyOptions) -> Result<String, Failure> {
-    let filter = ready_filter(options.labeled_ready, options.milestone, options.sort)?;
+    let filter = ready_filter(
+        options.labeled_ready,
+        options.unassigned,
+        options.milestone,
+        options.sort,
+    )?;
     match scope.owner {
         Some(owner) => print_ready(&owner, query, &filter),
         None => ready(query, &filter),
@@ -1049,14 +1107,9 @@ fn list(query: &Query, scope: Scope, filter: &IssuesFilter) -> Result<String, Fa
 /// The answer of `prs` and of the MCP tool.
 pub(crate) fn prs(
     mirror: &Mirror,
-    state: PrState,
-    limit: Option<usize>,
+    filter: &PullRequestsFilter,
 ) -> Result<Answer<Vec<PullRequest>>, Failure> {
-    let filter = PullRequestsFilter {
-        state: state.into(),
-        limit,
-    };
-    Ok(mirror.pull_requests(&filter)?)
+    Ok(mirror.pull_requests(filter)?)
 }
 
 /// `pr`: one pull request with all its fields.
@@ -1121,13 +1174,12 @@ fn pull_request_detail(own: &str, pull_request: &PullRequest) -> String {
 fn prs_command(
     query: &Query,
     scope: Scope,
-    state: PrState,
-    limit: Option<usize>,
+    filter: &PullRequestsFilter,
 ) -> Result<String, Failure> {
     if let Some(owner) = scope.owner {
-        return print_prs(&owner, query, state, limit);
+        return print_prs(&owner, query, filter);
     }
-    let answer = asked(query, "prs", |mirror| prs(mirror, state, limit))?;
+    let answer = asked(query, "prs", |mirror| prs(mirror, filter))?;
     render(query.target.json, &answer, || {
         let mut text = String::new();
         for pull_request in &answer.result {
@@ -1482,15 +1534,10 @@ pub(crate) fn prs_of_owner(
     account: Option<&str>,
     max_age: Option<u64>,
     interface: Interface,
-    state: PrState,
-    limit: Option<usize>,
+    filter: &PullRequestsFilter,
 ) -> Result<Merged<Vec<InRepo<PullRequest>>>, Failure> {
-    let filter = PullRequestsFilter {
-        state: state.into(),
-        limit,
-    };
     let (answer, _) = over(owner, account, max_age, (interface, "prs"), |mirrors| {
-        Ok(pull_requests_across(mirrors, &filter))
+        Ok(pull_requests_across(mirrors, filter))
     })?;
     Ok(answer)
 }
@@ -1550,19 +1597,13 @@ fn print_list(owner: &Owner, query: &Query, filter: &IssuesFilter) -> Result<Str
     })
 }
 
-fn print_prs(
-    owner: &Owner,
-    query: &Query,
-    state: PrState,
-    limit: Option<usize>,
-) -> Result<String, Failure> {
+fn print_prs(owner: &Owner, query: &Query, filter: &PullRequestsFilter) -> Result<String, Failure> {
     let answer = prs_of_owner(
         owner,
         query.account.account.as_deref(),
         query.max_age,
         Interface::Cli,
-        state,
-        limit,
+        filter,
     )?;
     report_failed(&answer.failed);
     render(query.target.json, &answer, || {
@@ -1771,7 +1812,7 @@ pub(crate) fn dependencies(
     let filter = GraphFilter {
         milestone,
         parent,
-        ready: ready_filter(false, None, ReadySort::Number)?,
+        ready: ready_filter(false, false, None, ReadySort::Number)?,
     };
     Ok(mirror.graph(&filter)?)
 }
@@ -1947,9 +1988,10 @@ fn answer(command: Verb) -> Result<String, Failure> {
         Verb::Prs {
             state,
             limit,
+            narrow,
             scope,
             query,
-        } => prs_command(&query, scope, state, limit),
+        } => prs_command(&query, scope, &narrow.filter(state, limit)),
         Verb::Refresh {
             full,
             day,
@@ -1961,6 +2003,7 @@ fn answer(command: Verb) -> Result<String, Failure> {
             Some(owner) => status_of_owner(&owner, target.json),
             None => status_command(&target),
         },
+        Verb::Remove { repo } => remove_command(&repo),
         Verb::Mcp { repo, account } => {
             mcp::serve(repo, account.account)?;
             Ok(String::new())
@@ -2011,6 +2054,27 @@ fn refresh_command(
     let (_, done) = refresh(open(target.repo.as_ref())?, &options)?;
     let done = Refreshed::from(done);
     render(target.json, &done, || done.summary() + "\n")
+}
+
+/// `remove`: deletes the store of `repository` and names its directory.
+fn remove_command(repository: &Repository) -> Result<String, Failure> {
+    let Repository { host, owner, name } = repository;
+    let reason = match Mirror::remove(host, owner, name)? {
+        Removal::Removed(directory) => {
+            return Ok(format!(
+                "removed the copy of {repository}: {}\n",
+                directory.display()
+            ));
+        }
+        Removal::NoStore => format!("no copy of {repository}"),
+        Removal::Refreshing => format!(
+            "the copy of {repository} is being refreshed by another process: nothing was removed"
+        ),
+        Removal::InUse => {
+            format!("the copy of {repository} is open in another process: nothing was removed")
+        }
+    };
+    Err(Failure::Error(reason))
 }
 
 /// The completion script of `shell`, of the commands of [`Cli`].
