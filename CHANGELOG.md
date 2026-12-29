@@ -5,6 +5,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.26.0] — 2026-12-29
+
+### Features
+- **query**: Ready carries assignees and update time, with --unassigned (#314)
+- **query**: Prs filters by label, base, head, author, draft and closed issue (#313)
+- **cli**: Pinax remove deletes the copy of a repository (#316)
+
+
 ## [0.25.0] — 2026-12-27
 
 ### Bug Fixes
@@ -16,6 +24,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Documentation
 - AGENTS.md is audited, and CI keeps it small (#307) (#309)
+- Update CHANGELOG.md for v0.25.0 [skip ci]
 
 
 ### Features
