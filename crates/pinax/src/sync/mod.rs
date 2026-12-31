@@ -983,7 +983,15 @@ impl Mirror {
             Interface::Mcp => "mcp",
         };
         // The query has its answer: a log that fails must not take it away.
-        let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
+        let time = rfc3339(SystemTime::now());
+        let _ = self.append_log("query", &time, &format!("{interface}\t{name}"));
+    }
+
+    /// Appends the `gh` call `command` that the wrapper answered from this copy
+    /// to the query log, with the interface `gh`. `time` is that of its line in
+    /// the call log. A log that cannot be written is skipped.
+    pub(crate) fn log_gh_answer(&self, time: &str, command: &str) {
+        let _ = self.append_log("query", time, &format!("gh\t{command}"));
     }
 
     fn log_cost(
@@ -1003,16 +1011,15 @@ impl Mirror {
             Count::columns(cost.core),
             Count::columns(cost.graphql)
         );
-        self.append_log("refresh", now, &columns)
+        self.append_log("refresh", &rfc3339(now), &columns)
     }
 
     /// Appends the time, the repository and `columns` to `<log>/<UTC day>.tsv`
     /// in the state directory, in one write, so that parallel lines do not mix.
-    fn append_log(&self, log: &str, now: SystemTime, columns: &str) -> io::Result<()> {
+    fn append_log(&self, log: &str, time: &str, columns: &str) -> io::Result<()> {
         let (host, owner, repo) = self.names();
         let directory = self.root().join(log);
         fs::create_dir_all(&directory)?;
-        let time = rfc3339(now);
         let line = format!("{time}\t{host}/{owner}/{repo}\t{columns}\n");
         OpenOptions::new()
             .append(true)

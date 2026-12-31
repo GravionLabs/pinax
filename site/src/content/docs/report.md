@@ -7,7 +7,7 @@ description: Who uses the GitHub quota on one day.
 pinax report [--day <YYYY-MM-DD>] [--json]   # default: today, UTC
 ```
 
-The report reads three logs: the call log of the [gh wrapper](/gh-wrapper#log), the cost log of the [refreshes](/refresh#cost) of the mirror and the [query log](#what-the-mirror-answered), and the [`errors.log`](#writes-not-marked-stale) of the wrapper. It asks GitHub nothing.
+The report reads three logs: the call log of the [gh wrapper](/gh-wrapper#log), the cost log of the [refreshes](/refresh#cost) of the mirror and the [query log](#the-query-log), and the [`errors.log`](#writes-not-marked-stale) of the wrapper. It asks GitHub nothing.
 
 Per UTC hour it shows:
 
@@ -26,7 +26,22 @@ mirror: 212 answers (gh 69, cli 120, mcp 23) for REST calls 576 (502 free), Grap
 
 `gh` are the calls the wrapper answered from the mirror (cache result `mirror`; a view [confirmed by a read of its issue](/gh-wrapper#an-old-copy-one-read-of-the-issue) is a `hit` or `miss` and not among them), `cli` the queries of the command line and `mcp` the tool calls of the MCP server. An hour or day with neither an answer nor a refresh has no such line. `--json` has the counts as `answers` (`gh`, `cli`, `mcp`, `total`).
 
-The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is). Each `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search`, `pr` and `prs` of the command line, and each call of the MCP tool of the same name, that gets an answer appends one line: time, `host/owner/repo`, `cli` or `mcp`, name of the query. With `--owner`, each repository that answered has its line. No argument, title or search text is logged, and a log that cannot be written never fails a query. Programs that embed the library are not counted.
+### Per repository
+
+Under that line of the day, the report shows for each repository what its refreshes cost and how many queries its copy answered, ordered by name:
+
+```text
+by repository:
+  github.com/gravionlabs/ci: 0 refreshes, charged REST requests 0, GraphQL points 0; 4 answers (gh 4, cli 0, mcp 0)
+  github.com/gravionlabs/pinax: 3 refreshes, charged REST requests 74, GraphQL points 1163; 208 answers (gh 65, cli 120, mcp 23)
+  repository unknown: 2 answers (gh 2)
+```
+
+The charged REST requests are those not answered with `304`; for a refresh an older pinax logged, which did not count these, all of its requests. A repository has a line when it had a refresh or an answer on the day, and a day with neither has no block. `repository unknown` are the `gh` answers of the call log that the query log names no repository for, as those of an older pinax. `--json` has the same as `repositories`: `repo` (`<host>/<owner>/<repo>`, `null` when unknown), `refreshes`, `rest_charged`, `graphql_points` and `answers` (`gh`, `cli`, `mcp`, `total`).
+
+### The query log
+
+The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is). Each `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search`, `pr` and `prs` of the command line, and each call of the MCP tool of the same name, that gets an answer appends one line: time, `host/owner/repo`, `cli` or `mcp`, name of the query. With `--owner`, each repository that answered has its line. A call the wrapper answered from the mirror appends such a line too, with `gh` and the command (`issue view`), for the repository that answered, however it was named (git remote, `-R`, `--repo` or `GH_REPO`). No argument, title or search text is logged, and a log that cannot be written never fails a query. Programs that embed the library are not counted.
 
 ## Reads not answered from the mirror
 

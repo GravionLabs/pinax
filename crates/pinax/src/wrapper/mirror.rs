@@ -773,14 +773,22 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
     slot.is_none().then(|| *slot = Some(value))
 }
 
+/// What the mirror prints for a call.
+pub(super) enum Answer {
+    /// From the copy alone, which is the one of the repository of the call.
+    Copy(Vec<u8>, Mirror),
+    /// From the copy, confirmed by a read.
+    Confirmed(cache::Answer),
+}
+
 /// What the call prints, from the store of its repository refreshed by
 /// `max-age` or, for one issue, confirmed by a read; the reason when the mirror
-/// cannot answer it exactly. Beside it the read, when one was made.
+/// cannot answer it exactly.
 pub(super) fn answer(
     gh: &Gh,
     args: &[OsString],
     environment: &dyn Environment,
-) -> Result<(Vec<u8>, Option<cache::Answer>), Reason> {
+) -> Result<Answer, Reason> {
     cache::may_answer()?;
     let args: Vec<&str> = args
         .iter()
@@ -806,17 +814,18 @@ pub(super) fn answer(
     let repository = (host.as_str(), owner.as_str(), repo.as_str());
     let wants_url = call.fields.contains(&"url");
     let mut read = None;
-    let json = match call.target {
+    let (json, mirror) = match call.target {
         Target::View(number) => {
-            let (members, confirmed) =
+            let (members, confirmed, mirror) =
                 issue_members(gh, environment, repository, number, &call.fields)?;
             read = confirmed;
-            join(&members) + "\n"
+            (join(&members) + "\n", mirror)
         }
         Target::Repository(_) => {
             let mirror = refreshed(gh, environment, repository)?;
             let repository = mirror.repository().ok().flatten().ok_or(Reason::Other)?;
-            render_repository(&repository, &call.fields).ok_or(Reason::Other)? + "\n"
+            let json = render_repository(&repository, &call.fields).ok_or(Reason::Other)?;
+            (json + "\n", mirror)
         }
         Target::PullView(selector) => {
             // By the call: below, the current branch becomes a named one.
@@ -833,7 +842,8 @@ pub(super) fn answer(
             };
             let pull =
                 find_pull(&pulls, &selector).ok_or_else(|| unfound(&pulls, &selector, missing))?;
-            render_pull(pull, &call.fields).ok_or(Reason::Detail)? + "\n"
+            let json = render_pull(pull, &call.fields).ok_or(Reason::Detail)?;
+            (json + "\n", mirror)
         }
         Target::PullList(list) => {
             let mirror = refreshed(gh, environment, repository)?;
@@ -843,7 +853,7 @@ pub(super) fn answer(
             for pull in selected {
                 objects.push(render_pull(pull, &call.fields).ok_or(Reason::Detail)?);
             }
-            format!("[{}]\n", objects.join(","))
+            (format!("[{}]\n", objects.join(",")), mirror)
         }
         Target::List(list) => {
             let mirror = refreshed(gh, environment, repository)?;
@@ -861,14 +871,17 @@ pub(super) fn answer(
                 let object = render_object(issue, &call.fields, url.as_deref());
                 objects.push(object.ok_or(Reason::Detail)?);
             }
-            format!("[{}]\n", objects.join(","))
+            (format!("[{}]\n", objects.join(",")), mirror)
         }
     };
     let stdout = match jq {
         Some((jq, filter)) => cache::apply_jq(&jq, filter, json.as_bytes()).ok_or(Reason::Other)?,
         None => json.into_bytes(),
     };
-    Ok((stdout, read))
+    Ok(match read {
+        Some(read) => Answer::Confirmed(cache::Answer { stdout, ..read }),
+        None => Answer::Copy(stdout, mirror),
+    })
 }
 
 /// The copy of a repository, as it is.
@@ -926,29 +939,33 @@ fn to_confirm(
     mirror.issue(number).map_err(|_| Reason::Other)
 }
 
+/// The JSON value of each field.
+type Members<'a> = BTreeMap<&'a str, String>;
+
 /// The fields of an issue as JSON values, from the copy: refreshed by
 /// `max-age`, or for an old copy confirmed by a read of the issue alone, which
-/// is then returned too.
+/// is then returned too. Beside them the copy.
 pub(super) fn issue_members<'a>(
     gh: &Gh,
     environment: &dyn Environment,
     repository: (&str, &str, &str),
     number: u64,
     fields: &[&'a str],
-) -> Result<(BTreeMap<&'a str, String>, Option<cache::Answer>), Reason> {
+) -> Result<(Members<'a>, Option<cache::Answer>, Mirror), Reason> {
     let mut mirror = opened(repository)?;
     if let Some(issue) = to_confirm(&mirror, environment, repository, number)? {
         // Before the read: without the details `gh` answers all the same.
         let members = members_of(&mirror, repository, &issue, fields)?;
         let read = issue::confirm(gh, &mut mirror, repository, &issue)?;
-        return Ok((members, Some(read)));
+        return Ok((members, Some(read), mirror));
     }
     refresh(&mut mirror, gh, environment, repository)?;
     let issue = mirror
         .issue(number)
         .map_err(|_| Reason::Other)?
         .ok_or(Reason::Missing)?;
-    Ok((members_of(&mirror, repository, &issue, fields)?, None))
+    let members = members_of(&mirror, repository, &issue, fields)?;
+    Ok((members, None, mirror))
 }
 
 fn members_of<'a>(

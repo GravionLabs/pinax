@@ -74,6 +74,9 @@ pub struct Report {
     /// resource and the reset time.
     pub windows: Vec<Window>,
     pub answers: Answers,
+    /// What each repository cost and answered, by name; the `gh` answers
+    /// without a recorded repository last.
+    pub repositories: Vec<RepositoryUse>,
     pub not_mirrored: NotMirrored,
     pub not_cached: NotCached,
     pub not_marked: NotMarked,
@@ -279,6 +282,21 @@ pub struct Answers {
     /// Tool calls of the MCP server.
     pub mcp: u64,
     pub total: u64,
+}
+
+/// What the refreshes of one repository cost and what its copy answered on the
+/// day.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RepositoryUse {
+    /// `<host>/<owner>/<repo>`; `None` for the `gh` answers whose repository
+    /// was not recorded.
+    pub repo: Option<String>,
+    pub refreshes: u64,
+    /// REST requests of the refreshes that GitHub charged: those not answered
+    /// with `304`.
+    pub rest_charged: u64,
+    pub graphql_points: u64,
+    pub answers: Answers,
 }
 
 /// The reads of the day, other than `gh api`, that the call log gives a reason
@@ -674,20 +692,30 @@ impl Report {
             day: mirror,
             hours: mirror_hours,
             windows,
+            mut repositories,
         } = Mirrored::of(refresh_log, &day);
         let mut answers = Answers::default();
         let mut answer_hours: BTreeMap<u8, Answers> = BTreeMap::new();
         for line in query_log.lines() {
             let values: Vec<&str> = line.split('\t').collect();
-            let [time, _repository, interface, _name] = *values.as_slice() else {
+            let [time, repository, interface, _name] = *values.as_slice() else {
                 continue;
             };
             let count: fn(&mut Answers) = match interface {
+                "gh" => |answers| answers.gh += 1,
                 "cli" => |answers| answers.cli += 1,
                 "mcp" => |answers| answers.mcp += 1,
                 _ => continue,
             };
-            if is_time(time) && time.starts_with(&day) {
+            if !is_time(time) || !time.starts_with(&day) {
+                continue;
+            }
+            let of_repository = &mut repositories.entry(repository).or_default().answers;
+            count(of_repository);
+            of_repository.total += 1;
+            // The `gh` answers of the day and its hours are counted from the
+            // call log, which has those of an older pinax too.
+            if interface != "gh" {
                 let hour = answer_hours.entry(two_digits(time, 11)).or_default();
                 for answers in [&mut answers, hour] {
                     count(answers);
@@ -702,6 +730,7 @@ impl Report {
                 answers.total += 1;
             }
         }
+        let repositories = by_repository(repositories, answers.gh);
         let all: BTreeSet<u8> = hours
             .keys()
             .chain(mirror_hours.keys())
@@ -728,6 +757,7 @@ impl Report {
             mirror,
             windows,
             answers,
+            repositories,
             not_mirrored: NotMirrored::of(&entries),
             not_cached: NotCached::of(&entries),
             not_marked,
@@ -746,19 +776,47 @@ impl Report {
     }
 }
 
+/// The named repositories, then the `gh` answers of the day (`gh` of them in
+/// all) that none of these has.
+fn by_repository(named: BTreeMap<&str, RepositoryUse>, gh: u64) -> Vec<RepositoryUse> {
+    let recorded: u64 = named.values().map(|used| used.answers.gh).sum();
+    let mut repositories: Vec<RepositoryUse> = named
+        .into_iter()
+        .map(|(repo, used)| RepositoryUse {
+            repo: Some(repo.to_owned()),
+            ..used
+        })
+        .collect();
+    let unknown = gh.saturating_sub(recorded);
+    if unknown > 0 {
+        repositories.push(RepositoryUse {
+            answers: Answers {
+                gh: unknown,
+                total: unknown,
+                ..Answers::default()
+            },
+            ..RepositoryUse::default()
+        });
+    }
+    repositories
+}
+
 /// What the refresh log says of one day.
-struct Mirrored {
+struct Mirrored<'a> {
+    /// The cost of the refreshes by repository; no answers yet.
+    repositories: BTreeMap<&'a str, RepositoryUse>,
     day: Refreshes,
     hours: BTreeMap<u8, Refreshes>,
     windows: Vec<Window>,
 }
 
-impl Mirrored {
-    fn of(refresh_log: &str, day: &str) -> Self {
+impl<'a> Mirrored<'a> {
+    fn of(refresh_log: &'a str, day: &str) -> Self {
         let mut mirror = Refreshes::default();
         let mut mirror_hours: BTreeMap<u8, Refreshes> = BTreeMap::new();
         // By kind of token, resource and reset time: the used count and limit.
         let mut windows: BTreeMap<(&str, &str, String), (u64, u64)> = BTreeMap::new();
+        let mut repositories: BTreeMap<&str, RepositoryUse> = BTreeMap::new();
         for line in refresh_log.lines() {
             let values: Vec<&str> = line.split('\t').collect();
             // A line of an older pinax lacks the counts of GitHub, the free
@@ -768,23 +826,28 @@ impl Mirrored {
             let Some(counted) = counts(counted) else {
                 continue;
             };
-            let (time, rest, points, free, charged) = match *values {
-                [time, _repository, rest, points] => (time, rest, points, "0", None),
-                [time, _repository, rest, points, free] => (time, rest, points, free, None),
-                [time, _repository, rest, points, free, charged] => {
+            let (time, repository, rest, points, free, charged) = match *values {
+                [time, repo, rest, points] => (time, repo, rest, points, "0", None),
+                [time, repo, rest, points, free] => (time, repo, rest, points, free, None),
+                [time, repo, rest, points, free, charged] => {
                     let Some(charged) = Charged::parse(charged) else {
                         continue;
                     };
-                    (time, rest, points, free, Some(charged))
+                    (time, repo, rest, points, free, Some(charged))
                 }
                 _ => continue,
             };
-            let (Ok(rest), Ok(points), Ok(free)) = (rest.parse(), points.parse(), free.parse())
+            let (Ok(rest), Ok(points), Ok(free)) =
+                (rest.parse::<u64>(), points.parse(), free.parse())
             else {
                 continue;
             };
             if is_time(time) && time.starts_with(day) {
                 mirror.add(rest, free, points, charged);
+                let used = repositories.entry(repository).or_default();
+                used.refreshes += 1;
+                used.rest_charged = used.rest_charged.saturating_add(rest.saturating_sub(free));
+                used.graphql_points = used.graphql_points.saturating_add(points);
                 mirror_hours
                     .entry(two_digits(time, 11))
                     .or_default()
@@ -809,6 +872,7 @@ impl Mirrored {
             })
             .collect();
         Self {
+            repositories,
             day: mirror,
             hours: mirror_hours,
             windows,
@@ -1186,6 +1250,40 @@ fn write_balance(
     )
 }
 
+/// A block with one line per repository, none without any.
+fn write_repositories(f: &mut fmt::Formatter<'_>, repositories: &[RepositoryUse]) -> fmt::Result {
+    if repositories.is_empty() {
+        return Ok(());
+    }
+    writeln!(f, "by repository:")?;
+    for RepositoryUse {
+        repo,
+        refreshes,
+        rest_charged,
+        graphql_points,
+        answers,
+    } in repositories
+    {
+        let Answers {
+            gh,
+            cli,
+            mcp,
+            total,
+        } = *answers;
+        let plural = if total == 1 { "" } else { "s" };
+        let Some(repo) = repo else {
+            writeln!(f, "  repository unknown: {total} answer{plural} (gh {gh})")?;
+            continue;
+        };
+        let refreshed = if *refreshes == 1 { "" } else { "es" };
+        writeln!(
+            f,
+            "  {repo}: {refreshes} refresh{refreshed}, charged REST requests {rest_charged}, GraphQL points {graphql_points}; {total} answer{plural} (gh {gh}, cli {cli}, mcp {mcp})"
+        )?;
+    }
+    Ok(())
+}
+
 /// How often each key is there, the most frequent first.
 fn tally<K: Ord>(keys: impl Iterator<Item = K>, text: impl Fn(&K) -> String) -> Vec<(K, u64)> {
     let mut counts = BTreeMap::new();
@@ -1329,6 +1427,7 @@ impl fmt::Display for Report {
             self.mirror.write_charged(f)?;
         }
         write_balance(f, "", self.answers, self.mirror)?;
+        write_repositories(f, &self.repositories)?;
         write!(
             f,
             "{}{}{}",
