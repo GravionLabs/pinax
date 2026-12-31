@@ -45,7 +45,7 @@ Alternatives:
 - The token needs the scope `read:project`. The default `gh auth login` token does not have it.
 - Without `read:project` the Status stays empty, the issue sync succeeds, and `pinax status` says once that the scope is missing.
 - Switch: config key `project-status = false` turns the Status off (no `projectItems` is read).
-- Until a user adds `read:project`, the Status of unchanged issues stays empty: no event fires for them, so it fills in at the next daily full resync (or at a forced resync).
+- Until a user adds `read:project`, the Status of unchanged issues stays empty: no event fires for them, so it fills in at the next weekly full resync, at most 7 days later (see [ADR 0001's amendment](0001-pinax-is-a-one-way-read-mirror-of-github-issues.md#amendment-2026-12-31-daily-check-and-weekly-full-resync)), or at a forced resync.
 
 Measured on 2026-12-22 in `GravionLabs/delivery-sandbox` (read-only queries, no change made). `rateLimit.cost` of one query:
 
