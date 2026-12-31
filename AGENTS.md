@@ -20,7 +20,3 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
-
-## Read before
-
-- Before changing the schema of the store (`MIGRATIONS` in `crates/pinax/src/store.rs`), read `docs/agents-md-refs/store-migrations.md`.
