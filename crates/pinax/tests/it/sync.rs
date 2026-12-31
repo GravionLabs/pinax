@@ -5542,6 +5542,8 @@ fn a_refused_refresh_sends_no_further_page() -> TestResult {
         for number in 1..=3 {
             update_issue(&mut data, number, "2026-12-10T00:00:01Z");
         }
+        // The first page is asked for before the refusal, and answered after it.
+        data.pace = Some(Pace::new(Order::Together));
         data.slow = Some(("issues", Duration::from_millis(500)));
         data.refusals = vec![Refused::new("/issues/comments", 429, "", "too many")];
     }
