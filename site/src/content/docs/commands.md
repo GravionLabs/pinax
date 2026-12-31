@@ -287,7 +287,7 @@ pinax refresh --owner gravionlabs
 ```
 
 ```text
-gravionlabs/ci: incremental: REST calls 4, GraphQL points 0
+gravionlabs/ci: incremental: REST calls 5, GraphQL points 0
 gravionlabs/pinax: full: REST calls 24, GraphQL points 71
 ```
 

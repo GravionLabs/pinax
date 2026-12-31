@@ -3,6 +3,7 @@
 //! See `docs/adr/0001-pinax-is-a-one-way-read-mirror-of-github-issues.md`.
 
 pub mod config;
+mod labels;
 pub mod query;
 pub mod report;
 pub mod status;

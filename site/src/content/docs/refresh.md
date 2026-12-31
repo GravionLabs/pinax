@@ -16,7 +16,7 @@ When the marks are all that makes a refresh due (the copy is younger than `--max
 Such a read does not move the time of the last refresh (`as_of` of a query stays), the watermarks, the `ETag`s or the last event, so the next refresh of the lists sees every change since the last one that asked them. Until then, what only the lists carry is as old as that refresh:
 
 - **comments**, also one just written through the wrapper: `show`, `search` and the MCP tools do not have it yet. `gh issue view --comments` and `--json comments` read [comments live](/gh-wrapper#issue-comments-read-live) and have it,
-- the other end of a changed link, such as the sub-issues of a new parent, and the counts of a milestone,
+- the other end of a changed link, such as the sub-issues of a new parent, the counts of a milestone, and a renamed, recolored or redescribed label,
 - changes others made.
 
 `pinax refresh` brings the copy up to date at once.
@@ -91,9 +91,9 @@ The first query after that time refreshes again, and a successful refresh remove
 
 ## What a refresh reads
 
-The first refresh reads every issue, issue comment, pull request and milestone. Later ones ask four conditional REST requests (changed issues, issue events, changed comments and all milestones, one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments and the milestones in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
+The first refresh reads every issue, issue comment, pull request, milestone and label. Later ones ask five conditional REST requests (changed issues, issue events, changed comments, all milestones and all labels of the repository, the last two one per 100), which cost no quota when all answer `304` (plus one per [blocker in another repository](#blockers-in-other-repositories)), and fetch only the changed issues and pull requests with GraphQL. The issue events and the changed issues come in pages of 30, the changed comments, the milestones and the labels in pages of 100. New events are read over further pages down to the last one seen; when 34 pages (1,020 events) do not reach it, a full resync runs instead.
 
-The four lists are asked for at the same time; the further pages of one list follow each other. A [full resync](#full-resync) reads the issues, the pull requests and the comments at the same time, after the first page of the events. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
+The five lists are asked for at the same time; the further pages of one list follow each other. A [full resync](#full-resync) reads the issues, the pull requests and the comments at the same time, after the first page of the events. The GraphQL queries come after the lists: those for the changed issues and those for the changed pull requests run at the same time, and the issues closed by a merged pull request the copy did not have are read after both. A change on GitHub while they run may be missing from one of the answers; the next refresh reads it. When one request fails, the refresh waits for the others that are running, and its cost has all of them.
 
 ### When the watermark moves
 
@@ -139,9 +139,11 @@ An issue no refresh asks for, and one that answered `404`, leaves with the next 
 
 ## Full resync
 
-All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests, and picks up renamed labels. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
+
+Every refresh that asks for the lists also reads the labels of the repository. A renamed, recolored or redescribed label, which changes no issue on GitHub and writes no event, is changed in the stored issues and pull requests at once; it is matched by its id. A label the copy has without an id stays as it is until its issue is read again.
 
 A failed refresh leaves the copy unchanged.
 
@@ -149,7 +151,7 @@ A failed refresh leaves the copy unchanged.
 
 A full resync is the most expensive refresh. When it is due only because a day has passed, the refresh first asks `GET /rate_limit`, which GitHub does not count against the quota and which is not in the cost. No other refresh asks it. When less than 20 % of the limit of `core` or of `graphql` remains, the refresh is incremental and the full resync stays due: it runs with the first refresh after both are at 20 % or more again. A full resync more than 72 hours after the last one runs whatever is left. There is no setting for either value.
 
-Until it runs, deleted comments and renamed labels stay in the copy, and so do the [deleted and transferred issues](#deleted-and-transferred-issues) no refresh asked for. [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 24 hours after the last full resync.
+Until it runs, deleted comments stay in the copy, and so do the [deleted and transferred issues](#deleted-and-transferred-issues) no refresh asked for. [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 24 hours after the last full resync.
 
 The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
 
@@ -188,6 +190,7 @@ The last column has `<kind>:<count>` for each kind with a charged request, joine
 | `events` | `issues/events` |
 | `comments` | `issues/comments` |
 | `milestones` | the milestones |
+| `labels` | the labels of the repository |
 | `blockers` | one issue of another repository per [blocker](#blockers-in-other-repositories) |
 
 ```text

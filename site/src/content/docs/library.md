@@ -123,7 +123,7 @@ Beside the names in `author`, `milestone`, `labels` and `assignees`, an `Issue` 
 | `label_details` | `Vec<Label>` | Per label `id`, `name`, `color` (six hexadecimal digits without `#`) and `description`, by name. |
 | `assignee_details` | `Vec<Actor>` | Per assignee as for the author, by login. |
 
-They are `None` or empty until a refresh reads them; a store of an older pinax reads them with its next refresh, a full resync. A recolored or redescribed label does not change its issues on GitHub, so the copy shows it after the next full resync; a changed milestone shows after the next refresh.
+They are `None` or empty until a refresh reads them; a store of an older pinax reads them with its next refresh, a full resync. A recolored or redescribed label does not change its issues on GitHub, but the copy shows it after the next refresh that [reads the lists](/refresh#what-a-refresh-reads), as it does a changed milestone.
 
 ## List the issues
 

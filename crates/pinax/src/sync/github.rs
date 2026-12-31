@@ -928,6 +928,20 @@ pub(super) fn milestone(item: &Value) -> Result<MilestoneInfo> {
     })
 }
 
+/// A label of the REST list of a repository; its `node_id` is the `id` of
+/// GraphQL.
+pub(super) fn listed_label(item: &Value) -> Result<Label> {
+    let field = |name: &str| {
+        text(item, name).ok_or_else(|| Error::Response("an incomplete label was listed".to_owned()))
+    };
+    Ok(Label {
+        id: field("node_id")?,
+        name: field("name")?,
+        color: field("color")?,
+        description: text(item, "description"),
+    })
+}
+
 /// A comment of the REST list of a repository; `None` for one of a pull request.
 pub(super) fn comment(item: &Value) -> Result<Option<Comment>> {
     let incomplete = || Error::Response("an incomplete comment was listed".to_owned());
