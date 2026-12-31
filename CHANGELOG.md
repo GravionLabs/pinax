@@ -5,7 +5,25 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.27.0] — 2026-12-31
+
+### Documentation
+- **adr**: Amend ADR 0001 for a daily check and a weekly full resync (#329)
+
+
+### Features
+- **sync**: A renamed label shows after the next refresh (#328)
+- **sync**: A weekly full resync and a daily check for removed issues (#330)
+- **sync**: The daily check finds deleted comments (#331)
+- **report**: Refresh cost and mirror answers per repository (#332)
+- **report**: Refreshes and their cost per trigger (#334)
+
+
 ## [0.26.0] — 2026-12-29
+
+### Documentation
+- Update CHANGELOG.md for v0.26.0 [skip ci]
+
 
 ### Features
 - **query**: Ready carries assignees and update time, with --unassigned (#314)
