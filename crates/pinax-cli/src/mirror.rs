@@ -11,7 +11,10 @@ use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use pinax::sync::{Api, Environment, System, Token, configured_project_status};
+use pinax::sync::{
+    Api, Environment, FULL_RESYNC_AFTER, FULL_RESYNC_LATEST, System, Token,
+    configured_project_status,
+};
 use pinax::{
     Across, Answer, BlockedIn, Failed, Graph, GraphFilter, InRepo, Interface, IssueDetail,
     IssueSummary, IssuesFilter, ListedIssue, MilestoneAcross, MilestoneInfo, Mirror, Outcome,
@@ -2567,8 +2570,11 @@ fn status_table(status: &Status) -> String {
     if is_full_resync_deferred(status) {
         line(
             &mut text,
-            "full resync: deferred while less than 20 % of the quota is left, \
-             for 72 hours at most",
+            &format!(
+                "full resync: deferred while less than 20 % of the quota is left, \
+                 until {} days after the last one at most",
+                FULL_RESYNC_LATEST.as_secs() / 86_400
+            ),
         );
     }
     if let Some(until) = &status.rate_limited_until {
@@ -2580,8 +2586,8 @@ fn status_table(status: &Status) -> String {
     text
 }
 
-/// Whether the last refresh is more than a day after the last full resync: it
-/// then found one due and left it for later.
+/// Whether the last refresh is more than [`FULL_RESYNC_AFTER`] after the last
+/// full resync: it then found one due and left it for later.
 fn is_full_resync_deferred(status: &Status) -> bool {
     let time = |text: &Option<String>| since::parse(text.as_deref()?).ok();
     let (Some(refresh), Some(full)) = (time(&status.last_refresh), time(&status.last_full_resync))
@@ -2590,7 +2596,7 @@ fn is_full_resync_deferred(status: &Status) -> bool {
     };
     refresh
         .duration_since(full)
-        .is_ok_and(|age| age > Duration::from_hours(24))
+        .is_ok_and(|age| age > FULL_RESYNC_AFTER)
 }
 
 #[cfg(test)]
@@ -2630,7 +2636,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_resync_is_deferred_more_than_a_day_after_the_last_one() {
+    fn a_full_resync_is_deferred_more_than_7_days_after_the_last_one() {
         let mut status = Status {
             repository: "github.com/o/r".to_owned(),
             store: PathBuf::new(),
@@ -2645,8 +2651,8 @@ mod tests {
         };
         assert!(!is_full_resync_deferred(&status), "never refreshed");
         for (refresh, expected) in [
-            ("2026-12-02T10:00:00Z", false),
-            ("2026-12-02T10:00:01Z", true),
+            ("2026-12-08T10:00:00Z", false),
+            ("2026-12-08T10:00:01Z", true),
             // A clock that was set back.
             ("2026-11-01T10:00:00Z", false),
         ] {

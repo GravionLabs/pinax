@@ -6,16 +6,15 @@
 //! it.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use super::account::Token;
 use super::rfc3339;
-use crate::store::create_private;
+use crate::store::replace_private;
 
 const FILE: &str = "last-failure.json";
 /// The longest reason that is kept, in characters.
@@ -48,25 +47,12 @@ pub(super) fn write(
     error: &super::Error,
     token: &Token,
 ) -> io::Result<()> {
-    static COUNT: AtomicU32 = AtomicU32::new(0);
     let failure = Failure {
         time: rfc3339(now),
         reason: reason(&error.to_string(), token),
     };
     let text = serde_json::to_vec(&failure)?;
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let new = store.with_file_name(format!("{FILE}.{}.{count}", std::process::id()));
-    let written = create_private(&new)
-        .and_then(|mut file| {
-            // Maybe left by a process that was killed.
-            file.set_len(0)?;
-            file.write_all(&text)
-        })
-        .and_then(|()| fs::rename(&new, path(store)));
-    if written.is_err() {
-        let _ = fs::remove_file(&new);
-    }
-    written
+    replace_private(&path(store), &text)
 }
 
 /// Removes the record, if there is one.

@@ -374,7 +374,7 @@ fn status_shows_what_github_left_of_each_quota_at_the_last_refresh() -> TestResu
 }
 
 #[test]
-fn status_says_that_a_full_resync_is_deferred_a_day_after_the_last_one() -> TestResult {
+fn status_says_that_a_full_resync_is_deferred_7_days_after_the_last_one() -> TestResult {
     let fixture = Fixture::new()?;
     let status = || fixture.text(&["status", "--repo", "o/r"]);
     let deferred = "full resync: deferred";
@@ -390,6 +390,7 @@ fn status_says_that_a_full_resync_is_deferred_a_day_after_the_last_one() -> Test
 
     let text = status()?;
     assert!(text.contains(deferred), "{text}");
+    assert!(text.contains("until 9 days after the last one"), "{text}");
     Ok(())
 }
 
@@ -2742,15 +2743,15 @@ fn only_a_first_sync_says_on_stderr_that_it_starts() -> TestResult {
             assert!(!String::from_utf8_lossy(&first.stdout).contains("first sync"));
         }
 
-        // A filled copy whose daily full resync is due.
+        // A filled copy whose full resync is due.
         let long_ago = "2026-11-01T00:00:00Z";
         let mut mirror = Mirror::open_in(&fixture.root.join("pinax"), "github.com", "o", "r")?;
         let mut state = mirror.sync_state()?;
         state.last_full_resync = Some(long_ago.to_owned());
         mirror.write_sync_state(&state)?;
-        let daily = fixture.pinax(&["list", "--max-age", "0", "--repo", "o/r"])?;
-        assert_eq!(daily.status.code(), Some(0), "{args:?}");
-        assert_eq!(said(&daily), "", "{args:?}");
+        let resync = fixture.pinax(&["list", "--max-age", "0", "--repo", "o/r"])?;
+        assert_eq!(resync.status.code(), Some(0), "{args:?}");
+        assert_eq!(said(&resync), "", "{args:?}");
         let resynced = mirror.sync_state()?.last_full_resync;
         assert_ne!(resynced.as_deref(), Some(long_ago), "{args:?}");
 

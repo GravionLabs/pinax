@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use std::{fmt, io, thread};
+use std::{fmt, io, process, thread};
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row, Transaction,
@@ -1295,6 +1297,15 @@ impl Mirror {
             .optional()?)
     }
 
+    /// The number of every stored issue and pull request.
+    pub(crate) fn numbers(&self) -> Result<BTreeSet<u64>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT number FROM issue UNION SELECT number FROM pull_request")?;
+        let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+        rows.map(|row| Ok(row?.unsigned_abs())).collect()
+    }
+
     /// Every stored pull request by number, and the last refresh in seconds
     /// since the Unix epoch, as one point in time.
     pub(crate) fn pull_request_snapshot(
@@ -2400,6 +2411,27 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// Replaces the file `path` with `content`, in one step and for the owner only.
+/// Creates no directory.
+pub(crate) fn replace_private(path: &Path, content: &[u8]) -> io::Result<()> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.{count}", process::id()));
+    let new = path.with_file_name(name);
+    let written = create_private(&new)
+        .and_then(|mut file| {
+            // Maybe left by a process that was killed.
+            file.set_len(0)?;
+            file.write_all(content)
+        })
+        .and_then(|()| fs::rename(&new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
 }
 
 /// The switch to WAL reports a busy database at once instead of waiting, so two
