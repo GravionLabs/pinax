@@ -11,6 +11,7 @@
     "windows",
     "answers",
     "repositories",
+    "triggers",
     "not_mirrored",
     "not_cached",
     "not_marked",
@@ -31,6 +32,11 @@
       "type": "array",
       "description": "What the refreshes of each repository cost and what its copy answered on the day, by name; the gh answers without a recorded repository last.",
       "items": { "$ref": "#/$defs/repository" }
+    },
+    "triggers": {
+      "type": "array",
+      "description": "The refreshes of the day by why they ran; those without a known trigger last.",
+      "items": { "$ref": "#/$defs/trigger" }
     },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "not_cached": { "$ref": "#/$defs/not_cached" },
@@ -189,6 +195,33 @@
         },
         "graphql_points": { "$ref": "#/$defs/count" },
         "answers": { "$ref": "#/$defs/answers" }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["trigger", "refreshes", "rest_charged", "graphql_points"],
+      "additionalProperties": false,
+      "properties": {
+        "trigger": {
+          "enum": [
+            "max-age",
+            "marked",
+            "forced",
+            "full:first-sync",
+            "full:due",
+            "full:all-marked",
+            "full:incomplete-events",
+            "full:requested",
+            null
+          ],
+          "description": "Why the refreshes ran, the full: ones being full resyncs; null when unknown, as for the refreshes of an older pinax."
+        },
+        "refreshes": { "$ref": "#/$defs/count" },
+        "rest_charged": {
+          "$ref": "#/$defs/count",
+          "description": "REST requests of the refreshes that were not answered with 304; all of them for the refreshes of an older pinax that did not count those."
+        },
+        "graphql_points": { "$ref": "#/$defs/count" }
       }
     },
     "not_mirrored": {

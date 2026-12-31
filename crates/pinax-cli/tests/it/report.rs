@@ -573,6 +573,74 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     Ok(())
 }
 
+/// One refresh per trigger, two of one, a line of an older pinax with 15
+/// columns and one with a trigger this pinax does not know.
+fn triggered_log() -> String {
+    let counted = "login-env\t\t\t\t\t\t\t\t";
+    let line = |rest: u64, points: u64, more: &str| {
+        format!("2026-12-19T07:00:00Z\tgithub.com/o/r\t{rest}\t{points}\t1\t-\t{counted}{more}\n")
+    };
+    [
+        line(2, 1, "\tfull:requested"),
+        line(3, 0, "\tmarked"),
+        line(4, 2, ""),
+        line(2, 0, "\tmax-age"),
+        line(3, 1, "\tmax-age"),
+        line(2, 0, "\tforced"),
+        line(5, 3, "\tfull:first-sync"),
+        line(5, 3, "\tfull:due"),
+        line(5, 3, "\tfull:all-marked"),
+        line(5, 3, "\tfull:incomplete-events"),
+        line(2, 1, "\tsomething-newer"),
+    ]
+    .concat()
+}
+
+#[test]
+fn shows_the_refreshes_and_their_cost_per_trigger() -> TestResult {
+    let state = State::new("triggers")?;
+    fs::write(state.refreshes(DAY), triggered_log())?;
+    // Name, refreshes, charged REST requests, GraphQL points.
+    let used = [
+        (Some("max-age"), 2, 3, 1),
+        (Some("marked"), 1, 2, 0),
+        (Some("forced"), 1, 1, 0),
+        (Some("full:first-sync"), 1, 4, 3),
+        (Some("full:due"), 1, 4, 3),
+        (Some("full:all-marked"), 1, 4, 3),
+        (Some("full:incomplete-events"), 1, 4, 3),
+        (Some("full:requested"), 1, 1, 1),
+        (None, 2, 4, 3),
+    ];
+
+    let text = state.text(DAY)?;
+    let lines: String = used
+        .iter()
+        .map(|&(trigger, refreshes, rest, points)| {
+            let name = trigger.unwrap_or("trigger unknown");
+            let plural = if refreshes == 1 { "" } else { "es" };
+            format!(
+                "  {name}: {refreshes} refresh{plural}, charged REST requests {rest}, GraphQL points {points}\n"
+            )
+        })
+        .collect();
+    let block = format!("by trigger:\n{lines}");
+    assert!(text.contains(&block), "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    let triggers: Vec<Value> = used
+        .iter()
+        .map(|&(trigger, refreshes, rest, points)| {
+            json!({"trigger": trigger, "refreshes": refreshes, "rest_charged": rest,
+                   "graphql_points": points})
+        })
+        .collect();
+    assert_eq!(report["triggers"], Value::from(triggers));
+    Ok(())
+}
+
 /// Refreshes of two kinds of token in two windows of `core`, one of an older
 /// pinax and one whose counts cannot be read.
 const COUNTED: &str = "\
@@ -650,7 +718,9 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
              mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\
              by repository:\n  \
              github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 6; 0 answers (gh 0, cli 0, mcp 0)\n  \
-             github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)\n\n07:00",
+             github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)\n\
+             by trigger:\n  \
+             trigger unknown: 3 refreshes, charged REST requests 7, GraphQL points 6\n\n07:00",
             1,
         )
         .replacen(
@@ -810,6 +880,8 @@ by repository:
   github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 7; 2 answers (gh 1, cli 1, mcp 0)
   github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 1; 0 answers (gh 0, cli 0, mcp 0)
   repository unknown: 2 answers (gh 2)
+by trigger:
+  trigger unknown: 3 refreshes, charged REST requests 7, GraphQL points 8
 
 07:00 UTC";
     assert!(text.contains(block), "{text}");
@@ -924,6 +996,8 @@ mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points
 by repository:
   github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 6; 0 answers (gh 0, cli 0, mcp 0)
   github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)
+by trigger:
+  trigger unknown: 3 refreshes, charged REST requests 7, GraphQL points 6
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
 without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 

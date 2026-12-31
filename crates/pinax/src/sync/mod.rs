@@ -79,7 +79,7 @@ pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
-use crate::report::{Charged, Route};
+use crate::report::{Charged, Route, Trigger};
 use crate::store::{
     self, BlockerState, Comment, Issue, IssueRef, Label, MilestoneInfo, Mirror, ProjectScope,
     PullRequest, PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
@@ -522,10 +522,12 @@ impl Mirror {
         let alone = self.reads_marked_alone(options, &stale, now)?;
         let check = !alone && self.needs_check(now)?;
         let mut client = Client::new(api, token.clone(), &owner, &repo, project_status);
+        let last_full = self.sync_state()?.last_full_resync;
+        let mut trigger = trigger_of(options, &stale, last_full.as_deref());
         let fetched = if alone {
             self.fetch_marked(&mut client, stale)
         } else {
-            self.fetch(&mut client, options.full, check, stale, now)
+            self.fetch(&mut client, options.full, check, stale, &mut trigger, now)
         };
         let fetched = self.complete(&mut client, fetched);
         // A record that cannot be written changes nothing else.
@@ -544,7 +546,7 @@ impl Mirror {
         let logged = if client.cost == Cost::default() && !(alone && client.sent) {
             Ok(())
         } else {
-            self.log_cost(client.cost, client.charged, kind, now)
+            self.log_cost(client.cost, client.charged, kind, trigger, now)
         };
         let applied = fetched.and_then(|(outcome, mut update)| {
             logged.map_err(Error::Log)?;
@@ -802,23 +804,30 @@ impl Mirror {
     }
 
     /// Reads what changed, and with `check` also looks for removed issues, pull
-    /// requests and comments unless everything is read; writes nothing.
+    /// requests and comments unless everything is read; writes nothing. Sets
+    /// `trigger` when a full resync runs for a cause that [`trigger_of`] cannot
+    /// know.
     fn fetch(
         &self,
         client: &mut Client<'_>,
         full: bool,
         check: bool,
         marks: Stale,
+        trigger: &mut Trigger,
         now: SystemTime,
     ) -> Result<(Outcome, Update)> {
         let state = self.sync_state()?;
         let refresh = self.refresh_state()?;
         let last = state.last_full_resync.as_deref();
         // The quota is asked for only when the age alone calls for a full resync.
-        if full
-            || marks.all
+        let asked_for = full || marks.all;
+        if asked_for
             || is_full_resync_due(last, now) && !(may_wait(last, now) && client.is_quota_low()?)
         {
+            // A first sync and one that was asked for keep their cause.
+            if !asked_for && last.is_some() {
+                *trigger = Trigger::ResyncDue;
+            }
             let events = ask(client, |client, etags| {
                 read_events(client, &state, refresh.last_event_id, true, etags)
             });
@@ -829,6 +838,7 @@ impl Mirror {
         let lists = read_lists(client, &state, &refresh, known_milestones)?;
         if !lists.events.complete {
             // The other lists are read again, in full.
+            *trigger = Trigger::IncompleteEvents;
             return fetch_all(
                 client,
                 &lists.events,
@@ -999,17 +1009,19 @@ impl Mirror {
         cost: Cost,
         charged: Charged,
         kind: &str,
+        trigger: Trigger,
         now: SystemTime,
     ) -> io::Result<()> {
         // New columns come last: the columns before keep their meaning.
         let columns = format!(
-            "{}\t{}\t{}\t{}\t{kind}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{kind}\t{}\t{}\t{}",
             cost.rest_calls,
             cost.graphql_points,
             cost.rest_not_modified,
             charged.column(),
             Count::columns(cost.core),
-            Count::columns(cost.graphql)
+            Count::columns(cost.graphql),
+            trigger.name()
         );
         self.append_log("refresh", &rfc3339(now), &columns)
     }
@@ -1666,6 +1678,26 @@ fn is_recent(refresh: &RefreshState, now: SystemTime, min_age: Duration) -> bool
         .last_refresh
         .and_then(|last| unix_seconds(now).checked_sub(last))
         .is_some_and(|age| age < wait)
+}
+
+/// Why a refresh runs, as far as it is known before GitHub is asked: with
+/// several causes, a full resync wins over forced, forced over marked and
+/// marked over age. A copy without a full resync, a new one or one a migration
+/// reset, gets its first sync.
+fn trigger_of(options: &RefreshOptions, marks: &Stale, last_full: Option<&str>) -> Trigger {
+    if last_full.is_none() {
+        Trigger::FirstSync
+    } else if options.full {
+        Trigger::Full
+    } else if marks.all {
+        Trigger::AllMarked
+    } else if options.force {
+        Trigger::Forced
+    } else if !marks.is_empty() {
+        Trigger::Marked
+    } else {
+        Trigger::MaxAge
+    }
 }
 
 fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {

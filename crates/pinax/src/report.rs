@@ -77,6 +77,9 @@ pub struct Report {
     /// What each repository cost and answered, by name; the `gh` answers
     /// without a recorded repository last.
     pub repositories: Vec<RepositoryUse>,
+    /// The refreshes of the day by why they ran, in the order of [`Trigger`],
+    /// those without a known trigger last.
+    pub triggers: Vec<TriggerUse>,
     pub not_mirrored: NotMirrored,
     pub not_cached: NotCached,
     pub not_marked: NotMarked,
@@ -159,6 +162,87 @@ pub struct Window {
     /// The highest count a refresh of the day saw.
     pub used: u64,
     pub limit: u64,
+}
+
+/// Why a refresh ran: the last column of the refresh log. The variants from
+/// [`Trigger::FirstSync`] on are the causes of a full resync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Trigger {
+    /// The copy was older than `max-age`.
+    MaxAge,
+    /// Entries were marked stale.
+    Marked,
+    /// The caller asked GitHub whatever the age.
+    Forced,
+    /// The copy had no full resync yet: a new one, or one a new version of
+    /// pinax reads again.
+    FirstSync,
+    /// The last full resync was too old.
+    ResyncDue,
+    /// The whole repository was marked stale.
+    AllMarked,
+    /// The issue events did not reach the last one seen.
+    IncompleteEvents,
+    /// The caller asked for it (`--full`).
+    Full,
+}
+
+impl Trigger {
+    const ALL: [Self; 8] = [
+        Self::MaxAge,
+        Self::Marked,
+        Self::Forced,
+        Self::FirstSync,
+        Self::ResyncDue,
+        Self::AllMarked,
+        Self::IncompleteEvents,
+        Self::Full,
+    ];
+
+    /// As in the refresh log and the report.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MaxAge => "max-age",
+            Self::Marked => "marked",
+            Self::Forced => "forced",
+            Self::FirstSync => "full:first-sync",
+            Self::ResyncDue => "full:due",
+            Self::AllMarked => "full:all-marked",
+            Self::IncompleteEvents => "full:incomplete-events",
+            Self::Full => "full:requested",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|trigger| trigger.name() == name)
+    }
+}
+
+impl Serialize for Trigger {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+/// What the refreshes of one trigger cost on the day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TriggerUse {
+    /// `None` for the refreshes an older pinax logged, and for a trigger this
+    /// one does not know.
+    pub trigger: Option<Trigger>,
+    pub refreshes: u64,
+    /// REST requests that GitHub charged: those not answered with `304`.
+    pub rest_charged: u64,
+    pub graphql_points: u64,
+}
+
+impl TriggerUse {
+    fn add(&mut self, rest_charged: u64, graphql_points: u64) {
+        self.refreshes += 1;
+        self.rest_charged = self.rest_charged.saturating_add(rest_charged);
+        self.graphql_points = self.graphql_points.saturating_add(graphql_points);
+    }
 }
 
 /// The route of a REST request of a refresh.
@@ -693,6 +777,7 @@ impl Report {
             hours: mirror_hours,
             windows,
             mut repositories,
+            triggers,
         } = Mirrored::of(refresh_log, &day);
         let mut answers = Answers::default();
         let mut answer_hours: BTreeMap<u8, Answers> = BTreeMap::new();
@@ -758,6 +843,7 @@ impl Report {
             windows,
             answers,
             repositories,
+            triggers,
             not_mirrored: NotMirrored::of(&entries),
             not_cached: NotCached::of(&entries),
             not_marked,
@@ -808,6 +894,7 @@ struct Mirrored<'a> {
     day: Refreshes,
     hours: BTreeMap<u8, Refreshes>,
     windows: Vec<Window>,
+    triggers: Vec<TriggerUse>,
 }
 
 impl<'a> Mirrored<'a> {
@@ -817,10 +904,17 @@ impl<'a> Mirrored<'a> {
         // By kind of token, resource and reset time: the used count and limit.
         let mut windows: BTreeMap<(&str, &str, String), (u64, u64)> = BTreeMap::new();
         let mut repositories: BTreeMap<&str, RepositoryUse> = BTreeMap::new();
+        // Keyed so that the refreshes without a known trigger come last.
+        let mut triggers: BTreeMap<(bool, Option<Trigger>), TriggerUse> = BTreeMap::new();
         for line in refresh_log.lines() {
-            let values: Vec<&str> = line.split('\t').collect();
-            // A line of an older pinax lacks the counts of GitHub, the free
-            // requests or the routes.
+            let mut values: Vec<&str> = line.split('\t').collect();
+            // A line of an older pinax lacks the trigger, the counts of GitHub,
+            // the free requests or the routes.
+            let trigger = if values.len() == 16 {
+                values.pop().and_then(Trigger::parse)
+            } else {
+                None
+            };
             let (values, counted) =
                 values.split_at(if values.len() == 15 { 6 } else { values.len() });
             let Some(counted) = counts(counted) else {
@@ -848,6 +942,13 @@ impl<'a> Mirrored<'a> {
                 used.refreshes += 1;
                 used.rest_charged = used.rest_charged.saturating_add(rest.saturating_sub(free));
                 used.graphql_points = used.graphql_points.saturating_add(points);
+                triggers
+                    .entry((trigger.is_none(), trigger))
+                    .or_insert(TriggerUse {
+                        trigger,
+                        ..TriggerUse::default()
+                    })
+                    .add(rest.saturating_sub(free), points);
                 mirror_hours
                     .entry(two_digits(time, 11))
                     .or_default()
@@ -876,6 +977,7 @@ impl<'a> Mirrored<'a> {
             day: mirror,
             hours: mirror_hours,
             windows,
+            triggers: triggers.into_values().collect(),
         }
     }
 }
@@ -1284,6 +1386,29 @@ fn write_repositories(f: &mut fmt::Formatter<'_>, repositories: &[RepositoryUse]
     Ok(())
 }
 
+/// A block with one line per trigger, none without a refresh.
+fn write_triggers(f: &mut fmt::Formatter<'_>, triggers: &[TriggerUse]) -> fmt::Result {
+    if triggers.is_empty() {
+        return Ok(());
+    }
+    writeln!(f, "by trigger:")?;
+    for TriggerUse {
+        trigger,
+        refreshes,
+        rest_charged,
+        graphql_points,
+    } in triggers
+    {
+        let name = trigger.map_or("trigger unknown", Trigger::name);
+        let plural = if *refreshes == 1 { "" } else { "es" };
+        writeln!(
+            f,
+            "  {name}: {refreshes} refresh{plural}, charged REST requests {rest_charged}, GraphQL points {graphql_points}"
+        )?;
+    }
+    Ok(())
+}
+
 /// How often each key is there, the most frequent first.
 fn tally<K: Ord>(keys: impl Iterator<Item = K>, text: impl Fn(&K) -> String) -> Vec<(K, u64)> {
     let mut counts = BTreeMap::new();
@@ -1428,6 +1553,7 @@ impl fmt::Display for Report {
         }
         write_balance(f, "", self.answers, self.mirror)?;
         write_repositories(f, &self.repositories)?;
+        write_triggers(f, &self.triggers)?;
         write!(
             f,
             "{}{}{}",

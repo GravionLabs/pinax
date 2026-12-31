@@ -39,6 +39,19 @@ by repository:
 
 The charged REST requests are those not answered with `304`; for a refresh an older pinax logged, which did not count these, all of its requests. A repository has a line when it had a refresh or an answer on the day, and a day with neither has no block. `repository unknown` are the `gh` answers of the call log that the query log names no repository for, as those of an older pinax. `--json` has the same as `repositories`: `repo` (`<host>/<owner>/<repo>`, `null` when unknown), `refreshes`, `rest_charged`, `graphql_points` and `answers` (`gh`, `cli`, `mcp`, `total`).
 
+### Per trigger
+
+Under the repositories, again only for the whole day, the report shows why the refreshes ran and what each reason cost:
+
+```text
+by trigger:
+  max-age: 2 refreshes, charged REST requests 3, GraphQL points 5
+  full:due: 1 refresh, charged REST requests 71, GraphQL points 1158
+  trigger unknown: 4 refreshes, charged REST requests 12, GraphQL points 0
+```
+
+The triggers are those of the [cost log](/refresh#why-a-refresh-ran), in the order of its table. `trigger unknown` are the refreshes an older pinax logged, and those with a trigger this pinax does not know; it comes last. A day without a refresh has no such block. `--json` has the same as `triggers`: `trigger` (`null` when unknown), `refreshes`, `rest_charged` and `graphql_points`.
+
 ### The query log
 
 The query log is `query/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is). Each `list`, `ready`, `blocked`, `show`, `tree`, `graph`, `milestone`, `search`, `pr` and `prs` of the command line, and each call of the MCP tool of the same name, that gets an answer appends one line: time, `host/owner/repo`, `cli` or `mcp`, name of the query. With `--owner`, each repository that answered has its line. A call the wrapper answered from the mirror appends such a line too, with `gh` and the command (`issue view`), for the repository that answered, however it was named (git remote, `-R`, `--repo` or `GH_REPO`). No argument, title or search text is logged, and a log that cannot be written never fails a query. Programs that embed the library are not counted.

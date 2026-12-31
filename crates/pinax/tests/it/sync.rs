@@ -1869,7 +1869,9 @@ fn nothing_changed_costs_five_conditional_calls_and_no_query() -> TestResult {
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with(&format!("\tgithub.com/o/r\t5\t0\t5\t-{UNCOUNTED}\n")),
+        log.ends_with(&format!(
+            "\tgithub.com/o/r\t5\t0\t5\t-{UNCOUNTED}\tmax-age\n"
+        )),
         "unexpected log: {log}"
     );
     Ok(())
@@ -1912,7 +1914,9 @@ fn two_changed_issues_cost_five_calls_and_one_query() -> TestResult {
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with(&format!("\tgithub.com/o/r\t5\t1\t4\tissues:1{UNCOUNTED}\n")),
+        log.ends_with(&format!(
+            "\tgithub.com/o/r\t5\t1\t4\tissues:1{UNCOUNTED}\tmax-age\n"
+        )),
         "unexpected log: {log}"
     );
     let mirror = fixture.mirror()?;
@@ -1958,7 +1962,7 @@ fn the_counts_of_the_last_answers_follow_the_other_columns_of_the_log() -> TestR
     assert_eq!(refresh.cost.graphql, count(102, 4898));
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     let columns = "\tissues:1\tlogin-env\t5000\t5\t4995\t2026-12-23T04:26:40Z\
-                   \t5000\t102\t4898\t2026-12-23T04:26:40Z\n";
+                   \t5000\t102\t4898\t2026-12-23T04:26:40Z\tmax-age\n";
     assert!(log.ends_with(columns), "{log}");
     let cost = fixture.mirror()?.status()?.last_cost.ok_or("no cost")?;
     assert_eq!(cost.core.map(|core| core.remaining), Some(4995));
@@ -1979,7 +1983,7 @@ fn a_refused_refresh_logs_the_count_of_the_refusal() -> TestResult {
     assert!(fixture.refresh().is_err());
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    let columns = "\tlogin-env\t5000\t5000\t0\t2026-12-23T04:26:40Z\t\t\t\t\n";
+    let columns = "\tlogin-env\t5000\t5000\t0\t2026-12-23T04:26:40Z\t\t\t\t\tmax-age\n";
     assert!(log.ends_with(columns), "{log}");
     Ok(())
 }
@@ -2003,7 +2007,10 @@ fn headers_that_state_no_whole_count_leave_the_columns_empty() -> TestResult {
 
         assert_eq!((refresh.cost.core, refresh.cost.graphql), (None, None));
         let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-        assert!(log.ends_with(&format!("{UNCOUNTED}\n")), "{headers}: {log}");
+        assert!(
+            log.ends_with(&format!("{UNCOUNTED}\tmax-age\n")),
+            "{headers}: {log}"
+        );
     }
     Ok(())
 }
@@ -2035,13 +2042,18 @@ fn the_log_names_the_kind_of_the_token_and_never_the_token() -> TestResult {
 }
 
 #[test]
-fn status_reads_the_last_cost_from_a_line_with_four_five_and_six_columns() -> TestResult {
+fn status_reads_the_last_cost_from_a_line_with_four_five_six_and_sixteen_columns() -> TestResult {
     let fixture = Fixture::new()?;
     let directory = fixture.root.0.join("refresh");
     fs::create_dir_all(&directory)?;
     let mirror = fixture.mirror()?;
 
-    for (columns, rest_calls) in [("4\t1", 4), ("6\t1\t2", 6), ("8\t1\t2\tissues:6", 8)] {
+    for (columns, rest_calls) in [
+        ("4\t1", 4),
+        ("6\t1\t2", 6),
+        ("8\t1\t2\tissues:6", 8),
+        ("9\t1\t2\t-\tlogin\t\t\t\t\t\t\t\t\tmarked", 9),
+    ] {
         fs::write(
             directory.join("2026-12-20.tsv"),
             format!("2026-12-20T00:00:00Z\tgithub.com/o/r\t{columns}\n"),
@@ -2297,6 +2309,56 @@ fn a_store_with_the_etags_of_pages_of_100_refreshes_incrementally() -> TestResul
     Ok(())
 }
 
+/// The trigger of the last line of the refresh log.
+fn last_trigger(fixture: &Fixture) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let log = refresh_log(fixture)?;
+    let line = log.lines().last().ok_or("an empty log")?;
+    let (_, trigger) = line.rsplit_once('\t').ok_or("a line without columns")?;
+    Ok(trigger.to_owned())
+}
+
+/// Of several causes a full resync wins over forced, forced over marked and
+/// marked over the age. Each copy here is older than `max-age`.
+#[test]
+fn each_refresh_logs_its_trigger() -> TestResult {
+    let options = |force, full| RefreshOptions {
+        force,
+        full,
+        ..RefreshOptions::default()
+    };
+    // The options, a mark of an issue, one of the repository, a full resync
+    // that is due.
+    for (options, marked, all, due, trigger) in [
+        (options(false, false), false, false, false, "max-age"),
+        (options(false, false), true, false, false, "marked"),
+        (options(true, false), true, false, false, "forced"),
+        (options(true, true), true, false, false, "full:requested"),
+        (options(true, false), true, true, false, "full:all-marked"),
+        (options(true, false), true, false, true, "full:due"),
+        (options(false, false), false, false, true, "full:due"),
+    ] {
+        let fixture = Fixture::synced()?;
+        let mut mirror = fixture.mirror()?;
+        if marked {
+            mirror.mark_stale(&[2])?;
+        }
+        if all {
+            mirror.mark_all_stale()?;
+        }
+        if due {
+            let mut state = mirror.sync_state()?;
+            state.last_full_resync = Some("2026-12-01T00:00:00Z".to_owned());
+            mirror.write_sync_state(&state)?;
+        }
+        fixture.environment.wait(31);
+
+        mirror.refresh_in(&fixture.environment, &options)?;
+
+        assert_eq!(last_trigger(&fixture)?, trigger);
+    }
+    Ok(())
+}
+
 #[test]
 fn too_many_new_events_cause_a_full_resync() -> TestResult {
     let fixture = Fixture::synced()?;
@@ -2314,6 +2376,7 @@ fn too_many_new_events_cause_a_full_resync() -> TestResult {
     // 34 pages of events and the four lists that are dropped, then the
     // comments, the milestones and the labels in full.
     assert_eq!(refresh.cost.rest_calls, 41);
+    assert_eq!(last_trigger(&fixture)?, "full:incomplete-events");
     assert_changed(&fixture)?;
     let mirror = fixture.mirror()?;
     assert_eq!(mirror.issue(3)?, None);
@@ -2455,7 +2518,10 @@ fn one_list_that_fails_leaves_the_copy_and_logs_all_five_requests() -> TestResul
         let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
         let columns =
             "\tgithub.com/o/r\t5\t0\t0\tissues:1,events:1,comments:1,milestones:1,labels:1";
-        assert!(log.ends_with(&format!("{columns}{UNCOUNTED}\n")), "{log}");
+        assert!(
+            log.ends_with(&format!("{columns}{UNCOUNTED}\tmax-age\n")),
+            "{log}"
+        );
         // The watermarks of the events and the comments did not move either.
         fixture.server.data().broken.clear();
         fixture.refresh()?;
@@ -2588,8 +2654,8 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     assert_eq!(
         log,
         format!(
-            "2026-12-20T00:00:31Z\tgithub.com/o/r\t4\t7\t0\tevents:1,comments:1,milestones:1,labels:1{UNCOUNTED}\n\
-             2026-12-20T00:01:02Z\tgithub.com/o/r\t5\t0\t3\tissues:1,comments:1{UNCOUNTED}\n"
+            "2026-12-20T00:00:31Z\tgithub.com/o/r\t4\t7\t0\tevents:1,comments:1,milestones:1,labels:1{UNCOUNTED}\tfull:first-sync\n\
+             2026-12-20T00:01:02Z\tgithub.com/o/r\t5\t0\t3\tissues:1,comments:1{UNCOUNTED}\tmax-age\n"
         )
     );
     Ok(())
@@ -2683,7 +2749,10 @@ fn a_request_without_an_answer_counts_as_charged() -> TestResult {
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     let columns = "\tgithub.com/o/r\t5\t0\t0\tissues:1,events:1,comments:1,milestones:1,labels:1";
-    assert!(log.ends_with(&format!("{columns}{UNCOUNTED}\n")), "{log}");
+    assert!(
+        log.ends_with(&format!("{columns}{UNCOUNTED}\tmax-age\n")),
+        "{log}"
+    );
     Ok(())
 }
 
@@ -3231,7 +3300,7 @@ fn a_young_copy_with_marked_numbers_reads_those_alone() -> TestResult {
     );
     assert_eq!(refresh.cost.rest_calls, 0);
     let line = format!(
-        "\tgithub.com/o/r\t0\t{}\t0\t-{UNCOUNTED}\n",
+        "\tgithub.com/o/r\t0\t{}\t0\t-{UNCOUNTED}\tmarked\n",
         refresh.cost.graphql_points
     );
     let log = refresh_log(&fixture)?;
@@ -3383,7 +3452,7 @@ fn a_refused_marked_read_keeps_the_mark_starts_the_wait_and_is_logged() -> TestR
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
     let log = refresh_log(&fixture)?;
     assert_eq!(log.lines().count(), lines + 1, "{log}");
-    let line = format!("\tgithub.com/o/r\t0\t0\t0\t-{UNCOUNTED}\n");
+    let line = format!("\tgithub.com/o/r\t0\t0\t0\t-{UNCOUNTED}\tmarked\n");
     assert!(log.ends_with(&line), "{log}");
     fixture.server.take_requests();
     assert!(young_refresh(&fixture).is_err());
@@ -4430,7 +4499,7 @@ fn after_a_failed_blocker_read_no_further_one_starts_and_the_first_is_reported()
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
         log.ends_with(&format!(
-            "\tgithub.com/o/r\t9\t2\t3\tissues:1,events:1,blockers:4{UNCOUNTED}\n"
+            "\tgithub.com/o/r\t9\t2\t3\tissues:1,events:1,blockers:4{UNCOUNTED}\tmax-age\n"
         )),
         "{log}"
     );
@@ -5916,6 +5985,7 @@ fn a_due_full_resync_waits_while_a_quota_is_below_a_fifth() -> TestResult {
         // is due too does not find; the question for the quota is free.
         assert_eq!(refresh.cost.rest_calls, 6, "{case}");
         assert_eq!(asks_the_quota(&fixture.server.take_requests()), 1, "{case}");
+        assert_eq!(last_trigger(&fixture)?, "max-age", "{case}");
         let mirror = fixture.mirror()?;
         assert!(mirror.issue(2)?.is_some(), "{case}");
         assert_eq!(mirror.sync_state()?.last_full_resync, before, "{case}");
