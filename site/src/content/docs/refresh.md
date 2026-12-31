@@ -210,9 +210,9 @@ The 7 days are up to 9 while [the quota is low](#the-quota-reserve). `pinax refr
 
 ## Cost
 
-Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, the REST calls answered with `304`, which GitHub does not charge, and the charged requests by kind. [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
+Each refresh that asks GitHub appends its cost to `refresh/<UTC day>.tsv` in the [state directory](/configuration#where-the-data-is): time, `host/owner/repo`, REST calls, GraphQL points, the REST calls answered with `304`, which GitHub does not charge, the charged requests by kind, the [counts of GitHub](#what-github-counted) and [why the refresh ran](#why-a-refresh-ran). [`pinax status`](/commands#refresh-and-status) shows the last one and [`pinax report`](/report) sums them per hour.
 
-The last column has `<kind>:<count>` for each kind with a charged request, joined by `,`, in this order, and `-` when none was charged:
+The sixth column has `<kind>:<count>` for each kind with a charged request, joined by `,`, in this order, and `-` when none was charged:
 
 | Kind | Requests |
 | --- | --- |
@@ -234,9 +234,26 @@ The kind is the route of the request, in an incremental refresh and in a full re
 Behind those columns come the counts GitHub stated with its answers, nine columns: the kind of the token, as the [call log](/gh-wrapper#log) names it (`login`, `login-env` or `app`; never the token), then limit, used, remaining and reset time of the REST resource `core`, then the same four of the GraphQL resource. The four of a resource are empty when no answer of the refresh stated them.
 
 ```text
-2026-12-25T07:00:00Z	github.com/o/r	5	2	3	issues:1,blockers:1	login-env	5000	345	4655	2026-12-25T07:40:00Z	5000	64	4936	2026-12-25T07:52:00Z
+2026-12-25T07:00:00Z	github.com/o/r	5	2	3	issues:1,blockers:1	login-env	5000	345	4655	2026-12-25T07:40:00Z	5000	64	4936	2026-12-25T07:52:00Z	max-age
 ```
 
 The counts come from the `x-ratelimit-*` headers of the answers, so no request is sent for them. Of the answers of one refresh, the one with the latest window and the most used counts. A count holds for one token until its reset time and includes everything that used the token, also other machines and programs.
 
-[`pinax report`](/report) of pinax 0.23 and older skips a line with these columns (0.22 and older also one with the charged requests), so its sums miss the refreshes of a newer pinax on the same machine.
+### Why a refresh ran
+
+The 16th and last column names what made the refresh run:
+
+| Trigger | The refresh ran because |
+| --- | --- |
+| `max-age` | the copy was older than [`max-age`](#when-a-query-refreshes) |
+| `marked` | entries were [marked stale](/gh-wrapper#writes-mark-the-mirror-stale) |
+| `forced` | the caller asked GitHub whatever the age, as `pinax refresh` does |
+| `full:first-sync` | the copy had no [full resync](#full-resync) yet: a new one, or one a new version of pinax reads again |
+| `full:due` | the last full resync was too old |
+| `full:all-marked` | the whole repository was marked stale |
+| `full:incomplete-events` | the issue events no longer reached the last one seen |
+| `full:requested` | `pinax refresh --full` |
+
+With several causes, a full resync wins over `forced`, `forced` over `marked` and `marked` over `max-age`. A full resync that [waits for quota](#the-quota-reserve) does not count. Of the causes of a full resync, `full:first-sync` wins over `full:requested`, that over `full:all-marked` and that over `full:due`. A refresh that fails has the trigger it had reached.
+
+[`pinax report`](/report) of an older pinax skips a line with this column (0.23 and older also one with the counts of GitHub, 0.22 and older also one with the charged requests), so its sums miss the refreshes of a newer pinax on the same machine.
