@@ -9,6 +9,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Documentation
 - **adr**: Amend ADR 0001 for a daily check and a weekly full resync (#329)
+- Update CHANGELOG.md for v0.27.0 [skip ci]
 
 
 ### Features
