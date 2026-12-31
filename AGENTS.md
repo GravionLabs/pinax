@@ -14,7 +14,7 @@ Generated text (docs, issues, commits, code) is written in US English.
 
 ## Verification
 
-The checks of the pull request run these and more (`.github/workflows/ci.yml`):
+Before a commit, run the tests of what you changed and format and lint of the changed files. The checks of the pull request run all of it and more (`.github/workflows/ci.yml`):
 
 ```sh
 cargo fmt --all --check
