@@ -13,7 +13,7 @@ all='["ubuntu-latest","macos-latest","windows-latest"]'
 
 # What no Rust job reads. Any other file runs them, also a new one that nobody listed here. AGENTS.md and
 # docs/agents-md-refs/ are not in it: a test checks their size.
-no_rust='^(docs/(adr/|[^/]+$)|site/|\.agents/|(README|CHANGELOG)\.md$|LICENSE-|cliff\.toml$|GitVersion\.yml$|skills-lock\.json$|\.nvmrc$|\.gitignore$|\.github/(renovate|zizmor)|\.github/workflows/(all-systems-label|issues|pages|pr-checks|release|release-binaries|release-branch)\.yml$|\.github/scripts/(homebrew-formula|set-version)\.)'
+no_rust='^(docs/(adr/|[^/]+$)|site/|\.agents/|(README|CHANGELOG)\.md$|LICENSE-|cliff\.toml$|GitVersion\.yml$|\.nvmrc$|\.gitignore$|\.github/(renovate|zizmor)|\.github/workflows/(all-systems-label|issues|pages|pr-checks|release|release-binaries|release-branch)\.yml$|\.github/scripts/(homebrew-formula|set-version)\.)'
 # Files that concern every system.
 every_system='^(.*/)?Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.cargo/|^\.github/workflows/ci\.yml$|^\.github/scripts/ci-changes\.sh$'
 # Code that differs per system: the changed function, with its attributes, has a condition for a system.

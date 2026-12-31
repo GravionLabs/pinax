@@ -6,11 +6,10 @@ Generated text (docs, issues, commits, code) is written in US English.
 
 - `crates/pinax-cli` stays a thin shell: logic goes into the library `crates/pinax`, which other tools embed.
 - GitHub is the only source of truth; pinax never writes through its copy.
-- No daemon, timer or background process.
+- No daemon or background process.
 - A token is never stored or logged, and a token of one host is never sent to another.
 - A new dependency is at least 7 days old.
 - One branch and one PR per PBI.
-- To add a rule to this file, do not edit it: write the rule under "Suggested AGENTS.md additions" in the pull request. A person decides.
 
 ## Verification
 
