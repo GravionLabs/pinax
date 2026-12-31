@@ -1,8 +1,8 @@
 # ADR 0001: pinax is a one-way read mirror of GitHub issues
 
-- Status: Accepted
+- Status: Accepted; amended 2026-12-31 (decided, not yet implemented): see [Amendment: daily check and weekly full resync](#amendment-2026-12-31-daily-check-and-weekly-full-resync)
 - Date: 2026-12-20
-- Issues: #3
+- Issues: #3, #270
 
 ## Context
 
@@ -57,6 +57,39 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
 - The store holds the comment text of private repositories; its files are readable by their owner only.
 - Several processes share one store, so the store must handle concurrent access.
 - GitHub Enterprise Server may work, but nothing promises it in v1.
+
+## Amendment 2026-12-31: daily check and weekly full resync
+
+- Status: decided on 2026-12-31 by the owner (option C of #270); **not yet implemented**. Until the implementation lands, the text above (a full resync once a day, waiting at most 72 hours under #180) still describes the code.
+- Scope: this amends the full resync in "Change detection by pull" and "Refresh on demand only", and the Consequences that name the daily full resync. It does not change the rest of the decision.
+
+### Decision
+
+A refresh runs two kinds of read:
+
+1. **Daily check (every 24 hours):** a cheap pass that lists the numbers, `updatedAt` and comment counts of all issues and pull requests of the repository, and removes from the copy what GitHub no longer lists. It catches:
+   - deleted issues and pull requests;
+   - transferred issues and pull requests;
+   - deleted comments, by a comment count that is lower than the stored one.
+2. **Full read (every 7 days):** the full resync as it is today, which reads all issues, pull requests and comments. It is the repair for what the daily check and the change reads cannot see. It waits for:
+   - missed events;
+   - the Project Status after the Project scope was added (see [ADR 0002](0002-mirror-the-project-status.md));
+   - renamed users;
+   - repository data.
+
+A due full read waits while less than 20 % of the quota is left, for 9 days after it became due at most (replacing the 72 hours of #180).
+
+### Cost measured
+
+One GraphQL point reads 100 issues and 100 pull requests, comment counts included. The daily check uses this read.
+
+### Intervals
+
+- Daily check: every 24 hours.
+- Full read: every 7 days.
+- Waiting for quota: no longer than 9 days.
+
+A deleted or transferred item stays in the copy for at most 24 hours. A missed event or a renamed user stays until the next full read, at most 7 days (9 days while the quota is low).
 
 ## Alternatives
 
