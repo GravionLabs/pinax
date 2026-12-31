@@ -402,7 +402,7 @@ With `--json` a command prints one JSON object. Each one follows a schema in [`s
 | `status` | [`status`](https://github.com/GravionLabs/pinax/blob/main/schema/status.schema.json) | `{"repository", "store", "last_refresh", "age_seconds", "last_full_resync", "last_cost", "project_scope_missing", "rate_limited_until", "last_failure_at", "last_failure_reason"}` |
 | `init` | [`init`](https://github.com/GravionLabs/pinax/blob/main/schema/init.schema.json) | `{"repository", "sync", "wrapper", "mcp", "hints"}` |
 | `config` | [`config`](https://github.com/GravionLabs/pinax/blob/main/schema/config.schema.json) | `{"path", "settings": [{"key", "value"}, …]}`; `path` has no `settings` |
-| `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "hours"}` |
+| `report` | [`report`](https://github.com/GravionLabs/pinax/blob/main/schema/report.schema.json) | `{"day", "calls", "mirror", "repositories", "hours"}` |
 
 With `--owner`, `list`, `ready`, `blocked`, `milestone`, `search` and `prs` add `repo` to each item and `failed` to the object, see [Across repositories](#across-repositories).
 

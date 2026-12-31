@@ -10,6 +10,7 @@
     "mirror",
     "windows",
     "answers",
+    "repositories",
     "not_mirrored",
     "not_cached",
     "not_marked",
@@ -26,6 +27,11 @@
       "items": { "$ref": "#/$defs/window" }
     },
     "answers": { "$ref": "#/$defs/answers" },
+    "repositories": {
+      "type": "array",
+      "description": "What the refreshes of each repository cost and what its copy answered on the day, by name; the gh answers without a recorded repository last.",
+      "items": { "$ref": "#/$defs/repository" }
+    },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "not_cached": { "$ref": "#/$defs/not_cached" },
     "not_marked": { "$ref": "#/$defs/not_marked" },
@@ -165,6 +171,24 @@
         "cli": { "$ref": "#/$defs/count", "description": "Queries of the command line." },
         "mcp": { "$ref": "#/$defs/count", "description": "Tool calls of the MCP server." },
         "total": { "$ref": "#/$defs/count" }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "required": ["repo", "refreshes", "rest_charged", "graphql_points", "answers"],
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": ["string", "null"],
+          "description": "<host>/<owner>/<repo>, null for the gh answers whose repository is unknown."
+        },
+        "refreshes": { "$ref": "#/$defs/count" },
+        "rest_charged": {
+          "$ref": "#/$defs/count",
+          "description": "REST requests of the refreshes that were not answered with 304; all of them for the refreshes of an older pinax."
+        },
+        "graphql_points": { "$ref": "#/$defs/count" },
+        "answers": { "$ref": "#/$defs/answers" }
       }
     },
     "not_mirrored": {

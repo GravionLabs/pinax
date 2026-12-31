@@ -28,6 +28,7 @@ use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::store::Mirror;
 use crate::sync::{Environment, System};
 
 pub use setup::{default_directory, is_installed, remove, setup, status};
@@ -110,22 +111,17 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
         environment,
     };
     let reason = match mirror::answer(&gh, args, environment) {
-        Ok((stdout, None)) => {
+        Ok(mirror::Answer::Copy(stdout, copy)) => {
             if let Some(line) = &line {
                 log::append(line, "mirror", None);
+                log_repository(&copy, line, args);
             }
             print(&stdout);
             return 0;
         }
         // From the copy, but confirmed: logged as the read.
-        Ok((stdout, Some(confirmed))) => {
-            return answered(
-                line.as_deref(),
-                &cache::Answer {
-                    stdout,
-                    ..confirmed
-                },
-            );
+        Ok(mirror::Answer::Confirmed(confirmed)) => {
+            return answered(line.as_deref(), &confirmed);
         }
         Err(reason) => reason,
     };
@@ -163,6 +159,19 @@ pub fn run_in(args: &[OsString], environment: &dyn Environment) -> i32 {
     match route {
         Route::Write(write) => write.run(&gh, args),
         Route::Conditional | Route::Exec => gh.pass(args),
+    }
+}
+
+/// Records in the query log which repository answered the call of `line`: the
+/// call log does not name it. Only the two command words are logged.
+fn log_repository(copy: &Mirror, line: &str, args: &[OsString]) {
+    let words: Vec<_> = args
+        .iter()
+        .take(2)
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    if let Some((time, _)) = line.split_once('\t') {
+        copy.log_gh_answer(time, &words.join(" "));
     }
 }
 

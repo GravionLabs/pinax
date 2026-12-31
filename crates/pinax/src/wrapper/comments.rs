@@ -66,7 +66,7 @@ pub(super) fn answer(
     } else {
         let repository = (host.as_str(), owner.as_str(), repo.as_str());
         match mirror::issue_members(gh, environment, repository, number, &further) {
-            Ok(found) => found,
+            Ok((members, confirmed, _)) => (members, confirmed),
             Err(reason) => {
                 if matches!(reason, Reason::Changed | Reason::Read) {
                     *unconfirmed = Some(reason);

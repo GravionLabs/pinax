@@ -319,6 +319,8 @@ fn estimates_the_quota_per_resource_and_the_calls_saved() -> TestResult {
 estimated quota: REST core 2, GraphQL points 2 (at least), search 2
 saved: 5 calls (cache hit 3, mirror 2, revalidated 0)
 mirror: 2 answers (gh 2, cli 0, mcp 0) for REST calls 0 (0 free), GraphQL points 0
+by repository:
+  repository unknown: 2 answers (gh 2)
 
 07:00 UTC: 10 calls"
         ),
@@ -544,7 +546,11 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
                     charged REST requests: issues 3, events 1, comments 1, milestones 1, \
                     labels 2, blockers 2; unknown for 2 refreshes\n";
     assert!(text.contains(expected), "{expected:?} not in {text}");
-    assert_eq!(text.matches("charged REST requests").count(), 1, "{text}");
+    assert_eq!(
+        text.matches("\ncharged REST requests:").count(),
+        1,
+        "{text}"
+    );
 
     let report = state.json(DAY)?;
     let schema: Value = serde_json::from_str(SCHEMA)?;
@@ -641,7 +647,10 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
             "revalidated 0)\n\n07:00",
             "revalidated 0)\nmirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6\n\
              charged REST requests: issues 0, events 0, comments 0, milestones 0, labels 0, blockers 0; unknown for 3 refreshes\n\
-             mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\n07:00",
+             mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\
+             by repository:\n  \
+             github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 6; 0 answers (gh 0, cli 0, mcp 0)\n  \
+             github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)\n\n07:00",
             1,
         )
         .replacen(
@@ -770,6 +779,66 @@ fn sets_the_answers_of_the_mirror_against_the_cost_of_its_refreshes() -> TestRes
     Ok(())
 }
 
+#[test]
+fn shows_what_each_repository_cost_and_answered() -> TestResult {
+    let state = State::new("repositories")?;
+    let view = |second: &str| {
+        let time = format!("{DAY}T07:00:{second}Z");
+        line(&time, "/w/a", "claude", "-", "issue view", "mirror")
+    };
+    // Three answers, of which the query log names the repository of one.
+    let calls = [view("00"), view("01"), view("02")].join("\n");
+    fs::write(state.calls(DAY), calls)?;
+    // `o/s` has a refresh of an older pinax and no answer.
+    let refreshes = "2026-12-19T07:00:00Z\tgithub.com/o/r\t6\t2\t4\t-
+2026-12-19T08:00:00Z\tgithub.com/o/r\t3\t5\t0\t-
+2026-12-19T09:00:00Z\tgithub.com/o/s\t2\t1
+2026-12-18T09:00:00Z\tgithub.com/o/old\t2\t1
+";
+    fs::write(state.refreshes(DAY), refreshes)?;
+    let queries = "2026-12-19T07:00:00Z\tgithub.com/o/r\tgh\tissue view
+2026-12-19T07:00:01Z\tgithub.com/o/r\tcli\tlist
+2026-12-19T07:00:02Z\tgithub.com/o/q\tmcp\tshow
+2026-12-18T07:00:00Z\tgithub.com/o/old\tgh\tissue view
+";
+    fs::write(state.queries(DAY), queries)?;
+
+    let text = state.text(DAY)?;
+    let block = "
+by repository:
+  github.com/o/q: 0 refreshes, charged REST requests 0, GraphQL points 0; 1 answer (gh 0, cli 0, mcp 1)
+  github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 7; 2 answers (gh 1, cli 1, mcp 0)
+  github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 1; 0 answers (gh 0, cli 0, mcp 0)
+  repository unknown: 2 answers (gh 2)
+
+07:00 UTC";
+    assert!(text.contains(block), "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    let used = |repo: Option<&str>, cost: [u64; 3], [gh, cli, mcp]: [u64; 3]| {
+        json!({"repo": repo, "refreshes": cost[0], "rest_charged": cost[1],
+               "graphql_points": cost[2],
+               "answers": {"gh": gh, "cli": cli, "mcp": mcp, "total": gh + cli + mcp}})
+    };
+    assert_eq!(
+        report["repositories"],
+        json!([
+            used(Some("github.com/o/q"), [0, 0, 0], [0, 0, 1]),
+            used(Some("github.com/o/r"), [2, 5, 7], [1, 1, 0]),
+            used(Some("github.com/o/s"), [1, 2, 1], [0, 0, 0]),
+            used(None, [0, 0, 0], [2, 0, 0]),
+        ])
+    );
+    // The `gh` lines of the query log add nothing to the totals.
+    assert_eq!(
+        report["answers"],
+        json!({"gh": 3, "cli": 1, "mcp": 1, "total": 5})
+    );
+    Ok(())
+}
+
 /// The UTC day `ago` days before today.
 fn day_before_today(ago: u64) -> Result<String, Box<dyn Error>> {
     // Days since 1970-01-01, turned into a date by counting.
@@ -852,6 +921,9 @@ fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
             "mirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6
 charged REST requests: issues 0, events 0, comments 0, milestones 0, labels 0, blockers 0; unknown for 3 refreshes
 mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6
+by repository:
+  github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 6; 0 answers (gh 0, cli 0, mcp 0)
+  github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
 without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 
