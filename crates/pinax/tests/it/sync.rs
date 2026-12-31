@@ -135,6 +135,9 @@ struct Request {
     body: String,
 }
 
+/// A change of an answer.
+type Change = fn(&mut Value);
+
 #[derive(Default)]
 struct Data {
     /// The only token with access to the repository.
@@ -149,6 +152,12 @@ struct Data {
     /// Numbers that the queries by number do not know, although the lists have
     /// them.
     unknown: BTreeSet<u64>,
+    /// Numbers the list of all numbers leaves out, although GitHub has them.
+    unlisted: BTreeSet<u64>,
+    /// How many numbers of each kind a page of that list has; all when `0`.
+    listing_page: usize,
+    /// Changes the answer with a page of that list.
+    listing_change: Option<Change>,
     /// The status of `GET /repos/o/r/issues/n` for a number GitHub no longer
     /// has: `410` deleted, `301` transferred.
     gone: BTreeMap<u64, u16>,
@@ -188,14 +197,19 @@ struct Data {
     elsewhere_refusal: Option<(u16, &'static str)>,
     /// The REST list of milestones.
     milestones: Vec<Value>,
-    /// By label name; `ededed` for any other one.
-    label_colors: BTreeMap<String, String>,
+    /// The labels of the REST list by the name they were created with, which is
+    /// also what [`FakeIssue::labels`] holds.
+    labels: Vec<String>,
+    /// The fields of a label that changed since, by that name.
+    label_changes: BTreeMap<&'static str, Value>,
     /// The fields of the repository itself; without them GitHub sends none.
     repository: Option<Value>,
     /// The errors next to the data of every page of the full sync of issues.
     page_errors: Vec<Value>,
     /// Applies to a query that asks for `projectItems`.
     projects_refused: Option<Refusal>,
+    /// The answers to paths that end with this have no `ETag`.
+    without_etag: Option<&'static str>,
     /// How long every answer takes.
     delay: Duration,
     /// The first one whose text is in the path of a request refuses it.
@@ -234,7 +248,7 @@ impl Refused {
 }
 
 /// The lists an incremental refresh asks for, by their route.
-const LISTS: [&str; 4] = ["events", "issues", "comments", "milestones"];
+const LISTS: [&str; 5] = ["events", "issues", "comments", "milestones", "labels"];
 
 /// The list a path asks for; `None` for any other request.
 fn list(path: &str) -> Option<&'static str> {
@@ -246,7 +260,7 @@ fn list(path: &str) -> Option<&'static str> {
 
 /// In which order the lists are answered.
 enum Order {
-    /// None before all four have been asked for.
+    /// None before all of them have been asked for.
     Together,
     /// The second list only after the first, with this change in between.
     ChangeBetween(&'static str, &'static str, fn(&mut Data)),
@@ -376,6 +390,7 @@ impl FakeGitHub {
             events_per_page: 100,
             comments_per_page: 100,
             issues_per_page: 100,
+            labels: vec!["a".to_owned(), "b".to_owned()],
             ..Data::default()
         }));
         let (base, shared) = (url.clone(), Arc::clone(&data));
@@ -393,7 +408,7 @@ impl FakeGitHub {
         self.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// In the order they came, but those for the four lists, which come at the
+    /// In the order they came, but those for the five lists, which come at the
     /// same time, in the order of [`LISTS`].
     fn take_requests(&self) -> Vec<Request> {
         let mut requests = std::mem::take(&mut self.data().requests);
@@ -455,7 +470,8 @@ fn serve(stream: TcpStream, base: &str, data: &Mutex<Data>) -> std::io::Result<(
     if let Some((_, link)) = data.next_link.as_ref().filter(|next| Some(next.0) == list) {
         extra = format!("Link: {link}\r\n");
     }
-    if method == "GET" && status == 200 {
+    let has_etag = data.without_etag.is_none_or(|end| !path.ends_with(end));
+    if method == "GET" && status == 200 && has_etag {
         let etag = format!("\"{}\"", checksum(&answer));
         extra = format!("{extra}ETag: {etag}\r\n");
         if if_none_match.as_ref() == Some(&etag) {
@@ -559,17 +575,24 @@ fn route(
         let (body, header) = paged(base, path, events(data, path));
         extra = header;
         (200, body)
-    } else if path.contains("/issues/comments") {
+    } else if path.contains("/issues/comments") || commented_issue(path).is_some() {
         let (body, header) = paged(base, path, comments(data, path));
         extra = header;
         (200, body)
     } else if path.contains("/milestones?") {
-        let page: usize = path
-            .split_once("&page=")
-            .and_then(|(_, page)| page.parse().ok())
-            .unwrap_or(1);
-        let items = data.milestones.iter().skip((page - 1) * 100).take(100);
-        (200, Value::Array(items.cloned().collect()).to_string())
+        (200, page_of_100(path, &data.milestones))
+    } else if path.contains("/labels?") {
+        let labels: Vec<_> = data
+            .labels
+            .iter()
+            .map(|name| {
+                let mut label = fake_label(data, name);
+                label["node_id"] = label["id"].take();
+                label["id"] = json!(1);
+                label
+            })
+            .collect();
+        (200, page_of_100(path, &labels))
     } else if !path.contains('?') {
         single(data, path)
     } else {
@@ -578,6 +601,15 @@ fn route(
         (200, body)
     };
     (status, answer, extra)
+}
+
+/// The page of `items` that `path` asks for.
+fn page_of_100(path: &str, items: &[Value]) -> String {
+    let page: usize = parameter(path, "page")
+        .and_then(|page| page.parse().ok())
+        .unwrap_or(1);
+    let items = items.iter().skip((page - 1) * 100).take(100);
+    Value::Array(items.cloned().collect()).to_string()
 }
 
 /// The headers of a request, by their name in lower case.
@@ -681,6 +713,14 @@ fn page_size(path: &str, limit: usize) -> usize {
         .map_or(limit, |size: usize| size.min(limit))
 }
 
+/// The issue whose comments alone `path` asks for.
+fn commented_issue(path: &str) -> Option<u64> {
+    let (number, _) = path
+        .strip_prefix("/repos/o/r/issues/")?
+        .split_once("/comments?")?;
+    number.parse().ok()
+}
+
 fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
     let page: usize = parameter(path, "page")
         .and_then(|page| page.parse().ok())
@@ -691,6 +731,7 @@ fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
         .iter()
         .rev()
         .filter(|(_, comment)| comment.updated_at.as_str() >= since)
+        .filter(|(_, comment)| commented_issue(path).is_none_or(|issue| comment.issue == issue))
         .collect();
     if parameter(path, "sort") == Some("updated") {
         comments.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
@@ -779,6 +820,15 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository" }],
         });
     }
+    if query.contains(LISTING_QUERY) {
+        let mut answer = json!({
+            "data": { "rateLimit": rate_limit, "repository": listing_page(data, query, variables) },
+        });
+        if let Some(change) = data.listing_change {
+            change(&mut answer);
+        }
+        return answer;
+    }
     let refusal = data
         .projects_refused
         .filter(|_| query.contains("projectItems("));
@@ -836,6 +886,50 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
         Value::Object(repository)
     };
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
+}
+
+/// What only the query for the numbers of all issues and pull requests has.
+const LISTING_QUERY: &str = "number } pageInfo";
+
+/// A page of the numbers of each kind the query asks for.
+fn listing_page(data: &Data, query: &str, variables: &Value) -> Value {
+    let mut repository = serde_json::Map::new();
+    let issues: Vec<u64> = data.issues.keys().copied().collect();
+    let pull_requests: Vec<u64> = data.pull_requests.keys().copied().collect();
+    for (name, numbers) in [("issues", issues), ("pullRequests", pull_requests)] {
+        if !query.contains(&format!("{name}(first: 100")) {
+            continue;
+        }
+        let numbers: Vec<_> = numbers
+            .into_iter()
+            .filter(|number| !data.unlisted.contains(number))
+            .collect();
+        let start: usize = variables[name]
+            .as_str()
+            .and_then(|after| after.parse().ok())
+            .unwrap_or(0);
+        let size = if data.listing_page == 0 {
+            100
+        } else {
+            data.listing_page
+        };
+        let end = numbers.len().min(start + size);
+        let nodes: Vec<_> = numbers[start..end]
+            .iter()
+            .map(|number| {
+                let mut node = json!({ "number": number });
+                if name == "issues" && query.contains("comments { totalCount }") {
+                    let comments = data.comments.values();
+                    let count = comments.filter(|comment| comment.issue == *number).count();
+                    node["comments"] = json!({ "totalCount": count });
+                }
+                node
+            })
+            .collect();
+        let page = json!({ "hasNextPage": end < numbers.len(), "endCursor": end.to_string() });
+        repository.insert(name.to_owned(), json!({ "nodes": nodes, "pageInfo": page }));
+    }
+    Value::Object(repository)
 }
 
 /// The newest `updatedAt` of an issue, as the queries of a full sync ask it.
@@ -954,16 +1048,27 @@ fn project_page(projects: &[(&str, u64, Option<&str>)], after: usize) -> Value {
     })
 }
 
+/// The label created as `name`, as GraphQL answers it.
+fn fake_label(data: &Data, name: &str) -> Value {
+    let mut label = json!({
+        "id": format!("LA_{name}"),
+        "name": name,
+        "color": "ededed",
+        "description": (name == "a").then_some("The first"),
+    });
+    let changes = data.label_changes.get(name).and_then(Value::as_object);
+    for (field, value) in changes.into_iter().flatten() {
+        label[field] = value.clone();
+    }
+    label
+}
+
 fn label_page(data: &Data, labels: &[String], after: usize) -> Value {
     let nodes: Vec<_> = labels
         .iter()
         .skip(after)
         .take(1)
-        .map(|name| {
-            let color = data.label_colors.get(name).map_or("ededed", String::as_str);
-            let description = (name == "a").then_some("The first");
-            json!({ "id": format!("LA_{name}"), "name": name, "color": color, "description": description })
-        })
+        .map(|name| fake_label(data, name))
         .collect();
     json!({
         "nodes": nodes,
@@ -1266,7 +1371,7 @@ fn label(name: &str, color: &str, description: Option<&str>) -> Label {
 #[test]
 fn a_refresh_stores_the_details_gh_prints() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.server.data().label_colors = [("b".to_owned(), "d73a4a".to_owned())].into();
+    fixture.server.data().label_changes = [("b", json!({ "color": "d73a4a" }))].into();
 
     fixture.refresh()?;
 
@@ -1339,21 +1444,214 @@ fn an_author_that_is_a_bot_has_the_bot_flag() -> TestResult {
 }
 
 #[test]
-fn a_recolored_label_shows_its_new_color_after_the_next_full_resync() -> TestResult {
-    let fixture = Fixture::synced()?;
+fn a_change_on_a_page_of_labels_that_came_without_an_etag_is_seen() -> TestResult {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        // "a" and "b" are on the second page.
+        data.labels = (1..=100).map(|number| format!("l{number}")).collect();
+        data.labels.extend(["a".to_owned(), "b".to_owned()]);
+        data.without_etag = Some("/labels?per_page=100&page=2");
+    }
+    fixture.refresh()?;
+    fixture.server.data().label_changes = [("a", json!({ "color": "0e8a16" }))].into();
+
+    fixture.refresh()?;
+
+    let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+    assert_eq!(issue.label_details[0].color, "0e8a16");
+    Ok(())
+}
+
+/// The labels of issue 1 and of pull request 4.
+fn stored_labels(fixture: &Fixture) -> Result<[Vec<Label>; 2], Box<dyn Error + Send + Sync>> {
+    let mirror = fixture.mirror()?;
+    let issue = mirror.issue(1)?.ok_or("issue 1 is missing")?;
+    let names: Vec<_> = issue
+        .label_details
+        .iter()
+        .map(|label| &label.name)
+        .collect();
+    assert_eq!(issue.labels.iter().collect::<Vec<_>>(), names);
+    let pull_request = mirror.pull_request(4)?.result;
+    let pull_request = pull_request.ok_or("pull request 4 is missing")?;
+    Ok([issue.label_details, pull_request.labels])
+}
+
+/// A synced fixture whose pull request 4 has the labels of the issues.
+fn synced_with_labels() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    fixture
+        .server
+        .data()
+        .pull_requests
+        .insert(4, fake_pull_request("2026-12-01T00:00:00Z"));
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+/// The status of each request for the labels.
+fn label_requests(fixture: &Fixture) -> Vec<u16> {
+    fixture
+        .server
+        .take_requests()
+        .iter()
+        .filter(|request| request.path.contains("/labels?"))
+        .map(|request| request.status)
+        .collect()
+}
+
+#[test]
+fn a_renamed_recolored_and_redescribed_label_shows_after_the_next_refresh() -> TestResult {
+    let fixture = synced_with_labels()?;
+    let before = [
+        label("a", "ededed", Some("The first")),
+        label("b", "ededed", None),
+    ];
+    assert_eq!(stored_labels(&fixture)?, [before.clone(), before]);
     // A label change does not move `updated_at` of its issues.
-    fixture.server.data().label_colors = [("a".to_owned(), "0e8a16".to_owned())].into();
-    let color = || -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
-        Ok(issue.label_details.first().map(|label| label.color.clone()))
-    };
+    fixture.server.data().label_changes = [
+        ("a", json!({ "name": "z", "description": null })),
+        (
+            "b",
+            json!({ "color": "0e8a16", "description": "The second" }),
+        ),
+    ]
+    .into();
 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
-    assert_eq!(color()?.as_deref(), Some("ededed"));
 
-    fixture.environment.wait(24 * 60 * 60);
+    let requests = fixture.server.take_requests();
+    assert_eq!(
+        methods(&requests),
+        [
+            ("GET", 304),
+            ("GET", 304),
+            ("GET", 304),
+            ("GET", 304),
+            ("GET", 200)
+        ]
+    );
+    let after = [
+        label("b", "0e8a16", Some("The second")),
+        Label {
+            name: "z".to_owned(),
+            ..label("a", "ededed", None)
+        },
+    ];
+    assert_eq!(stored_labels(&fixture)?, [after.clone(), after.clone()]);
+    fixture.refresh()?;
+    assert_eq!(label_requests(&fixture), [304]);
+    assert_eq!(stored_labels(&fixture)?, [after.clone(), after]);
+    Ok(())
+}
+
+#[test]
+fn two_labels_that_swap_their_names_are_both_changed() -> TestResult {
+    let fixture = synced_with_labels()?;
+    fixture.server.data().label_changes =
+        [("a", json!({ "name": "b" })), ("b", json!({ "name": "a" }))].into();
+
+    fixture.refresh()?;
+
+    let swapped = [
+        Label {
+            name: "a".to_owned(),
+            ..label("b", "ededed", None)
+        },
+        Label {
+            name: "b".to_owned(),
+            ..label("a", "ededed", Some("The first"))
+        },
+    ];
+    assert_eq!(stored_labels(&fixture)?, [swapped.clone(), swapped]);
+    Ok(())
+}
+
+#[test]
+fn a_label_takes_the_name_of_one_whose_id_is_unknown_or_deleted() -> TestResult {
+    for id in ["NULL", "'LA_deleted'"] {
+        let fixture = synced_with_labels()?;
+        let path = fixture.mirror()?.path().to_owned();
+        rusqlite::Connection::open(path)?.execute_batch(&format!(
+            "UPDATE issue_label SET id = {id} WHERE name = 'b'"
+        ))?;
+        {
+            let mut data = fixture.server.data();
+            data.labels = vec!["a".to_owned()];
+            data.label_changes = [("a", json!({ "name": "b" }))].into();
+        }
+
+        fixture.refresh()?;
+
+        let issue = fixture.mirror()?.issue(1)?.ok_or("issue 1 is missing")?;
+        assert_eq!(issue.labels, ["b"], "{id}");
+        assert_eq!(issue.label_details[0].id, "LA_a", "{id}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_label_renamed_during_a_full_resync_is_stored_with_its_new_name() -> TestResult {
+    let fixture = synced_with_labels()?;
+    // The pull request is answered with the old name, the issues and the list of
+    // the labels with the new one.
+    fixture.server.data().after_pull_requests = Some(|data| {
+        data.label_changes = [("a", json!({ "name": "z" }))].into();
+    });
+    fixture.environment.wait(7 * 24 * 60 * 60);
+
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
-    assert_eq!(color()?.as_deref(), Some("0e8a16"));
+
+    for labels in stored_labels(&fixture)? {
+        let names: Vec<_> = labels.iter().map(|label| label.name.as_str()).collect();
+        assert_eq!(names, ["b", "z"]);
+    }
+    // The full resync kept the `ETag` of the labels.
+    fixture.server.take_requests();
+    fixture.refresh()?;
+    assert_eq!(label_requests(&fixture), [304]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_refresh_leaves_a_renamed_label_to_the_next_one() -> TestResult {
+    let fixture = synced_with_labels()?;
+    {
+        let mut data = fixture.server.data();
+        data.label_changes = [("a", json!({ "name": "z" }))].into();
+        data.broken = vec!["comments"];
+    }
+    assert!(fixture.refresh().is_err());
+    assert_eq!(stored_labels(&fixture)?[0][0].name, "a");
+
+    fixture.server.data().broken.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+
+    assert_eq!(stored_labels(&fixture)?[0][1].name, "z");
+    Ok(())
+}
+
+#[test]
+fn labels_over_several_pages_are_asked_for_by_page_and_a_later_one_is_seen() -> TestResult {
+    let fixture = Fixture::new()?;
+    // With "a" and "b" a full page, which the empty one follows.
+    let more = (3..=100).map(|number| format!("l{number}"));
+    fixture.server.data().labels.extend(more);
+    fixture.refresh()?;
+    assert_eq!(label_requests(&fixture), [200, 200]);
+
+    fixture.refresh()?;
+    assert_eq!(label_requests(&fixture), [304, 304]);
+
+    // The first page stays as it was.
+    fixture.server.data().labels.push("c".to_owned());
+    fixture.refresh()?;
+    assert_eq!(label_requests(&fixture), [304, 200, 200, 200]);
+    fixture.refresh()?;
+    assert_eq!(label_requests(&fixture), [304, 304]);
     Ok(())
 }
 
@@ -1395,7 +1693,7 @@ fn a_full_resync_stores_the_repository_and_an_incremental_refresh_keeps_it() -> 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
     assert_eq!(fixture.mirror()?.repository()?, main);
 
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
     let trunk = Some(repository_info(Some("trunk")));
     assert_eq!(fixture.mirror()?.repository()?, trunk);
@@ -1414,7 +1712,7 @@ fn a_repository_without_a_branch_is_stored_and_an_incomplete_answer_is_not() -> 
     assert!(fixture.mirror()?.issue(1)?.is_some());
 
     fixture.server.data().repository = Some(fake_repository(None));
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
     fixture.refresh()?;
     assert_eq!(fixture.mirror()?.repository()?, Some(repository_info(None)));
     Ok(())
@@ -1530,16 +1828,13 @@ fn a_store_of_schema_version_7_gets_the_details_with_its_next_refresh() -> TestR
 }
 
 #[test]
-fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
+fn nothing_changed_costs_five_conditional_calls_and_no_query() -> TestResult {
     let fixture = Fixture::synced()?;
 
     let refresh = fixture.refresh()?;
 
     let requests = fixture.server.take_requests();
-    assert_eq!(
-        methods(&requests),
-        [("GET", 304), ("GET", 304), ("GET", 304), ("GET", 304)]
-    );
+    assert_eq!(methods(&requests), [("GET", 304); 5]);
     assert!(
         requests
             .iter()
@@ -1561,26 +1856,29 @@ fn nothing_changed_costs_four_conditional_calls_and_no_query() -> TestResult {
         requests[3].path,
         "/repos/o/r/milestones?state=all&per_page=100&page=1"
     );
+    assert_eq!(requests[4].path, "/repos/o/r/labels?per_page=100&page=1");
     assert_eq!(refresh.outcome, Outcome::Incremental);
     assert_eq!(
         refresh.cost,
         Cost {
-            rest_calls: 4,
-            rest_not_modified: 4,
+            rest_calls: 5,
+            rest_not_modified: 5,
             graphql_points: 0,
             ..Cost::default()
         }
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with(&format!("\tgithub.com/o/r\t4\t0\t4\t-{UNCOUNTED}\n")),
+        log.ends_with(&format!(
+            "\tgithub.com/o/r\t5\t0\t5\t-{UNCOUNTED}\tmax-age\n"
+        )),
         "unexpected log: {log}"
     );
     Ok(())
 }
 
 #[test]
-fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
+fn two_changed_issues_cost_five_calls_and_one_query() -> TestResult {
     let fixture = Fixture::synced()?;
     for number in [1, 2] {
         if let Some(issue) = fixture.server.data().issues.get_mut(&number) {
@@ -1601,21 +1899,24 @@ fn two_changed_issues_cost_four_calls_and_one_query() -> TestResult {
             ("GET", 200),
             ("GET", 304),
             ("GET", 304),
+            ("GET", 304),
             ("POST", 200)
         ]
     );
     assert_eq!(
         refresh.cost,
         Cost {
-            rest_calls: 4,
-            rest_not_modified: 3,
+            rest_calls: 5,
+            rest_not_modified: 4,
             graphql_points: 1,
             ..Cost::default()
         }
     );
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
-        log.ends_with(&format!("\tgithub.com/o/r\t4\t1\t3\tissues:1{UNCOUNTED}\n")),
+        log.ends_with(&format!(
+            "\tgithub.com/o/r\t5\t1\t4\tissues:1{UNCOUNTED}\tmax-age\n"
+        )),
         "unexpected log: {log}"
     );
     let mirror = fixture.mirror()?;
@@ -1647,7 +1948,7 @@ fn the_counts_of_the_last_answers_follow_the_other_columns_of_the_log() -> TestR
 
     let refresh = fixture.refresh()?;
 
-    // Four lists, whichever is answered last, then the query of the issue and
+    // Five lists, whichever is answered last, then the query of the issue and
     // that of its further labels.
     let count = |used, remaining| {
         Some(Count {
@@ -1657,14 +1958,14 @@ fn the_counts_of_the_last_answers_follow_the_other_columns_of_the_log() -> TestR
             reset: 1_798_000_000,
         })
     };
-    assert_eq!(refresh.cost.core, count(4, 4996));
+    assert_eq!(refresh.cost.core, count(5, 4995));
     assert_eq!(refresh.cost.graphql, count(102, 4898));
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    let columns = "\tissues:1\tlogin-env\t5000\t4\t4996\t2026-12-23T04:26:40Z\
-                   \t5000\t102\t4898\t2026-12-23T04:26:40Z\n";
+    let columns = "\tissues:1\tlogin-env\t5000\t5\t4995\t2026-12-23T04:26:40Z\
+                   \t5000\t102\t4898\t2026-12-23T04:26:40Z\tmax-age\n";
     assert!(log.ends_with(columns), "{log}");
     let cost = fixture.mirror()?.status()?.last_cost.ok_or("no cost")?;
-    assert_eq!(cost.core.map(|core| core.remaining), Some(4996));
+    assert_eq!(cost.core.map(|core| core.remaining), Some(4995));
     assert_eq!(cost.graphql.map(|graphql| graphql.remaining), Some(4898));
     Ok(())
 }
@@ -1682,7 +1983,7 @@ fn a_refused_refresh_logs_the_count_of_the_refusal() -> TestResult {
     assert!(fixture.refresh().is_err());
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    let columns = "\tlogin-env\t5000\t5000\t0\t2026-12-23T04:26:40Z\t\t\t\t\n";
+    let columns = "\tlogin-env\t5000\t5000\t0\t2026-12-23T04:26:40Z\t\t\t\t\tmax-age\n";
     assert!(log.ends_with(columns), "{log}");
     Ok(())
 }
@@ -1706,7 +2007,10 @@ fn headers_that_state_no_whole_count_leave_the_columns_empty() -> TestResult {
 
         assert_eq!((refresh.cost.core, refresh.cost.graphql), (None, None));
         let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-        assert!(log.ends_with(&format!("{UNCOUNTED}\n")), "{headers}: {log}");
+        assert!(
+            log.ends_with(&format!("{UNCOUNTED}\tmax-age\n")),
+            "{headers}: {log}"
+        );
     }
     Ok(())
 }
@@ -1738,13 +2042,18 @@ fn the_log_names_the_kind_of_the_token_and_never_the_token() -> TestResult {
 }
 
 #[test]
-fn status_reads_the_last_cost_from_a_line_with_four_five_and_six_columns() -> TestResult {
+fn status_reads_the_last_cost_from_a_line_with_four_five_six_and_sixteen_columns() -> TestResult {
     let fixture = Fixture::new()?;
     let directory = fixture.root.0.join("refresh");
     fs::create_dir_all(&directory)?;
     let mirror = fixture.mirror()?;
 
-    for (columns, rest_calls) in [("4\t1", 4), ("6\t1\t2", 6), ("8\t1\t2\tissues:6", 8)] {
+    for (columns, rest_calls) in [
+        ("4\t1", 4),
+        ("6\t1\t2", 6),
+        ("8\t1\t2\tissues:6", 8),
+        ("9\t1\t2\t-\tlogin\t\t\t\t\t\t\t\t\tmarked", 9),
+    ] {
         fs::write(
             directory.join("2026-12-20.tsv"),
             format!("2026-12-20T00:00:00Z\tgithub.com/o/r\t{columns}\n"),
@@ -1863,9 +2172,9 @@ fn new_events_are_read_over_pages_down_to_the_last_one_seen() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    // Three event pages, down to event 10, the issues, the comments and the
-    // milestones.
-    assert_eq!(refresh.cost.rest_calls, 6);
+    // Three event pages, down to event 10, the issues, the comments, the
+    // milestones and the labels.
+    assert_eq!(refresh.cost.rest_calls, 7);
     let mirror = fixture.mirror()?;
     for number in [2, 3] {
         assert_eq!(mirror.issue(number)?.ok_or("missing")?.body, "by event");
@@ -2000,6 +2309,56 @@ fn a_store_with_the_etags_of_pages_of_100_refreshes_incrementally() -> TestResul
     Ok(())
 }
 
+/// The trigger of the last line of the refresh log.
+fn last_trigger(fixture: &Fixture) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let log = refresh_log(fixture)?;
+    let line = log.lines().last().ok_or("an empty log")?;
+    let (_, trigger) = line.rsplit_once('\t').ok_or("a line without columns")?;
+    Ok(trigger.to_owned())
+}
+
+/// Of several causes a full resync wins over forced, forced over marked and
+/// marked over the age. Each copy here is older than `max-age`.
+#[test]
+fn each_refresh_logs_its_trigger() -> TestResult {
+    let options = |force, full| RefreshOptions {
+        force,
+        full,
+        ..RefreshOptions::default()
+    };
+    // The options, a mark of an issue, one of the repository, a full resync
+    // that is due.
+    for (options, marked, all, due, trigger) in [
+        (options(false, false), false, false, false, "max-age"),
+        (options(false, false), true, false, false, "marked"),
+        (options(true, false), true, false, false, "forced"),
+        (options(true, true), true, false, false, "full:requested"),
+        (options(true, false), true, true, false, "full:all-marked"),
+        (options(true, false), true, false, true, "full:due"),
+        (options(false, false), false, false, true, "full:due"),
+    ] {
+        let fixture = Fixture::synced()?;
+        let mut mirror = fixture.mirror()?;
+        if marked {
+            mirror.mark_stale(&[2])?;
+        }
+        if all {
+            mirror.mark_all_stale()?;
+        }
+        if due {
+            let mut state = mirror.sync_state()?;
+            state.last_full_resync = Some("2026-12-01T00:00:00Z".to_owned());
+            mirror.write_sync_state(&state)?;
+        }
+        fixture.environment.wait(31);
+
+        mirror.refresh_in(&fixture.environment, &options)?;
+
+        assert_eq!(last_trigger(&fixture)?, trigger);
+    }
+    Ok(())
+}
+
 #[test]
 fn too_many_new_events_cause_a_full_resync() -> TestResult {
     let fixture = Fixture::synced()?;
@@ -2014,9 +2373,10 @@ fn too_many_new_events_cause_a_full_resync() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Full);
-    // 34 pages of events and the three lists that are dropped, then the
-    // comments and the milestones in full.
-    assert_eq!(refresh.cost.rest_calls, 39);
+    // 34 pages of events and the four lists that are dropped, then the
+    // comments, the milestones and the labels in full.
+    assert_eq!(refresh.cost.rest_calls, 41);
+    assert_eq!(last_trigger(&fixture)?, "full:incomplete-events");
     assert_changed(&fixture)?;
     let mirror = fixture.mirror()?;
     assert_eq!(mirror.issue(3)?, None);
@@ -2042,6 +2402,7 @@ fn change_everything(data: &mut Data) {
     data.events.push((11, 2));
     data.comments.insert(1, fake_comment(1, 4));
     data.milestones = vec![fake_milestone(1, "M001")];
+    data.label_changes = [("b", json!({ "color": "0e8a16" }))].into();
 }
 
 /// The copy has all of [`change_everything`].
@@ -2050,13 +2411,18 @@ fn assert_changed(fixture: &Fixture) -> TestResult {
     assert_eq!(mirror.issue(1)?.ok_or("no issue 1")?.body, "edited");
     let parent = mirror.issue(2)?.ok_or("no issue 2")?;
     assert_eq!(parent.sub_issues, [reference("r", 1)]);
+    // Of the issues only the list of the labels tells it, and a test may remove
+    // the one that is not read again.
+    if let Some(unread) = mirror.issue(3)? {
+        assert_eq!(unread.label_details[1].color, "0e8a16");
+    }
     assert_eq!(bodies(fixture, 1)?, ["comment 4"]);
     assert_eq!(milestones(fixture)?, [(1, "M001".to_owned(), State::Open)]);
     Ok(())
 }
 
 #[test]
-fn an_incremental_refresh_asks_for_its_four_lists_at_the_same_time() -> TestResult {
+fn an_incremental_refresh_asks_for_its_five_lists_at_the_same_time() -> TestResult {
     let fixture = Fixture::synced()?;
     {
         let mut data = fixture.server.data();
@@ -2067,7 +2433,7 @@ fn an_incremental_refresh_asks_for_its_four_lists_at_the_same_time() -> TestResu
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    assert_eq!(refresh.cost.rest_calls, 4);
+    assert_eq!(refresh.cost.rest_calls, 5);
     assert_changed(&fixture)
 }
 
@@ -2124,7 +2490,7 @@ fn an_issue_keeps_a_milestone_that_the_list_did_not_have_yet() -> TestResult {
 }
 
 #[test]
-fn one_list_that_fails_leaves_the_copy_and_logs_all_four_requests() -> TestResult {
+fn one_list_that_fails_leaves_the_copy_and_logs_all_five_requests() -> TestResult {
     for broken in LISTS {
         let fixture = Fixture::synced()?;
         {
@@ -2138,6 +2504,7 @@ fn one_list_that_fails_leaves_the_copy_and_logs_all_four_requests() -> TestResul
                 mirror.sync_state()?,
                 mirror.issue(1)?,
                 mirror.issue(2)?,
+                mirror.issue(3)?,
                 bodies(&fixture, 1)?,
                 mirror.milestones()?.result,
             ))
@@ -2147,10 +2514,14 @@ fn one_list_that_fails_leaves_the_copy_and_logs_all_four_requests() -> TestResul
         assert!(fixture.refresh().is_err(), "{broken}");
 
         assert_eq!(copy()?, before, "{broken}");
-        assert_eq!(fixture.server.take_requests().len(), 4, "{broken}");
+        assert_eq!(fixture.server.take_requests().len(), 5, "{broken}");
         let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-        let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1";
-        assert!(log.ends_with(&format!("{columns}{UNCOUNTED}\n")), "{log}");
+        let columns =
+            "\tgithub.com/o/r\t5\t0\t0\tissues:1,events:1,comments:1,milestones:1,labels:1";
+        assert!(
+            log.ends_with(&format!("{columns}{UNCOUNTED}\tmax-age\n")),
+            "{log}"
+        );
         // The watermarks of the events and the comments did not move either.
         fixture.server.data().broken.clear();
         fixture.refresh()?;
@@ -2167,6 +2538,7 @@ fn of_several_failed_lists_the_first_one_is_reported() -> TestResult {
         "/issues?",
         "/issues/comments?",
         "/milestones?",
+        "/labels?",
     ]
     .into_iter()
     .enumerate()
@@ -2202,11 +2574,11 @@ fn a_full_resync_removes_an_issue_the_server_no_longer_returns() -> TestResult {
 }
 
 #[test]
-fn a_full_resync_runs_once_a_day() -> TestResult {
+fn a_full_resync_runs_every_7_days() -> TestResult {
     let fixture = Fixture::synced()?;
     fixture.server.data().issues.remove(&2);
 
-    fixture.environment.wait(23 * 60 * 60);
+    fixture.environment.wait((7 * 24 - 1) * 60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
     fixture.environment.wait(60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
@@ -2276,13 +2648,14 @@ fn the_cost_of_each_run_is_appended_to_the_log_of_the_day() -> TestResult {
     fixture.refresh()?;
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    // Full: the events, the comments and the milestones, three pages of issues,
-    // three further pages of labels and one page of pull requests.
+    // Full: the events, the comments, the milestones and the labels, three pages
+    // of issues, three further pages of their labels and one page of pull
+    // requests.
     assert_eq!(
         log,
         format!(
-            "2026-12-20T00:00:31Z\tgithub.com/o/r\t3\t7\t0\tevents:1,comments:1,milestones:1{UNCOUNTED}\n\
-             2026-12-20T00:01:02Z\tgithub.com/o/r\t4\t0\t2\tissues:1,comments:1{UNCOUNTED}\n"
+            "2026-12-20T00:00:31Z\tgithub.com/o/r\t4\t7\t0\tevents:1,comments:1,milestones:1,labels:1{UNCOUNTED}\tfull:first-sync\n\
+             2026-12-20T00:01:02Z\tgithub.com/o/r\t5\t0\t3\tissues:1,comments:1{UNCOUNTED}\tmax-age\n"
         )
     );
     Ok(())
@@ -2341,7 +2714,7 @@ fn the_log_names_the_charged_requests_of_an_incremental_refresh() -> TestResult 
     // Two issues, two new events and two comments, one on each page.
     assert_eq!(
         charged(&fixture, refresh.cost)?,
-        "issues:3,events:3,comments:2,milestones:1,blockers:1"
+        "issues:3,events:3,comments:2,milestones:1,labels:1,blockers:1"
     );
     Ok(())
 }
@@ -2359,7 +2732,7 @@ fn the_log_names_the_charged_requests_of_a_full_resync() -> TestResult {
     // with GraphQL.
     assert_eq!(
         charged(&fixture, refresh.cost)?,
-        "events:1,comments:2,milestones:1,blockers:1"
+        "events:1,comments:2,milestones:1,labels:1,blockers:1"
     );
     Ok(())
 }
@@ -2375,8 +2748,11 @@ fn a_request_without_an_answer_counts_as_charged() -> TestResult {
     assert!(fixture.refresh().is_err());
 
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
-    let columns = "\tgithub.com/o/r\t4\t0\t0\tissues:1,events:1,comments:1,milestones:1";
-    assert!(log.ends_with(&format!("{columns}{UNCOUNTED}\n")), "{log}");
+    let columns = "\tgithub.com/o/r\t5\t0\t0\tissues:1,events:1,comments:1,milestones:1,labels:1";
+    assert!(
+        log.ends_with(&format!("{columns}{UNCOUNTED}\tmax-age\n")),
+        "{log}"
+    );
     Ok(())
 }
 
@@ -2924,7 +3300,7 @@ fn a_young_copy_with_marked_numbers_reads_those_alone() -> TestResult {
     );
     assert_eq!(refresh.cost.rest_calls, 0);
     let line = format!(
-        "\tgithub.com/o/r\t0\t{}\t0\t-{UNCOUNTED}\n",
+        "\tgithub.com/o/r\t0\t{}\t0\t-{UNCOUNTED}\tmarked\n",
         refresh.cost.graphql_points
     );
     let log = refresh_log(&fixture)?;
@@ -3076,7 +3452,7 @@ fn a_refused_marked_read_keeps_the_mark_starts_the_wait_and_is_logged() -> TestR
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
     let log = refresh_log(&fixture)?;
     assert_eq!(log.lines().count(), lines + 1, "{log}");
-    let line = format!("\tgithub.com/o/r\t0\t0\t0\t-{UNCOUNTED}\n");
+    let line = format!("\tgithub.com/o/r\t0\t0\t0\t-{UNCOUNTED}\tmarked\n");
     assert!(log.ends_with(&line), "{log}");
     fixture.server.take_requests();
     assert!(young_refresh(&fixture).is_err());
@@ -3227,8 +3603,8 @@ fn two_refreshes_of_an_old_copy_send_one_set_of_conditional_requests() -> TestRe
     assert_eq!(count(refreshes, Outcome::Skipped), 1, "{refreshes:?}");
     assert_eq!(
         methods(&fixture.server.take_requests()),
-        [("GET", 304); 4],
-        "the events, the issues, the comments and the milestones"
+        [("GET", 304); 5],
+        "the events, the issues, the comments, the milestones and the labels"
     );
     Ok(())
 }
@@ -3614,6 +3990,7 @@ fn a_listed_pull_request_is_stored_with_its_closing_issues_and_later_as_merged()
             ("GET", 200),
             ("GET", 304),
             ("GET", 304),
+            ("GET", 304),
             ("POST", 200),
             ("POST", 200)
         ]
@@ -3720,7 +4097,7 @@ fn a_full_resync_reads_all_pull_requests_and_removes_one_github_no_longer_has() 
     );
 
     fixture.server.data().pull_requests.remove(&4);
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
     assert_eq!(pull_requests(&fixture)?, [(5, PullRequestState::Closed)]);
@@ -3974,7 +4351,7 @@ fn the_changed_issues_and_pull_requests_are_read_at_the_same_time() -> TestResul
     let refresh = fixture.refresh()?;
 
     assert_eq!(refresh.outcome, Outcome::Incremental);
-    assert_eq!(refresh.cost.rest_calls, 4);
+    assert_eq!(refresh.cost.rest_calls, 5);
     // Each of the two has a further page of labels.
     assert_eq!(refresh.cost.graphql_points, 4);
     assert_eq!(queries(&fixture.server.take_requests()), 4);
@@ -4077,8 +4454,8 @@ fn the_blockers_in_other_repositories_are_read_four_at_once() -> TestResult {
     let refresh = fixture.refresh()?;
 
     assert_eq!(meeting.most(), 4);
-    // The four lists and each blocker once.
-    assert_eq!(refresh.cost.rest_calls, 14);
+    // The five lists and each blocker once.
+    assert_eq!(refresh.cost.rest_calls, 15);
     assert_eq!(blocker_requests(&fixture.server.take_requests()), 10);
     let answer = fixture.mirror()?.blocked()?;
     let blocked = answer.result.first().ok_or("nothing is blocked")?;
@@ -4118,11 +4495,11 @@ fn after_a_failed_blocker_read_no_further_one_starts_and_the_first_is_reported()
     assert_eq!(fixture.mirror()?.issue(1)?, before);
     let requests = fixture.server.take_requests();
     assert_eq!(blocker_requests(&requests), 4);
-    // Four lists and four blockers, and the two queries of the issue.
+    // Five lists and four blockers, and the two queries of the issue.
     let log = fs::read_to_string(fixture.root.0.join("refresh/2026-12-20.tsv"))?;
     assert!(
         log.ends_with(&format!(
-            "\tgithub.com/o/r\t8\t2\t2\tissues:1,events:1,blockers:4{UNCOUNTED}\n"
+            "\tgithub.com/o/r\t9\t2\t3\tissues:1,events:1,blockers:4{UNCOUNTED}\tmax-age\n"
         )),
         "{log}"
     );
@@ -4188,9 +4565,10 @@ fn a_full_resync_reads_its_three_lists_at_the_same_time() -> TestResult {
     assert_eq!(refresh.outcome, Outcome::Full);
     // No list has two pages under way.
     assert_eq!(meeting.most(), 3);
-    // The events, two pages of comments and the milestones; three pages of
-    // issues, their three further pages of labels and the pull requests.
-    assert_eq!(refresh.cost.rest_calls, 4);
+    // The events, two pages of comments, the milestones and the labels; three
+    // pages of issues, their three further pages of labels and the pull
+    // requests.
+    assert_eq!(refresh.cost.rest_calls, 5);
     assert_eq!(refresh.cost.graphql_points, 7);
     assert_changed_but_comments(&fixture)?;
     assert_eq!(bodies(&fixture, 1)?, ["comment 4"]);
@@ -5199,13 +5577,14 @@ fn the_latest_time_of_parallel_refusals_is_kept() -> TestResult {
     let answered = clock(&fixture.environment);
     {
         let mut data = fixture.server.data();
-        // All four are asked for before the first is answered.
+        // All of them are asked for before the first is answered.
         data.pace = Some(Pace::new(Order::Together));
         data.refusals = [
             ("/issues/events", "retry-after: 100\r\n"),
             ("/issues?", "retry-after: 300\r\n"),
             ("/issues/comments", "retry-after: 200\r\n"),
             ("/milestones", "retry-after: 50\r\n"),
+            ("/labels", "retry-after: 40\r\n"),
         ]
         .into_iter()
         .map(|(path, headers)| Refused::new(path, 429, headers, "too many"))
@@ -5232,6 +5611,8 @@ fn a_refused_refresh_sends_no_further_page() -> TestResult {
         for number in 1..=3 {
             update_issue(&mut data, number, "2026-12-10T00:00:01Z");
         }
+        // The first page is asked for before the refusal, and answered after it.
+        data.pace = Some(Pace::new(Order::Together));
         data.slow = Some(("issues", Duration::from_millis(500)));
         data.refusals = vec![Refused::new("/issues/comments", 429, "", "too many")];
     }
@@ -5282,8 +5663,8 @@ fn a_refresh_that_waited_for_a_refused_one_sends_nothing() -> TestResult {
 
     assert!(first.join().map_err(|_| "the first refresh panicked")?);
     assert!(second.is_err(), "{second:?}");
-    // The four lists of the first one alone.
-    assert_eq!(fixture.server.take_requests().len(), 4);
+    // The five lists of the first one alone.
+    assert_eq!(fixture.server.take_requests().len(), 5);
     Ok(())
 }
 
@@ -5572,7 +5953,8 @@ fn asks_the_quota(requests: &[Request]) -> usize {
 }
 
 /// A synced copy whose full resync is `hours` old at the next refresh, with
-/// issue 2 gone on GitHub, which only a full resync notices.
+/// issue 2 gone on GitHub, which answers `404` for it: only a full resync removes
+/// it then.
 fn aged_resync(hours: u64) -> Result<Fixture, Box<dyn Error + Send + Sync>> {
     let fixture = Fixture::synced()?;
     let last = fixture
@@ -5592,16 +5974,18 @@ fn aged_resync(hours: u64) -> Result<Fixture, Box<dyn Error + Send + Sync>> {
 fn a_due_full_resync_waits_while_a_quota_is_below_a_fifth() -> TestResult {
     for (core, graphql) in [(999, 5000), (5000, 999), (0, 0)] {
         let case = format!("core {core}, graphql {graphql}");
-        let fixture = aged_resync(24)?;
+        let fixture = aged_resync(7 * 24)?;
         fixture.server.data().rate_limit = Some(quota(core, graphql));
         let before = fixture.mirror()?.sync_state()?.last_full_resync;
 
         let refresh = fixture.refresh()?;
 
         assert_eq!(refresh.outcome, Outcome::Incremental, "{case}");
-        // The four lists; the question for the quota is free.
-        assert_eq!(refresh.cost.rest_calls, 4, "{case}");
+        // The five lists and the confirmation of issue 2, which the check that
+        // is due too does not find; the question for the quota is free.
+        assert_eq!(refresh.cost.rest_calls, 6, "{case}");
         assert_eq!(asks_the_quota(&fixture.server.take_requests()), 1, "{case}");
+        assert_eq!(last_trigger(&fixture)?, "max-age", "{case}");
         let mirror = fixture.mirror()?;
         assert!(mirror.issue(2)?.is_some(), "{case}");
         assert_eq!(mirror.sync_state()?.last_full_resync, before, "{case}");
@@ -5615,9 +5999,9 @@ fn a_due_full_resync_waits_while_a_quota_is_below_a_fifth() -> TestResult {
 }
 
 #[test]
-fn a_full_resync_more_than_72_hours_old_runs_whatever_is_left() -> TestResult {
+fn a_full_resync_more_than_9_days_old_runs_whatever_is_left() -> TestResult {
     for (seconds_more, expected) in [(0, Outcome::Incremental), (1, Outcome::Full)] {
-        let fixture = aged_resync(72)?;
+        let fixture = aged_resync(9 * 24)?;
         fixture.environment.wait(seconds_more);
         fixture.server.data().rate_limit = Some(quota(0, 0));
 
@@ -5635,7 +6019,7 @@ fn an_answer_without_the_quota_does_not_hold_the_full_resync_back() -> TestResul
         Some(json!("no quota")),
     ] {
         let case = format!("{answer:?}");
-        let fixture = aged_resync(24)?;
+        let fixture = aged_resync(7 * 24)?;
         fixture.server.data().rate_limit = answer;
 
         let refresh = fixture.refresh()?;
@@ -5648,7 +6032,7 @@ fn an_answer_without_the_quota_does_not_hold_the_full_resync_back() -> TestResul
 
 #[test]
 fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> TestResult {
-    let fixture = aged_resync(24)?;
+    let fixture = aged_resync(7 * 24)?;
     fixture.server.data().refusals = vec![Refused::new("/rate_limit", 429, "", "too many")];
 
     assert!(fixture.refresh().is_err());
@@ -5656,8 +6040,8 @@ fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> Tes
     assert_eq!(fixture.server.take_requests().len(), 1);
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
     let (at, reason) = last_failure(&fixture)?;
-    // 24 hours and 31 s after the start of the first day.
-    assert_eq!(at.as_deref(), Some("2026-12-21T00:00:31Z"));
+    // 7 days and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-27T00:00:31Z"));
     let reason = reason.ok_or("no reason")?;
     assert!(reason.contains("429 too many"), "{reason}");
     Ok(())
@@ -5665,7 +6049,7 @@ fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> Tes
 
 #[test]
 fn a_due_full_resync_that_cannot_ask_for_the_quota_is_recorded() -> TestResult {
-    let mut fixture = aged_resync(25)?;
+    let mut fixture = aged_resync(7 * 24 + 1)?;
     // Nothing listens there once the listener is dropped.
     let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     fixture
@@ -5676,8 +6060,8 @@ fn a_due_full_resync_that_cannot_ask_for_the_quota_is_recorded() -> TestResult {
     assert!(fixture.refresh().is_err());
 
     let (at, reason) = last_failure(&fixture)?;
-    // 25 hours and 31 s after the start of the first day.
-    assert_eq!(at.as_deref(), Some("2026-12-21T01:00:31Z"));
+    // 7 days, an hour and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-27T01:00:31Z"));
     let reason = reason.ok_or("no reason")?;
     assert!(reason.contains("/rate_limit"), "{reason}");
     Ok(())
@@ -5701,7 +6085,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
     // `--full`, a whole-repository mark and a migration, which all leave the
     // age aside.
     for case in ["--full", "mark", "migration"] {
-        let fixture = aged_resync(24)?;
+        let fixture = aged_resync(7 * 24)?;
         low(&fixture);
         fixture.environment.wait(31);
         let mut mirror = fixture.mirror()?;
@@ -5721,7 +6105,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
     }
 
     // The events no longer reach the last one seen.
-    let fixture = aged_resync(24)?;
+    let fixture = aged_resync(7 * 24)?;
     low(&fixture);
     {
         let mut data = fixture.server.data();
@@ -5735,7 +6119,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
 
 #[test]
 fn a_refresh_without_a_due_full_resync_does_not_ask_for_the_quota() -> TestResult {
-    let fixture = aged_resync(23)?;
+    let fixture = aged_resync(7 * 24 - 1)?;
 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
 
@@ -6243,5 +6627,382 @@ fn a_stored_pull_request_github_no_longer_has_leaves_the_copy() -> TestResult {
     assert!(fixture.mirror()?.stale()?.is_empty());
     let requests = fixture.server.take_requests();
     assert_eq!(confirmations(&requests, 4), 1);
+    Ok(())
+}
+
+/// How many queries listed the numbers of all issues and pull requests.
+fn listings(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.body.contains(LISTING_QUERY))
+        .count()
+}
+
+/// The seconds of `hours`, less the 31 that [`Fixture::refresh`] waits.
+fn until_refresh_after(hours: u64) -> u64 {
+    hours * 60 * 60 - 31
+}
+
+#[test]
+fn an_issue_that_was_deleted_or_transferred_is_gone_after_the_next_check() -> TestResult {
+    for status in [410, 301] {
+        let fixture = linked_issue()?;
+        remove_issue_2(&mut fixture.server.data(), status);
+        fixture.refresh()?;
+        assert!(fixture.mirror()?.issue(2)?.is_some(), "no check is due");
+        assert_eq!(listings(&fixture.server.take_requests()), 0);
+        fixture.environment.wait(until_refresh_after(24));
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+        assert_issue_2_is_gone(&fixture)?;
+        assert!(fixture.mirror()?.issue(1)?.is_some());
+        let requests = fixture.server.take_requests();
+        assert_eq!(listings(&requests), 1, "{status}");
+        assert_eq!(confirmations(&requests, 2), 1, "{status}");
+        // By REST only the five lists of every refresh and the confirmation.
+        let gets = requests.iter().filter(|request| request.method == "GET");
+        assert_eq!(gets.count(), 6, "{status}");
+    }
+    Ok(())
+}
+
+/// How many requests asked for the comments of issue `number` alone.
+fn comment_reads(requests: &[Request], number: u64) -> usize {
+    requests
+        .iter()
+        .filter(|request| commented_issue(&request.path) == Some(number))
+        .count()
+}
+
+/// The issues found by the words `text`.
+fn found(fixture: &Fixture, text: &str) -> Result<Vec<u64>, Box<dyn Error + Send + Sync>> {
+    let found = fixture.mirror()?.search(text, &SearchFilter::default())?;
+    Ok(found.result.iter().map(|issue| issue.number).collect())
+}
+
+/// A copy with the comments 20 to 22 of issue 2 and 30 of issue 3, all issues
+/// open: a search finds only those.
+fn commented() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        for issue in data.issues.values_mut() {
+            issue.open = true;
+        }
+        data.comments.extend([
+            (20, fake_comment(2, 20)),
+            (21, fake_comment(2, 21)),
+            (22, fake_comment(2, 22)),
+            (30, fake_comment(3, 30)),
+        ]);
+    }
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+#[test]
+fn a_deleted_comment_is_gone_after_the_next_check_also_from_the_search() -> TestResult {
+    let fixture = commented()?;
+    assert_eq!(found(&fixture, "\"comment 21\"")?, [2]);
+    fixture.server.data().comments.remove(&21);
+    fixture.refresh()?;
+    assert_eq!(bodies(&fixture, 2)?.len(), 3, "no check is due");
+    fixture.server.take_requests();
+    fixture.environment.wait(until_refresh_after(24));
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(bodies(&fixture, 2)?, ["comment 20", "comment 22"]);
+    assert_eq!(found(&fixture, "\"comment 21\"")?, [0; 0]);
+    assert_eq!(found(&fixture, "\"comment 22\"")?, [2]);
+    assert_eq!(refresh.cost.graphql_points, 1);
+    let requests = fixture.server.take_requests();
+    assert_eq!(comment_reads(&requests, 2), 1);
+    // The number of comments of issue 3 is unchanged.
+    assert_eq!(comment_reads(&requests, 3), 0);
+    assert_eq!(bodies(&fixture, 3)?, ["comment 30"]);
+    Ok(())
+}
+
+#[test]
+fn the_only_comment_of_an_issue_is_gone_after_the_next_check() -> TestResult {
+    let fixture = commented()?;
+    assert_eq!(found(&fixture, "\"comment 30\"")?, [3]);
+    fixture.server.data().comments.remove(&30);
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(bodies(&fixture, 3)?.len(), 0);
+    assert_eq!(found(&fixture, "\"comment 30\"")?, [0; 0]);
+    assert!(fixture.mirror()?.issue(3)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_check_with_the_same_numbers_of_comments_reads_none_again() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        // The comments of a pull request are not in the copy and not compared.
+        let pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+        data.pull_requests.insert(4, pull_request);
+        let of_pull_request = FakeComment {
+            pull_request: true,
+            ..fake_comment(4, 40)
+        };
+        data.comments.insert(40, of_pull_request);
+        // A new comment comes with the list of the changed ones.
+        let new = FakeComment {
+            updated_at: "2026-12-10T00:00:02Z".to_owned(),
+            ..fake_comment(3, 31)
+        };
+        data.comments.insert(31, new);
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(bodies(&fixture, 3)?, ["comment 30", "comment 31"]);
+    let requests = fixture.server.take_requests();
+    assert_eq!(listings(&requests), 1);
+    for number in 1..=4 {
+        assert_eq!(comment_reads(&requests, number), 0, "{number}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deleted_comment_is_found_although_a_new_one_makes_up_the_number() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments.remove(&21);
+        let new = FakeComment {
+            updated_at: "2026-12-10T00:00:02Z".to_owned(),
+            ..fake_comment(2, 23)
+        };
+        data.comments.insert(23, new);
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(
+        bodies(&fixture, 2)?,
+        ["comment 20", "comment 22", "comment 23"]
+    );
+    Ok(())
+}
+
+#[test]
+fn every_page_of_the_comments_of_an_issue_is_read() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments.remove(&20);
+        data.comments_per_page = 1;
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(bodies(&fixture, 2)?, ["comment 21", "comment 22"]);
+    assert_eq!(comment_reads(&fixture.server.take_requests(), 2), 2);
+    Ok(())
+}
+
+#[test]
+fn a_failed_read_of_the_comments_removes_none_and_the_check_stays_due() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments.remove(&21);
+        data.refusals = vec![Refused::new("/issues/2/comments", 500, "", "down")];
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(bodies(&fixture, 2)?.len(), 3);
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    assert_eq!(bodies(&fixture, 2)?, ["comment 20", "comment 22"]);
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_github_no_longer_has_is_gone_after_the_next_check() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests.remove(&4);
+        data.gone.insert(4, 410);
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(pull_requests(&fixture)?, []);
+    assert!(fixture.mirror()?.issue(2)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_number_that_is_only_missing_from_the_list_is_kept() -> TestResult {
+    let fixture = linked_issue()?;
+    fixture.server.data().unlisted = BTreeSet::from([2, 4]);
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(fixture.mirror()?.comments(2)?.len(), 1);
+    assert!(fixture.mirror()?.issue(2)?.is_some());
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    let requests = fixture.server.take_requests();
+    assert_eq!(confirmations(&requests, 2), 1);
+    assert_eq!(confirmations(&requests, 4), 1);
+    Ok(())
+}
+
+#[test]
+fn a_check_reads_every_page_and_a_list_that_ended_is_not_asked_again() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        // Issues 1 to 3 and pull request 4.
+        data.listing_page = 1;
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    let asked: Vec<bool> = requests
+        .iter()
+        .filter(|request| request.body.contains(LISTING_QUERY))
+        .map(|request| request.body.contains("pullRequests("))
+        .collect();
+    assert_eq!(asked, [true, false, false]);
+    assert_eq!(refresh.cost.graphql_points, 3);
+    for number in 1..=4 {
+        assert_eq!(confirmations(&requests, number), 0, "{number}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_check_that_finds_nothing_runs_again_after_24_hours_only() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(until_refresh_after(24));
+    for (hours, expected) in [(0, 1), (0, 0), (23, 0), (1, 1), (0, 0)] {
+        fixture.environment.wait(hours * 60 * 60);
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+        let requests = fixture.server.take_requests();
+        assert_eq!(listings(&requests), expected, "{hours}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_counts_as_a_check() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(until_refresh_after(24));
+    full_refresh(&fixture)?;
+    assert_eq!(listings(&fixture.server.take_requests()), 0);
+
+    fixture.refresh()?;
+
+    assert_eq!(listings(&fixture.server.take_requests()), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_or_partial_listing_removes_nothing_and_the_check_stays_due() -> TestResult {
+    let refused = |status| Refused::new(LISTING_QUERY, status, "", "down");
+    let changes: [(&str, Change); 7] = [
+        ("an error beside the data", |answer| {
+            answer["errors"] = json!([{ "type": "INTERNAL", "message": "timeout" }]);
+        }),
+        ("a node without a number", |answer| {
+            answer["data"]["repository"]["issues"]["nodes"][0] = Value::Null;
+        }),
+        ("an issue without its number of comments", |answer| {
+            answer["data"]["repository"]["issues"]["nodes"][0]["comments"] = Value::Null;
+        }),
+        ("no list of pull requests", |answer| {
+            answer["data"]["repository"]["pullRequests"] = Value::Null;
+        }),
+        ("no nodes", |answer| {
+            answer["data"]["repository"]["issues"]["nodes"] = Value::Null;
+        }),
+        ("a further page without a cursor", |answer| {
+            answer["data"]["repository"]["issues"]["pageInfo"] = json!({ "hasNextPage": true });
+        }),
+        ("no word on a further page", |answer| {
+            answer["data"]["repository"]["issues"]["pageInfo"] = Value::Null;
+        }),
+    ];
+    let failures = [("500", Some(refused(500)), None)]
+        .into_iter()
+        .chain(changes.map(|(case, change)| (case, None, Some(change))));
+    for (case, refusal, change) in failures {
+        let fixture = linked_issue()?;
+        remove_issue_2(&mut fixture.server.data(), 410);
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refusal.into_iter().collect();
+            data.listing_change = change;
+        }
+        fixture.environment.wait(until_refresh_after(24));
+
+        assert!(fixture.refresh().is_err(), "{case}");
+
+        assert!(fixture.mirror()?.issue(2)?.is_some(), "{case}");
+        let requests = fixture.server.take_requests();
+        assert_eq!(confirmations(&requests, 2), 0, "{case}");
+
+        {
+            let mut data = fixture.server.data();
+            data.refusals.clear();
+            data.listing_change = None;
+        }
+        forced(&fixture, &fixture.environment, "r")?;
+        assert_issue_2_is_gone(&fixture)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_young_copy_with_marked_numbers_leaves_a_due_check_to_the_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(until_refresh_after(24) - 10);
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    // The copy is 11 s old and the last full resync 24 hours and more.
+    fixture.environment.wait(11);
+    fixture.mirror()?.mark_stale(&[2])?;
+    let last_check = fixture.root.0.join("github.com/o/r/last-check");
+    // As if the refresh before had not checked.
+    fs::remove_file(&last_check)?;
+
+    young_refresh(&fixture)?;
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(asked(&requests, 2), (true, false));
+    assert_eq!(listings(&requests), 0);
+    assert!(requests.iter().all(|request| list(&request.path).is_none()));
+    assert!(!last_check.exists());
+
+    fixture.refresh()?;
+
+    assert_eq!(listings(&fixture.server.take_requests()), 1);
+    assert_eq!(fs::read_to_string(&last_check)?.len(), 20);
     Ok(())
 }

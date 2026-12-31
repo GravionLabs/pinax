@@ -123,7 +123,7 @@ Beside the names in `author`, `milestone`, `labels` and `assignees`, an `Issue` 
 | `label_details` | `Vec<Label>` | Per label `id`, `name`, `color` (six hexadecimal digits without `#`) and `description`, by name. |
 | `assignee_details` | `Vec<Actor>` | Per assignee as for the author, by login. |
 
-They are `None` or empty until a refresh reads them; a store of an older pinax reads them with its next refresh, a full resync. A recolored or redescribed label does not change its issues on GitHub, so the copy shows it after the next full resync; a changed milestone shows after the next refresh.
+They are `None` or empty until a refresh reads them; a store of an older pinax reads them with its next refresh, a full resync. A recolored or redescribed label does not change its issues on GitHub, but the copy shows it after the next refresh that [reads the lists](/refresh#what-a-refresh-reads), as it does a changed milestone.
 
 ## List the issues
 
@@ -207,6 +207,8 @@ The store keeps the index in step with every write and fills it when a store of 
 ## Refresh options
 
 `RefreshOptions` holds the `account`, `full`, `force` (ask GitHub although the copy is young) and `min_age` (default 30 seconds).
+
+A refresh is a [full resync](/refresh#full-resync) `pinax::sync::FULL_RESYNC_AFTER` (7 days) after the last one; while the quota is low it waits until `pinax::sync::FULL_RESYNC_LATEST` (9 days) after the last one at most. In between, a refresh [checks once a day](/refresh#the-daily-check) for deleted and transferred issues and pull requests, and for deleted comments.
 
 `Mirror::refresh_by_age_in(environment, account, max_age)` refreshes as the queries of the command line do: when the copy is older than `max_age` seconds, else than `max-age` of the [configuration file](/configuration) (`pinax::sync::configured_max_age`), else than `pinax::sync::DEFAULT_MAX_AGE` (30). The `gh` wrapper uses it too. When it fails, `pinax::sync::Error::is_outage` tells whether GitHub could not answer (no connection, a server error or a spent quota); the copy is unchanged and can still be asked.
 

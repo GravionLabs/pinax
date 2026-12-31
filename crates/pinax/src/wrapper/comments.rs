@@ -1,6 +1,6 @@
 //! `gh issue view <n> --comments` and `gh issue view <n> --json …,comments`
 //! read live from the REST API through the `ETag` cache. The copy keeps a
-//! deleted comment until the next full resync and lacks values `gh` prints.
+//! deleted comment until the next daily check and lacks values `gh` prints.
 //! GitHub confirms every answer, and unchanged comments cost no quota. Further
 //! fields come from the mirror, which may confirm them with one more read.
 //!
@@ -66,7 +66,7 @@ pub(super) fn answer(
     } else {
         let repository = (host.as_str(), owner.as_str(), repo.as_str());
         match mirror::issue_members(gh, environment, repository, number, &further) {
-            Ok(found) => found,
+            Ok((members, confirmed, _)) => (members, confirmed),
             Err(reason) => {
                 if matches!(reason, Reason::Changed | Reason::Read) {
                     *unconfirmed = Some(reason);

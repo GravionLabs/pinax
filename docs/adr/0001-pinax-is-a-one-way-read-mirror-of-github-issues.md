@@ -1,8 +1,8 @@
 # ADR 0001: pinax is a one-way read mirror of GitHub issues
 
-- Status: Accepted
+- Status: Accepted; amended 2026-12-31 (implemented): see [Amendment: daily check and weekly full resync](#amendment-2026-12-31-daily-check-and-weekly-full-resync)
 - Date: 2026-12-20
-- Issues: #3
+- Issues: #3, #270
 
 ## Context
 
@@ -52,11 +52,44 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
 - Reads are cheap and can be up to 30 s old. A caller that cannot accept that reads live.
 - There is nothing to install, keep running or expose to the network.
 - A change that only shows in events must be picked up from `issues/events`: the `since=` list alone misses sub-issue and blocked-by changes.
-- Renaming a label or a milestone shows in neither request, so the copy can hold the old name until the next full resync (see Open points).
+- Renaming a label or a milestone shows in neither request, so a refresh also reads the lists of both (see Open points).
 - Deletions and transfers of comments stay visible in the copy until the next full resync, and so do those of issues whose number no refresh asks for. A number a refresh asks for, that the copy holds and GraphQL does not know, is confirmed with `GET /repos/{owner}/{repo}/issues/{number}`; `410` and `301` remove it (#243).
 - The store holds the comment text of private repositories; its files are readable by their owner only.
 - Several processes share one store, so the store must handle concurrent access.
 - GitHub Enterprise Server may work, but nothing promises it in v1.
+
+## Amendment 2026-12-31: daily check and weekly full resync
+
+- Status: decided on 2026-12-31 by the owner (option C of #270); **implemented** by #324, and by #325 for deleted comments. Where the text above names a full resync once a day or a wait of 72 hours (#180), this amendment holds.
+- Scope: this amends the full resync in "Change detection by pull" and "Refresh on demand only", and the Consequences that name the daily full resync. It does not change the rest of the decision.
+
+### Decision
+
+A refresh runs two kinds of read:
+
+1. **Daily check (every 24 hours):** a cheap pass that lists the numbers, `updatedAt` and comment counts of all issues and pull requests of the repository, and removes from the copy what GitHub no longer lists. It catches:
+   - deleted issues and pull requests;
+   - transferred issues and pull requests;
+   - deleted comments, by a comment count that differs from the stored one; the comments of that issue are read again.
+2. **Full read (every 7 days):** the full resync as it is today, which reads all issues, pull requests and comments. It is the repair for what the daily check and the change reads cannot see. It waits for:
+   - missed events;
+   - the Project Status after the Project scope was added (see [ADR 0002](0002-mirror-the-project-status.md));
+   - renamed users;
+   - repository data.
+
+A due full read waits while less than 20 % of the quota is left, for 9 days after the last one at most (replacing the 72 hours of #180).
+
+### Cost measured
+
+One GraphQL point reads 100 issues and 100 pull requests, comment counts included. The daily check uses this read.
+
+### Intervals
+
+- Daily check: every 24 hours.
+- Full read: every 7 days.
+- Waiting for quota: no longer than 9 days after the last full read.
+
+A deleted or transferred item stays in the copy for at most 24 hours, unless GitHub answers `404` for it: that one is kept until the next full read. A deleted comment stays for at most 24 hours. A missed event or a renamed user stays until the next full read, at most 7 days (9 days while the quota is low).
 
 ## Alternatives
 
@@ -167,7 +200,7 @@ gh project delete $PROJECT --owner GravionLabs
 
 Found while writing; each has a recommendation and is not yet decided unless it says that it is decided or implemented.
 
-1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them. **Implemented:** every refresh reads the milestones (`read_milestones` in `crates/pinax/src/sync/mod.rs`); a renamed label is picked up by the daily full resync.
+1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them. **Implemented:** every refresh that asks for the lists reads the milestones (`read_milestones` in `crates/pinax/src/sync/mod.rs`) and the labels (`read_labels`, #322), each page with its ETag. A renamed, recolored or redescribed label is matched by its id and changed in the stored issues and pull requests; there is no table of the labels.
 2. **`issues/events` has no `since=`.** Recommendation: read pages newest first down to the last event id seen; if it is not within a fixed number of pages, run a full resync. **Implemented:** `read_events` in `crates/pinax/src/sync/mod.rs`, with the bound `EVENT_PAGES`.
 3. **An ETag belongs to one URL, and `since=` is part of it.** Recommendation: move the watermark only when a response holds changes, to the newest `updated_at` received. **Implemented:** `read_changed` in `crates/pinax/src/sync/mod.rs`; [Refresh and freshness](https://gravionlabs.github.io/pinax/refresh) has the current rule.
 4. **A check fails (offline, rate limit).** Recommendation: a normal read answers from the copy and reports its age; a live read fails. **Decided by #108:** during an outage (GitHub cannot be reached, a server error or a spent quota) a query of the CLI and the MCP server answers from the copy by default, marked with `stale` in the JSON and a line on stderr. Any other failure stays an error, and so does a repository never refreshed.

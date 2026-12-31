@@ -21,11 +21,16 @@ Download the archive for your system from the [latest release](https://github.co
 
 | System | Archive |
 | --- | --- |
-| Linux (x86_64) | `pinax-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (arm64) | `pinax-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64), glibc 2.39 or newer | `pinax-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (arm64), glibc 2.39 or newer | `pinax-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64), any distribution | `pinax-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (arm64), any distribution | `pinax-aarch64-unknown-linux-musl.tar.gz` |
 | macOS (Apple silicon) | `pinax-aarch64-apple-darwin.tar.gz` |
 | macOS (Intel) | `pinax-x86_64-apple-darwin.tar.gz` |
 | Windows (x86_64) | `pinax-x86_64-pc-windows-msvc.zip` |
+| Windows (arm64) | `pinax-aarch64-pc-windows-msvc.zip` |
+
+On Linux, `ldd --version` prints the version of the glibc. With glibc 2.39 or newer (for example Ubuntu 24.04), either archive runs. Take the `musl` one for an older glibc (for example Ubuntu 22.04, Debian 12 or RHEL 9) and for a system without glibc (for example Alpine): it is statically linked. It still reads the [certificates](/configuration#certificates) of the system, so a minimal container needs its CA bundle.
 
 Each archive has a `.sha256` file to check the download.
 
@@ -37,7 +42,7 @@ With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downl
 cargo binstall --git https://github.com/GravionLabs/pinax pinax-cli
 ```
 
-Keep `--git`: pinax is not published on crates.io. The systems are those of the table above.
+Keep `--git`: pinax is not published on crates.io. The systems are those of the table above. On a Linux with a glibc older than 2.39, add `--targets x86_64-unknown-linux-musl` or `--targets aarch64-unknown-linux-musl`, so that it does not take the `gnu` archive.
 
 ## From source
 

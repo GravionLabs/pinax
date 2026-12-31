@@ -1697,6 +1697,31 @@ mod issue_view {
         }
     }
 
+    /// The call log names no repository: the query log does, however the call
+    /// named it.
+    #[test]
+    fn an_answer_from_the_mirror_is_reported_under_its_repository() -> Outcome {
+        let mirrored = Mirrored::new()?;
+        let view = ["issue", "view", "7", "--json", "title"];
+        for (args, variables) in [
+            (&["-R", "o/r"][..], &[][..]),
+            (&["--repo=O/R"], &[]),
+            (&[], &[("GH_REPO", "o/r")]),
+        ] {
+            let output = mirrored.gh(&[&view[..], args].concat(), variables)?;
+            assert_eq!(output.status.code(), Some(0), "{:?}", printed(&output));
+            assert_eq!(mirrored.tail(), ["mirror"], "{args:?} {variables:?}");
+        }
+
+        let report = mirrored.report()?;
+        let repositories = report["repositories"].as_array().ok_or("no repositories")?;
+        assert_eq!(repositories.len(), 1, "{repositories:?}");
+        assert_eq!(repositories[0]["repo"], "github.com/o/r");
+        assert_eq!(repositories[0]["refreshes"], 1);
+        assert_eq!(repositories[0]["answers"]["gh"], 3);
+        Ok(())
+    }
+
     #[test]
     fn a_read_of_a_store_that_was_never_refreshed_runs_gh() -> Outcome {
         let mirrored = Mirrored::new()?;
@@ -2824,7 +2849,7 @@ mod issue_view {
             .collect();
         assert_eq!(bodies, ["edited", "comment 12"]);
 
-        // No refresh but a full resync notices a deleted comment.
+        // A deleted comment marks nothing: the daily check finds it.
         mirrored.gh(&["api", "-X", "DELETE", route], &[])?;
         assert_eq!(marked(&mirror)?, None);
         Ok(())

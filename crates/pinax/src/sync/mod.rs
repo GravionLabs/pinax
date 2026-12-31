@@ -8,23 +8,31 @@
 //! A watermark stays while the answer of its list is one page, so that the next
 //! refresh asks the same URL and its `ETag` still applies. What the list names
 //! again is known by then. It moves with a second page and at a full resync.
-//! Once a day all issues and comments are read again, which also covers what
-//! these requests do not report (deletions, transfers and renamed labels).
-//! While less than a fifth of the quota is left, that daily read waits, for
-//! 72 hours after the last one at most, and the refresh is incremental.
+//! Every 7 days all issues and comments are read again, which also covers what
+//! these requests do not report. While less than a fifth of the quota is left,
+//! that full read waits, for 9 days after the last one at most, and the refresh
+//! is incremental.
+//!
+//! In between, an incremental refresh lists the numbers of all issues and pull
+//! requests once a day: one the store holds and GitHub no longer lists may be
+//! deleted or transferred. The comments of an issue are read again when GitHub
+//! counts more or fewer than the store holds: one may be deleted. The
+//! time of this check is a file beside the database (see `check`).
 //!
 //! A deleted or transferred issue leaves the copy earlier when a refresh asks
-//! for its number: what GraphQL does not know of the numbers the store holds is
-//! confirmed over REST, and the issues linked to a removed one are read again.
+//! for its number and GraphQL does not know it. Either way the number is
+//! confirmed over REST before it is removed, and the issues linked to a removed
+//! one are read again.
 //!
 //! A full resync reads the issues, the pull requests and the comments at the
-//! same time, after the events. The four lists of an incremental refresh are
+//! same time, after the events. The five lists of an incremental refresh are
 //! asked at the same time, then the changed issues and the changed pull
 //! requests. The blockers in other repositories are asked for up to
 //! `BLOCKER_READS` at once. All these threads end before the refresh does.
 //!
-//! The milestones are a short list, asked for in full by every refresh, with
-//! the `ETag` of each page.
+//! The milestones and the labels are short lists, asked for in full by every
+//! refresh of the lists, with the `ETag` of each page. A changed label is
+//! changed in the stored issues and pull requests: nothing else reports it.
 //!
 //! The pull requests these requests list are read too, with GraphQL queries of
 //! their own; their comments are not.
@@ -47,6 +55,7 @@
 //! further such failure doubles.
 
 mod account;
+mod check;
 mod failure;
 mod github;
 mod limit;
@@ -70,26 +79,31 @@ pub(crate) use limit::waiting;
 
 use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
-use crate::report::{Charged, Route};
+use crate::report::{Charged, Route, Trigger};
 use crate::store::{
-    self, BlockerState, Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequest,
-    PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
+    self, BlockerState, Comment, Issue, IssueRef, Label, MilestoneInfo, Mirror, ProjectScope,
+    PullRequest, PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
 /// How long a refresh that ran without the lock waits for another process to
 /// finish removing an unfilled store.
 const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
-const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
+/// A full resync is due this long after the last one.
+pub const FULL_RESYNC_AFTER: Duration = Duration::from_hours(7 * 24);
 /// A due full resync waits for quota no longer than this after the last one.
-const FULL_RESYNC_LATEST: Duration = Duration::from_hours(72);
+pub const FULL_RESYNC_LATEST: Duration = Duration::from_hours(9 * 24);
+/// A check for removed issues, pull requests and comments is due this long after
+/// the last one, or after the last full resync.
+const CHECK_AFTER: Duration = Duration::from_hours(24);
 /// The page of the events and of the changed issues. With 100 entries they are
 /// the slowest requests of a refresh, also when the answer is `304`.
 const CHANGE_PAGE: usize = 30;
 /// More new events than these pages hold, about 1,000, are caught up by a full
 /// resync.
 const EVENT_PAGES: usize = 1000_usize.div_ceil(CHANGE_PAGE);
-const MILESTONE_PAGE: usize = 100;
+/// The page of the milestones and of the labels.
+const SHORT_LIST_PAGE: usize = 100;
 /// The most blockers in other repositories asked for at once.
 const BLOCKER_READS: usize = 4;
 
@@ -506,11 +520,14 @@ impl Mirror {
             });
         }
         let alone = self.reads_marked_alone(options, &stale, now)?;
+        let check = !alone && self.needs_check(now)?;
         let mut client = Client::new(api, token.clone(), &owner, &repo, project_status);
+        let last_full = self.sync_state()?.last_full_resync;
+        let mut trigger = trigger_of(options, &stale, last_full.as_deref());
         let fetched = if alone {
             self.fetch_marked(&mut client, stale)
         } else {
-            self.fetch(&mut client, options.full, stale, now)
+            self.fetch(&mut client, options.full, check, stale, &mut trigger, now)
         };
         let fetched = self.complete(&mut client, fetched);
         // A record that cannot be written changes nothing else.
@@ -529,7 +546,7 @@ impl Mirror {
         let logged = if client.cost == Cost::default() && !(alone && client.sent) {
             Ok(())
         } else {
-            self.log_cost(client.cost, client.charged, kind, now)
+            self.log_cost(client.cost, client.charged, kind, trigger, now)
         };
         let applied = fetched.and_then(|(outcome, mut update)| {
             logged.map_err(Error::Log)?;
@@ -558,6 +575,11 @@ impl Mirror {
             }
         };
         failure::remove(self.path());
+        // A full resync has its time in the store. Without the record the next
+        // refresh checks again.
+        if check && outcome == Outcome::Incremental {
+            let _ = check::write(self.path(), now);
+        }
         record.remove_passed(environment.now());
         pause.end();
         // Without the lock, a first refresh that failed may be removing this
@@ -590,6 +612,7 @@ impl Mirror {
                 if update.replace_all {
                     let etags = &mut update.state.etags;
                     update.milestones = read_milestones(client, &BTreeMap::new(), 0, etags)?;
+                    update.labels = read_labels(client, &BTreeMap::new(), etags)?;
                 }
                 Ok((outcome, update))
             })
@@ -625,6 +648,18 @@ impl Mirror {
         Ok(due.then_some(stale))
     }
 
+    /// Whether a refresh of the lists at `now` looks for removed issues and
+    /// comments too.
+    fn needs_check(&self, now: SystemTime) -> Result<bool> {
+        let last_full = self.sync_state()?.last_full_resync;
+        let last_check = check::read(self.path());
+        Ok(is_check_due(
+            last_check.as_deref(),
+            last_full.as_deref(),
+            now,
+        ))
+    }
+
     /// Whether a refresh at `now` reads the marked numbers alone: the marks
     /// are all that makes it due, and they name numbers. A copy that is young
     /// got its lists short enough ago.
@@ -652,13 +687,15 @@ impl Mirror {
             issues,
             pull_requests,
             removed,
-        } = self.read_with_closed(client, &changed, &marks)?;
+        } = self.read_with_closed(client, &changed, &marks, &BTreeSet::new())?;
         let update = Update {
             issues,
             comments: Vec::new(),
             pull_requests,
+            recounted: BTreeSet::new(),
             removed,
             milestones: None,
+            labels: None,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
@@ -689,12 +726,14 @@ impl Mirror {
     /// marked pull request that is merged closes: the merge of one the store
     /// did not have marks its number alone, the issues it closed are known just
     /// now, and an event may not name them yet. Also finds what GitHub no
-    /// longer has of them, and reads the issues linked to that.
+    /// longer has of them and of the `unlisted` numbers, and reads the issues
+    /// linked to that.
     fn read_with_closed(
         &self,
         client: &mut Client<'_>,
         changed: &Changed,
         marks: &Stale,
+        unlisted: &BTreeSet<u64>,
     ) -> Result<Read> {
         let (mut issues, pull_requests) = read_listed(client, changed)?;
         let (_, _, repo) = self.names();
@@ -714,6 +753,7 @@ impl Mirror {
         let mut asked: BTreeSet<u64> = closed;
         asked.extend(&changed.issues);
         asked.extend(&changed.pull_requests);
+        asked.extend(unlisted);
         let read: BTreeSet<u64> = issues
             .iter()
             .map(|issue| issue.number)
@@ -731,9 +771,9 @@ impl Mirror {
         })
     }
 
-    /// Which of the `unread` numbers, which GraphQL did not know, the store
-    /// holds and GitHub no longer has. A number the store does not hold may be
-    /// a new one, and is not asked for.
+    /// Which of the `unread` numbers, which GraphQL did not know or not list,
+    /// the store holds and GitHub no longer has. A number the store does not hold
+    /// may be a new one, and is not asked for.
     fn find_removed<'a>(
         &self,
         client: &mut Client<'_>,
@@ -750,22 +790,44 @@ impl Mirror {
         Ok(removed)
     }
 
-    /// Reads what changed; writes nothing.
+    /// Compares the store, with the `changed` comments this refresh will add to
+    /// it, with what GitHub lists.
+    fn check(&self, client: &mut Client<'_>, changed: &[Comment]) -> Result<Differences> {
+        // Before the listing: a number stored meanwhile may be newer than it.
+        let held = self.numbers()?;
+        let comments = self.comment_issues()?;
+        let listing = client.listing()?;
+        Ok(Differences {
+            unlisted: unlisted(&held, &listing.numbers),
+            recounted: recounted(comments, changed, &listing.comments),
+        })
+    }
+
+    /// Reads what changed, and with `check` also looks for removed issues, pull
+    /// requests and comments unless everything is read; writes nothing. Sets
+    /// `trigger` when a full resync runs for a cause that [`trigger_of`] cannot
+    /// know.
     fn fetch(
         &self,
         client: &mut Client<'_>,
         full: bool,
+        check: bool,
         marks: Stale,
+        trigger: &mut Trigger,
         now: SystemTime,
     ) -> Result<(Outcome, Update)> {
         let state = self.sync_state()?;
         let refresh = self.refresh_state()?;
         let last = state.last_full_resync.as_deref();
         // The quota is asked for only when the age alone calls for a full resync.
-        if full
-            || marks.all
+        let asked_for = full || marks.all;
+        if asked_for
             || is_full_resync_due(last, now) && !(may_wait(last, now) && client.is_quota_low()?)
         {
+            // A first sync and one that was asked for keep their cause.
+            if !asked_for && last.is_some() {
+                *trigger = Trigger::ResyncDue;
+            }
             let events = ask(client, |client, etags| {
                 read_events(client, &state, refresh.last_event_id, true, etags)
             });
@@ -776,6 +838,7 @@ impl Mirror {
         let lists = read_lists(client, &state, &refresh, known_milestones)?;
         if !lists.events.complete {
             // The other lists are read again, in full.
+            *trigger = Trigger::IncompleteEvents;
             return fetch_all(
                 client,
                 &lists.events,
@@ -786,6 +849,21 @@ impl Mirror {
             );
         }
 
+        let mut comments = lists.comments;
+        let Differences {
+            unlisted,
+            recounted,
+        } = if check {
+            self.check(client, &comments)?
+        } else {
+            Differences::default()
+        };
+        // What the list had of these is older than what is read now, and may
+        // name a comment deleted since.
+        comments.retain(|comment| !recounted.contains(&comment.issue));
+        for &number in &recounted {
+            comments.extend(issue_comments(&client.comments_of(number)?)?);
+        }
         let mut changed = lists.events.changed;
         self.add_differing(&lists.issues.items, &mut changed)?;
         // A marked number is read even when neither request names it.
@@ -794,7 +872,7 @@ impl Mirror {
             issues,
             pull_requests,
             removed,
-        } = self.read_with_closed(client, &changed, &marks)?;
+        } = self.read_with_closed(client, &changed, &marks, &unlisted)?;
         let mut etags = lists.event_etags;
         etags.extend(lists.other_etags);
         // GraphQL may answer with an older state than the list had, or not
@@ -813,10 +891,12 @@ impl Mirror {
         }
         let update = Update {
             issues,
-            comments: lists.comments,
+            comments,
             pull_requests,
+            recounted,
             removed,
             milestones: lists.milestones,
+            labels: lists.labels,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
@@ -913,7 +993,15 @@ impl Mirror {
             Interface::Mcp => "mcp",
         };
         // The query has its answer: a log that fails must not take it away.
-        let _ = self.append_log("query", SystemTime::now(), &format!("{interface}\t{name}"));
+        let time = rfc3339(SystemTime::now());
+        let _ = self.append_log("query", &time, &format!("{interface}\t{name}"));
+    }
+
+    /// Appends the `gh` call `command` that the wrapper answered from this copy
+    /// to the query log, with the interface `gh`. `time` is that of its line in
+    /// the call log. A log that cannot be written is skipped.
+    pub(crate) fn log_gh_answer(&self, time: &str, command: &str) {
+        let _ = self.append_log("query", time, &format!("gh\t{command}"));
     }
 
     fn log_cost(
@@ -921,28 +1009,29 @@ impl Mirror {
         cost: Cost,
         charged: Charged,
         kind: &str,
+        trigger: Trigger,
         now: SystemTime,
     ) -> io::Result<()> {
         // New columns come last: the columns before keep their meaning.
         let columns = format!(
-            "{}\t{}\t{}\t{}\t{kind}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{kind}\t{}\t{}\t{}",
             cost.rest_calls,
             cost.graphql_points,
             cost.rest_not_modified,
             charged.column(),
             Count::columns(cost.core),
-            Count::columns(cost.graphql)
+            Count::columns(cost.graphql),
+            trigger.name()
         );
-        self.append_log("refresh", now, &columns)
+        self.append_log("refresh", &rfc3339(now), &columns)
     }
 
     /// Appends the time, the repository and `columns` to `<log>/<UTC day>.tsv`
     /// in the state directory, in one write, so that parallel lines do not mix.
-    fn append_log(&self, log: &str, now: SystemTime, columns: &str) -> io::Result<()> {
+    fn append_log(&self, log: &str, time: &str, columns: &str) -> io::Result<()> {
         let (host, owner, repo) = self.names();
         let directory = self.root().join(log);
         fs::create_dir_all(&directory)?;
-        let time = rfc3339(now);
         let line = format!("{time}\t{host}/{owner}/{repo}\t{columns}\n");
         OpenOptions::new()
             .append(true)
@@ -966,6 +1055,15 @@ fn removed() -> crate::store::Error {
 struct Changed {
     issues: BTreeSet<u64>,
     pull_requests: BTreeSet<u64>,
+}
+
+/// How the store differs from what the daily check listed.
+#[derive(Default)]
+struct Differences {
+    /// Numbers the store holds and GitHub does not list.
+    unlisted: BTreeSet<u64>,
+    /// Issues that have another number of comments than the store holds.
+    recounted: BTreeSet<u64>,
 }
 
 /// What [`Mirror::read_with_closed`] found.
@@ -999,7 +1097,7 @@ struct Events {
     complete: bool,
 }
 
-/// What the four requests of an incremental refresh answered.
+/// What the five requests of an incremental refresh answered.
 struct Lists {
     events: Events,
     event_etags: BTreeMap<String, String>,
@@ -1008,13 +1106,15 @@ struct Lists {
     comments_since: Option<String>,
     /// `None` when they did not change.
     milestones: Option<Vec<MilestoneInfo>>,
+    /// `None` when they did not change.
+    labels: Option<Vec<Label>>,
     /// Of every list but the events.
     other_etags: BTreeMap<String, String>,
 }
 
-/// Reads the events, the changed issues, the changed comments and the milestones
-/// at the same time. When some fail, all are waited for and the first error in
-/// this order is returned; `client` has the cost of all.
+/// Reads the events, the changed issues, the changed comments, the milestones
+/// and the labels at the same time. When some fail, all are waited for and the
+/// first error in this order is returned; `client` has the cost of all.
 ///
 /// A change made while they run may be in one answer and not in another. None is
 /// lost: each watermark comes from the answer of its own list alone, so what a
@@ -1026,7 +1126,7 @@ fn read_lists(
     known_milestones: usize,
 ) -> Result<Lists> {
     let shared = &*client;
-    let (events, issues, comments, milestones) = thread::scope(|scope| {
+    let (events, issues, comments, milestones, labels) = thread::scope(|scope| {
         let issues =
             scope.spawn(|| ask(shared, |client, etags| read_changed(client, state, etags)));
         let comments = scope.spawn(|| {
@@ -1039,24 +1139,38 @@ fn read_lists(
                 read_milestones(client, &state.etags, known_milestones, etags)
             })
         });
+        let labels = scope.spawn(|| {
+            ask(shared, |client, etags| {
+                read_labels(client, &state.etags, etags)
+            })
+        });
         let events = ask(shared, |client, etags| {
             read_events(client, state, refresh.last_event_id, false, etags)
         });
-        (events, joined(issues), joined(comments), joined(milestones))
+        (
+            events,
+            joined(issues),
+            joined(comments),
+            joined(milestones),
+            joined(labels),
+        )
     });
     // The cost of all counts, also when one of them failed.
     client.join(&events.client);
     client.join(&issues.client);
     client.join(&comments.client);
     client.join(&milestones.client);
+    client.join(&labels.client);
 
     let event_answer = events.answer?;
     let issue_answer = issues.answer?;
     let (comment_answer, comments_since) = comments.answer?;
     let milestone_answer = milestones.answer?;
+    let label_answer = labels.answer?;
     let mut other_etags = issues.etags;
     other_etags.extend(comments.etags);
     other_etags.extend(milestones.etags);
+    other_etags.extend(labels.etags);
     Ok(Lists {
         events: event_answer,
         event_etags: events.etags,
@@ -1064,6 +1178,7 @@ fn read_lists(
         comments: comment_answer,
         comments_since,
         milestones: milestone_answer,
+        labels: label_answer,
         other_etags,
     })
 }
@@ -1189,8 +1304,10 @@ fn fetch_all(
         issues: all.issues,
         comments,
         pull_requests: pull_requests.pull_requests,
+        recounted: BTreeSet::new(),
         removed: BTreeSet::new(),
         milestones: None,
+        labels: None,
         repository: all.repository,
         blockers: BTreeMap::new(),
         replace_all: true,
@@ -1381,25 +1498,67 @@ fn read_milestones(
     known: usize,
     etags: &mut BTreeMap<String, String>,
 ) -> Result<Option<Vec<MilestoneInfo>>> {
+    let url = |client: &Client<'_>, page| {
+        client.repository_url(&format!(
+            "milestones?state=all&per_page={SHORT_LIST_PAGE}&page={page}"
+        ))
+    };
     // A full page is followed by another one, so that one added after it is
     // seen although no earlier page changes.
-    let pages = known / MILESTONE_PAGE + 1;
+    let pages = known / SHORT_LIST_PAGE + 1;
+    let items = read_short_list(client, Route::Milestones, url, stored, pages, etags)?;
+    items
+        .map(|items| items.iter().map(github::milestone).collect())
+        .transpose()
+}
+
+/// All labels of the repository, or `None` when every page is unchanged since
+/// the `ETag`s `stored`. The store has no list of them, so the `ETag`s say how
+/// many pages there were.
+fn read_labels(
+    client: &mut Client<'_>,
+    stored: &BTreeMap<String, String>,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<Label>>> {
+    let url = |client: &Client<'_>, page| {
+        client.repository_url(&format!("labels?per_page={SHORT_LIST_PAGE}&page={page}"))
+    };
+    let pages = (1..=stored.len())
+        .take_while(|&page| stored.contains_key(&url(client, page)))
+        .count();
+    let items = read_short_list(client, Route::Labels, url, stored, pages, etags)?;
+    items
+        .map(|items| items.iter().map(github::listed_label).collect())
+        .transpose()
+}
+
+/// Every item of a list without a watermark, whose page `n` has the address
+/// `url(n)`, or `None` when its `pages` pages are unchanged since the `ETag`s
+/// `stored`. It ends with a page that is not full, maybe an empty one.
+fn read_short_list<'a>(
+    client: &mut Client<'a>,
+    route: Route,
+    url: impl Fn(&Client<'a>, usize) -> String,
+    stored: &BTreeMap<String, String>,
+    pages: usize,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<Value>>> {
     let mut conditional = true;
     let mut items = Vec::new();
+    // The `ETag` of each page, `None` for a page that came without one.
+    let mut answered = BTreeMap::new();
     let mut page = 1;
-    loop {
-        let url = client.repository_url(&format!(
-            "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
-        ));
+    let changed = loop {
+        let url = url(client, page);
         let etag = stored.get(&url).filter(|_| conditional);
-        match client.get(Route::Milestones, &url, etag.map(String::as_str))? {
+        match client.get(route, &url, etag.map(String::as_str))? {
             Page::NotModified => {
                 let Some(etag) = etag else {
                     return Err(Error::Response(format!("{url} answered 304 unasked")));
                 };
-                etags.insert(url, etag.clone());
+                answered.insert(url, Some(etag.clone()));
                 if page >= pages {
-                    return Ok(None);
+                    break None;
                 }
             }
             // The unchanged pages before this one are needed too.
@@ -1412,17 +1571,24 @@ fn read_milestones(
                 items: more, etag, ..
             } => {
                 conditional = false;
-                etags.extend(etag.map(|etag| (url, etag)));
-                let last = more.len() < MILESTONE_PAGE;
+                answered.insert(url, etag);
+                let last = more.len() < SHORT_LIST_PAGE;
                 items.extend(more);
                 if last {
-                    let milestones = items.iter().map(github::milestone).collect::<Result<_>>();
-                    return milestones.map(Some);
+                    break Some(items);
                 }
             }
         }
         page += 1;
-    }
+    };
+    // All or none: a page without one would not be asked for again while the
+    // pages before it are unchanged.
+    let answered: Option<BTreeMap<_, _>> = answered
+        .into_iter()
+        .map(|(url, etag)| Some((url, etag?)))
+        .collect();
+    etags.extend(answered.into_iter().flatten());
+    Ok(changed)
 }
 
 /// All comments of the issues, and the watermark for the next refresh.
@@ -1514,12 +1680,70 @@ fn is_recent(refresh: &RefreshState, now: SystemTime, min_age: Duration) -> bool
         .is_some_and(|age| age < wait)
 }
 
+/// Why a refresh runs, as far as it is known before GitHub is asked: with
+/// several causes, a full resync wins over forced, forced over marked and
+/// marked over age. A copy without a full resync, a new one or one a migration
+/// reset, gets its first sync.
+fn trigger_of(options: &RefreshOptions, marks: &Stale, last_full: Option<&str>) -> Trigger {
+    if last_full.is_none() {
+        Trigger::FirstSync
+    } else if options.full {
+        Trigger::Full
+    } else if marks.all {
+        Trigger::AllMarked
+    } else if options.force {
+        Trigger::Forced
+    } else if !marks.is_empty() {
+        Trigger::Marked
+    } else {
+        Trigger::MaxAge
+    }
+}
+
 fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
     let Some(last) = last else {
         return true;
     };
     // Timestamps of one format sort as text.
     last <= before(now, FULL_RESYNC_AFTER).as_str() || last > rfc3339(now).as_str()
+}
+
+/// Whether a check for removed issues, pull requests and comments is due:
+/// neither the last check nor the last full resync, which finds them too, is
+/// younger than [`CHECK_AFTER`]. A time in the future is a clock that was set back.
+fn is_check_due(last_check: Option<&str>, last_full: Option<&str>, now: SystemTime) -> bool {
+    let (oldest, newest) = (before(now, CHECK_AFTER), rfc3339(now));
+    // Timestamps of one format sort as text.
+    !last_check
+        .into_iter()
+        .chain(last_full)
+        .any(|last| last > oldest.as_str() && last <= newest.as_str())
+}
+
+/// The numbers of the copy, `held` before GitHub was asked, that are not among
+/// those it `listed`: the candidates for a removal.
+fn unlisted(held: &BTreeSet<u64>, listed: &BTreeSet<u64>) -> BTreeSet<u64> {
+    held.difference(listed).copied().collect()
+}
+
+/// The issues that GitHub `listed` with another number of comments than the copy
+/// has once the `changed` ones are in it. `held` has the issue of each stored
+/// comment by the id of the comment.
+fn recounted(
+    mut held: BTreeMap<u64, u64>,
+    changed: &[Comment],
+    listed: &BTreeMap<u64, u64>,
+) -> BTreeSet<u64> {
+    held.extend(changed.iter().map(|comment| (comment.id, comment.issue)));
+    let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+    for issue in held.into_values() {
+        *counts.entry(issue).or_default() += 1;
+    }
+    listed
+        .iter()
+        .filter(|(issue, count)| counts.get(issue).copied().unwrap_or(0) != **count)
+        .map(|(&issue, _)| issue)
+        .collect()
 }
 
 /// Whether a due full resync may wait for quota. Not the first one, not the one
@@ -1584,5 +1808,96 @@ mod tests {
         assert_eq!(at(0), "1970-01-01T00:00:00Z");
         assert_eq!(at(951_827_696), "2000-02-29T12:34:56Z");
         assert_eq!(at(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
+
+    /// 2026-12-20T12:00:00Z
+    fn noon() -> SystemTime {
+        UNIX_EPOCH + Duration::from_hours(499_380)
+    }
+
+    #[test]
+    fn a_full_resync_is_due_after_7_days_and_waits_until_9() {
+        for (last, due, waits) in [
+            (None, true, false),
+            (Some("2026-12-20T12:00:00Z"), false, true),
+            (Some("2026-12-13T12:00:01Z"), false, true),
+            (Some("2026-12-13T12:00:00Z"), true, true),
+            (Some("2026-12-11T12:00:00Z"), true, true),
+            (Some("2026-12-11T11:59:59Z"), true, false),
+            // A clock that was set back.
+            (Some("2026-12-20T12:00:01Z"), true, false),
+        ] {
+            assert_eq!(is_full_resync_due(last, noon()), due, "{last:?}");
+            assert_eq!(may_wait(last, noon()), waits, "{last:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_is_due_24_hours_after_the_last_check_or_full_resync() {
+        let old = Some("2026-12-15T00:00:00Z");
+        let day = Some("2026-12-19T12:00:00Z");
+        let young = Some("2026-12-19T12:00:01Z");
+        let future = Some("2026-12-20T12:00:01Z");
+        for (check, full, due) in [
+            (None, None, true),
+            (None, young, false),
+            (None, day, true),
+            (young, old, false),
+            (day, old, true),
+            (old, young, false),
+            (future, old, true),
+            (future, young, false),
+            // A damaged record.
+            (Some(""), old, true),
+            (Some("not a time"), old, true),
+        ] {
+            assert_eq!(is_check_due(check, full, noon()), due, "{check:?} {full:?}");
+        }
+    }
+
+    #[test]
+    fn only_held_numbers_that_are_not_listed_are_candidates() {
+        let set = |numbers: &[u64]| numbers.iter().copied().collect::<BTreeSet<_>>();
+
+        assert_eq!(unlisted(&set(&[1, 2, 3]), &set(&[1, 3, 9])), set(&[2]));
+        assert_eq!(unlisted(&set(&[1, 2]), &set(&[1, 2])), set(&[]));
+        assert_eq!(unlisted(&set(&[]), &set(&[1])), set(&[]));
+        assert_eq!(unlisted(&set(&[1, 2]), &set(&[])), set(&[1, 2]));
+    }
+
+    #[test]
+    fn an_issue_is_recounted_when_its_number_of_comments_differs() {
+        let changed = |id, issue| Comment {
+            id,
+            issue,
+            author: None,
+            author_association: "NONE".to_owned(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            body: String::new(),
+        };
+        // Issue 1 has the comments 10 and 11, issue 2 has 20.
+        let held = [(10, 1), (11, 1), (20, 2)];
+        for (case, changed, listed, expected) in [
+            ("the same", vec![], vec![(1, 2), (2, 1), (3, 0)], vec![]),
+            ("one deleted", vec![], vec![(1, 1), (2, 1)], vec![1]),
+            ("all deleted", vec![], vec![(1, 0), (2, 0)], vec![1, 2]),
+            ("one unseen", vec![], vec![(1, 2), (2, 1), (3, 1)], vec![3]),
+            ("a new one", vec![changed(12, 1)], vec![(1, 3)], vec![]),
+            ("an edited one", vec![changed(11, 1)], vec![(1, 2)], vec![]),
+            (
+                "one deleted and one new",
+                vec![changed(12, 1)],
+                vec![(1, 2)],
+                vec![1],
+            ),
+            ("an issue that is not listed", vec![], vec![(2, 1)], vec![]),
+        ] {
+            assert_eq!(
+                recounted(held.into(), &changed, &listed.into_iter().collect()),
+                expected.into_iter().collect(),
+                "{case}"
+            );
+        }
     }
 }

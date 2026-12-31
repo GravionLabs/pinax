@@ -23,9 +23,13 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          # static, for a system without glibc or with an old one
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -45,6 +49,16 @@ jobs:
         run: |
           version="${TAG#v}"
           echo "version=${version:-0.0.$RUN}" >> "$GITHUB_OUTPUT"
+
+      # ring and the bundled SQLite compile C code; for musl the images have no compiler
+      - name: Install the musl compiler
+        if: endsWith(matrix.target, '-musl')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
 
       - uses: GravionLabs/ci/rust/release-binary@v1
         with:

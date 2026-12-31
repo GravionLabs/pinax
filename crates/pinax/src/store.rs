@@ -2,15 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use std::{fmt, io, thread};
+use std::{fmt, io, process, thread};
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row, Transaction,
     TransactionBehavior, params,
 };
 use serde::Serialize;
+
+use crate::labels::{StoredLabel, changed_labels};
 
 const DATABASE_FILE: &str = "store.db";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -605,11 +609,16 @@ pub(crate) struct Update {
     pub(crate) comments: Vec<Comment>,
     /// With `replace_all` all there are, as `issues`.
     pub(crate) pull_requests: Vec<PullRequest>,
+    /// Issues whose `comments` are all there are: every other stored comment of
+    /// them is removed.
+    pub(crate) recounted: BTreeSet<u64>,
     /// Issues and pull requests GitHub no longer has: their copies are removed,
     /// also what this update holds of them.
     pub(crate) removed: BTreeSet<u64>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
+    /// All labels of the repository, or `None` when they did not change.
+    pub(crate) labels: Option<Vec<Label>>,
     /// Read with `replace_all` only; `None` keeps the copy.
     pub(crate) repository: Option<RepositoryInfo>,
     /// All there are: every other one is removed.
@@ -1291,6 +1300,26 @@ impl Mirror {
             .optional()?)
     }
 
+    /// The number of every stored issue and pull request.
+    pub(crate) fn numbers(&self) -> Result<BTreeSet<u64>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT number FROM issue UNION SELECT number FROM pull_request")?;
+        let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+        rows.map(|row| Ok(row?.unsigned_abs())).collect()
+    }
+
+    /// The issue of every stored comment, by the id of the comment.
+    pub(crate) fn comment_issues(&self) -> Result<BTreeMap<u64, u64>> {
+        let mut statement = self.connection.prepare("SELECT id, issue FROM comment")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)))?;
+        rows.map(|row| {
+            let (id, issue): (i64, i64) = row?;
+            Ok((id.unsigned_abs(), issue.unsigned_abs()))
+        })
+        .collect()
+    }
+
     /// Every stored pull request by number, and the last refresh in seconds
     /// since the Unix epoch, as one point in time.
     pub(crate) fn pull_request_snapshot(
@@ -1377,11 +1406,23 @@ impl Mirror {
         if let Some(repository) = &update.repository {
             replace_repository(&transaction, repository)?;
         }
+        // What was read last wins. An incremental refresh reads the labels
+        // before the issues, a full resync after them.
+        let labels = update.labels.as_deref().unwrap_or_default();
+        if !update.replace_all {
+            change_labels(&transaction, labels)?;
+        }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
         }
         for pull_request in &update.pull_requests {
             insert_pull_request(&transaction, pull_request)?;
+        }
+        if update.replace_all {
+            change_labels(&transaction, labels)?;
+        }
+        for &number in &update.recounted {
+            transaction.execute(DELETE_COMMENTS, [sql_number(number)?])?;
         }
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
@@ -1400,6 +1441,7 @@ impl Mirror {
                 .iter()
                 .map(|issue| issue.number)
                 .chain(update.comments.iter().map(|comment| comment.issue))
+                .chain(update.recounted.iter().copied())
                 .chain(update.removed.iter().copied())
                 .collect();
             for number in changed {
@@ -1969,6 +2011,50 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
     Ok(())
 }
 
+/// Gives the labels of the stored issues and pull requests the values of
+/// `listed`: a renamed, recolored or redescribed label does not change the
+/// issues themselves.
+fn change_labels(transaction: &Transaction<'_>, listed: &[Label]) -> Result<()> {
+    for table in ["issue_label", "pull_request_label"] {
+        let stored = transaction
+            .prepare(&format!(
+                "SELECT DISTINCT id, name, color, description FROM {table}"
+            ))?
+            .query_map([], |row| {
+                Ok(StoredLabel {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    description: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The name is part of the key and names may be swapped, so every
+        // changed row is taken out before one is written.
+        let mut rows = Vec::new();
+        for label in changed_labels(listed, &stored) {
+            let numbers = transaction
+                .prepare(&format!(
+                    "DELETE FROM {table} WHERE id = ?1 RETURNING number"
+                ))?
+                .query_map([&label.id], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(numbers.into_iter().map(|number| (number, label)));
+        }
+        for (number, label) in rows {
+            // A row that still has the name is of a label that lost it.
+            transaction.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO {table} (number, name, id, color, description)
+                     VALUES (?1, ?2, ?3, ?4, ?5)"
+                ),
+                params![number, label.name, label.id, label.color, label.description],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn replace_repository(transaction: &Transaction<'_>, repository: &RepositoryInfo) -> Result<()> {
     transaction.execute(
         "INSERT OR REPLACE INTO repository
@@ -2099,6 +2185,9 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     Ok(())
 }
 
+/// Removes the comments of one issue.
+const DELETE_COMMENTS: &str = "DELETE FROM comment WHERE issue = ?1";
+
 /// Removes the issue or pull request `number` of the repository `repo`, with
 /// its comments and every link from or to it. Its entry in the search index
 /// goes with [`reindex`].
@@ -2108,7 +2197,7 @@ fn remove(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<()> 
     for delete in [
         "DELETE FROM issue WHERE number = ?1",
         "DELETE FROM pull_request WHERE number = ?1",
-        "DELETE FROM comment WHERE issue = ?1",
+        DELETE_COMMENTS,
     ] {
         transaction.execute(delete, [number])?;
     }
@@ -2345,6 +2434,27 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Replaces the file `path` with `content`, in one step and for the owner only.
+/// Creates no directory.
+pub(crate) fn replace_private(path: &Path, content: &[u8]) -> io::Result<()> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.{count}", process::id()));
+    let new = path.with_file_name(name);
+    let written = create_private(&new)
+        .and_then(|mut file| {
+            // Maybe left by a process that was killed.
+            file.set_len(0)?;
+            file.write_all(content)
+        })
+        .and_then(|()| fs::rename(&new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
 /// The switch to WAL reports a busy database at once instead of waiting, so two
 /// processes that create a store together have to retry.
 fn enable_wal(connection: &Connection) -> Result<()> {
@@ -2437,9 +2547,11 @@ mod tests {
             comments,
             pull_requests: Vec::new(),
             milestones: None,
+            labels: None,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all,
+            recounted: BTreeSet::new(),
             removed: BTreeSet::new(),
             lists: true,
             state: SyncState::default(),
@@ -2547,6 +2659,23 @@ mod tests {
             [
                 entry(1, "one", "edited body", "earlier\nchanged"),
                 entry(2, "two", "", "new comment"),
+                entry(3, "three", "x", "")
+            ]
+        );
+
+        // All comments of an issue: the others of it go, also when none is left.
+        let mut all = update(
+            Vec::new(),
+            vec![comment(10, 1, "2026-12-01T00:00:00Z", "earlier")],
+            false,
+        );
+        all.recounted = BTreeSet::from([1, 2]);
+        mirror.apply(&all)?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "edited body", "earlier"),
+                entry(2, "two", "", ""),
                 entry(3, "three", "x", "")
             ]
         );
@@ -3039,7 +3168,7 @@ mod tests {
                 vec(issue(), 0..4),
                 vec(any_comment(), 0..5),
                 vec(pull_request(), 0..3),
-                btree_set(number(), 0..3),
+                (btree_set(number(), 0..3), btree_set(number(), 0..3)),
                 option::of(vec(milestone_info(), 0..3)),
                 option::of(repository()),
                 btree_map(issue_ref(), blocker_state(), 0..3),
@@ -3054,7 +3183,7 @@ mod tests {
                         issues,
                         comments,
                         pull_requests,
-                        removed,
+                        (recounted, removed),
                         milestones,
                         repository,
                         blockers,
@@ -3067,8 +3196,10 @@ mod tests {
                         issues,
                         comments,
                         pull_requests,
+                        recounted,
                         removed,
                         milestones,
+                        labels: None,
                         repository,
                         blockers,
                         replace_all,
@@ -3115,6 +3246,8 @@ mod tests {
                     self.pull_requests
                         .insert(pull_request.number, stored_pull_request(pull_request));
                 }
+                self.comments
+                    .retain(|_, comment| !update.recounted.contains(&comment.issue));
                 for comment in &update.comments {
                     self.comments.insert(comment.id, comment.clone());
                 }

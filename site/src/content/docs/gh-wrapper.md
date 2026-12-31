@@ -125,7 +125,7 @@ The log line of an answered call has the cache result `hit` (`304`) or `miss`.
 
 - The repository is the one named, `<owner>/<repo>` or `<host>/<owner>/<repo>`, else the git remote `gh` takes. As in `gh`, this command does not read `GH_REPO` and has no `-R`.
 - The only other flag is `--jq` (`jq` must be on `PATH`). Any other field (`description`, `isPrivate`, …) or flag (`--web`, `--branch`, `--template`), a URL and a name without its owner run `gh`.
-- The copy reads the repository with each [full resync](/refresh#full-resync), so a renamed repository or default branch is seen after the next one; `GITHUB_QUOTA_CACHE=off` reads live. A copy of an older pinax runs `gh` until its next refresh.
+- The copy reads the repository with each [full resync](/refresh#full-resync), so a renamed repository or default branch is seen after the next one, which can take 7 days; `GITHUB_QUOTA_CACHE=off` reads live. A copy of an older pinax runs `gh` until its next refresh.
 - `defaultBranchRef` runs `gh` when the copy has no default branch: the repository has no branch, or the token of the refresh could not read it (a private repository and a token without `Contents: read`).
 
 The log line of an answered call has the cache result `mirror`.
@@ -165,7 +165,7 @@ A caller with its own `ETag` cache of another route than [`rate_limit`](#the-rat
 
 ## Log
 
-The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass`, `mirror` or `revalidated`). It holds no token, header or field value. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days, and the lines of `errors.log` older than that.
+The log is `${XDG_STATE_HOME:-~/.local/state}/gh-calls/<UTC day>.tsv`, on Windows below the user directory too. Each line holds time, parent, grandparent, working directory, `DELIVER_RUN`, agent, kind of token, method, call and cache (`hit`, `miss`, `pass`, `mirror` or `revalidated`). It holds no token, header or field value, and no repository: for a call answered from the mirror, the [query log](/report#the-query-log) names it. The call of `gh api graphql` carries the name of the operation (`api graphql Issues`); an anonymous query shows its root fields joined by `+`, with the first field below `repository` (`api graphql repository.issue+rateLimit`). The name is read from `-f query=…`, `-F query=…` and `-F query=@file`, never from `--input` or stdin, and no argument or variable is logged. On Windows the two process names are `-`. `setup-wrapper` and [`pinax report`](/report) remove files older than 14 days, and the lines of `errors.log` older than that.
 
 A `gh issue view`, `issue list`, `pr view` or `pr list` call that reaches `gh` has an 11th column with one reason:
 

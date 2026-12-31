@@ -2,6 +2,7 @@
 //! `github-quota report`.
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -319,6 +320,8 @@ fn estimates_the_quota_per_resource_and_the_calls_saved() -> TestResult {
 estimated quota: REST core 2, GraphQL points 2 (at least), search 2
 saved: 5 calls (cache hit 3, mirror 2, revalidated 0)
 mirror: 2 answers (gh 2, cli 0, mcp 0) for REST calls 0 (0 free), GraphQL points 0
+by repository:
+  repository unknown: 2 answers (gh 2)
 
 07:00 UTC: 10 calls"
         ),
@@ -520,7 +523,7 @@ fn sums_refresh_lines_of_four_and_five_columns() -> TestResult {
 
 /// The counts of a report whose refreshes name no request.
 fn no_charged() -> Value {
-    json!({"issues": 0, "events": 0, "comments": 0, "milestones": 0, "blockers": 0})
+    json!({"issues": 0, "events": 0, "comments": 0, "milestones": 0, "labels": 0, "blockers": 0})
 }
 
 /// The sixth column, the charged requests by route, is not in the lines of an
@@ -531,7 +534,7 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     let log = "2026-12-19T07:00:00Z\tgithub.com/o/r\t6\t0\t1\tissues:2,events:1,blockers:2
 2026-12-19T07:01:00Z\tgithub.com/o/r\t4\t0\t4\t-
 2026-12-19T07:02:00Z\tgithub.com/o/r\t5\t2
-2026-12-19T08:00:00Z\tgithub.com/o/s\t3\t0\t0\tissues:1,comments:1,milestones:1
+2026-12-19T08:00:00Z\tgithub.com/o/s\t5\t0\t0\tissues:1,comments:1,milestones:1,labels:2
 2026-12-19T08:01:00Z\tgithub.com/o/r\t2\t0\t1
 2026-12-19T08:02:00Z\tgithub.com/o/r\t9\t0\t0\tpulls:9
 2026-12-19T08:03:00Z\tgithub.com/o/r\t9\t0\t0\tissues:many
@@ -540,18 +543,22 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     fs::write(state.refreshes(DAY), log)?;
 
     let text = state.text(DAY)?;
-    let expected = "\nmirror refreshes: 5, REST calls 20 (6 free), GraphQL points 2\n\
+    let expected = "\nmirror refreshes: 5, REST calls 22 (6 free), GraphQL points 2\n\
                     charged REST requests: issues 3, events 1, comments 1, milestones 1, \
-                    blockers 2; unknown for 2 refreshes\n";
+                    labels 2, blockers 2; unknown for 2 refreshes\n";
     assert!(text.contains(expected), "{expected:?} not in {text}");
-    assert_eq!(text.matches("charged REST requests").count(), 1, "{text}");
+    assert_eq!(
+        text.matches("\ncharged REST requests:").count(),
+        1,
+        "{text}"
+    );
 
     let report = state.json(DAY)?;
     let schema: Value = serde_json::from_str(SCHEMA)?;
     validate(&report, &schema, &schema, "$")?;
     assert_eq!(
         report["mirror"]["charged"],
-        json!({"issues": 3, "events": 1, "comments": 1, "milestones": 1, "blockers": 2})
+        json!({"issues": 3, "events": 1, "comments": 1, "milestones": 1, "labels": 2, "blockers": 2})
     );
     assert_eq!(report["mirror"]["charged_unknown"], 2);
     assert_eq!(report["hours"][1]["mirror"]["charged"]["comments"], 1);
@@ -560,7 +567,76 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     let known = "2026-12-19T07:00:00Z\tgithub.com/o/r\t1\t0\t0\tevents:1\n";
     fs::write(state.refreshes(DAY), known)?;
     let text = state.text(DAY)?;
-    assert!(text.contains("milestones 0, blockers 0\n"), "{text}");
+    assert!(
+        text.contains("milestones 0, labels 0, blockers 0\n"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// One refresh per trigger, two of one, a line of an older pinax with 15
+/// columns and one with a trigger this pinax does not know.
+fn triggered_log() -> String {
+    let counted = "login-env\t\t\t\t\t\t\t\t";
+    let line = |rest: u64, points: u64, more: &str| {
+        format!("2026-12-19T07:00:00Z\tgithub.com/o/r\t{rest}\t{points}\t1\t-\t{counted}{more}\n")
+    };
+    [
+        line(2, 1, "\tfull:requested"),
+        line(3, 0, "\tmarked"),
+        line(4, 2, ""),
+        line(2, 0, "\tmax-age"),
+        line(3, 1, "\tmax-age"),
+        line(2, 0, "\tforced"),
+        line(5, 3, "\tfull:first-sync"),
+        line(5, 3, "\tfull:due"),
+        line(5, 3, "\tfull:all-marked"),
+        line(5, 3, "\tfull:incomplete-events"),
+        line(2, 1, "\tsomething-newer"),
+    ]
+    .concat()
+}
+
+#[test]
+fn shows_the_refreshes_and_their_cost_per_trigger() -> TestResult {
+    let state = State::new("triggers")?;
+    fs::write(state.refreshes(DAY), triggered_log())?;
+    // Name, refreshes, charged REST requests, GraphQL points.
+    let used = [
+        (Some("max-age"), 2, 3, 1),
+        (Some("marked"), 1, 2, 0),
+        (Some("forced"), 1, 1, 0),
+        (Some("full:first-sync"), 1, 4, 3),
+        (Some("full:due"), 1, 4, 3),
+        (Some("full:all-marked"), 1, 4, 3),
+        (Some("full:incomplete-events"), 1, 4, 3),
+        (Some("full:requested"), 1, 1, 1),
+        (None, 2, 4, 3),
+    ];
+
+    let text = state.text(DAY)?;
+    let mut block = "by trigger:\n".to_owned();
+    for (trigger, refreshes, rest, points) in used {
+        let name = trigger.unwrap_or("trigger unknown");
+        let plural = if refreshes == 1 { "" } else { "es" };
+        writeln!(
+            block,
+            "  {name}: {refreshes} refresh{plural}, charged REST requests {rest}, GraphQL points {points}"
+        )?;
+    }
+    assert!(text.contains(&block), "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    let triggers: Vec<Value> = used
+        .iter()
+        .map(|&(trigger, refreshes, rest, points)| {
+            json!({"trigger": trigger, "refreshes": refreshes, "rest_charged": rest,
+                   "graphql_points": points})
+        })
+        .collect();
+    assert_eq!(report["triggers"], Value::from(triggers));
     Ok(())
 }
 
@@ -637,8 +713,13 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
         .replacen(
             "revalidated 0)\n\n07:00",
             "revalidated 0)\nmirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6\n\
-             charged REST requests: issues 0, events 0, comments 0, milestones 0, blockers 0; unknown for 3 refreshes\n\
-             mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\n07:00",
+             charged REST requests: issues 0, events 0, comments 0, milestones 0, labels 0, blockers 0; unknown for 3 refreshes\n\
+             mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\
+             by repository:\n  \
+             github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 6; 0 answers (gh 0, cli 0, mcp 0)\n  \
+             github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)\n\
+             by trigger:\n  \
+             trigger unknown: 3 refreshes, charged REST requests 7, GraphQL points 6\n\n07:00",
             1,
         )
         .replacen(
@@ -767,6 +848,68 @@ fn sets_the_answers_of_the_mirror_against_the_cost_of_its_refreshes() -> TestRes
     Ok(())
 }
 
+#[test]
+fn shows_what_each_repository_cost_and_answered() -> TestResult {
+    let state = State::new("repositories")?;
+    let view = |second: &str| {
+        let time = format!("{DAY}T07:00:{second}Z");
+        line(&time, "/w/a", "claude", "-", "issue view", "mirror")
+    };
+    // Three answers, of which the query log names the repository of one.
+    let calls = [view("00"), view("01"), view("02")].join("\n");
+    fs::write(state.calls(DAY), calls)?;
+    // `o/s` has a refresh of an older pinax and no answer.
+    let refreshes = "2026-12-19T07:00:00Z\tgithub.com/o/r\t6\t2\t4\t-
+2026-12-19T08:00:00Z\tgithub.com/o/r\t3\t5\t0\t-
+2026-12-19T09:00:00Z\tgithub.com/o/s\t2\t1
+2026-12-18T09:00:00Z\tgithub.com/o/old\t2\t1
+";
+    fs::write(state.refreshes(DAY), refreshes)?;
+    let queries = "2026-12-19T07:00:00Z\tgithub.com/o/r\tgh\tissue view
+2026-12-19T07:00:01Z\tgithub.com/o/r\tcli\tlist
+2026-12-19T07:00:02Z\tgithub.com/o/q\tmcp\tshow
+2026-12-18T07:00:00Z\tgithub.com/o/old\tgh\tissue view
+";
+    fs::write(state.queries(DAY), queries)?;
+
+    let text = state.text(DAY)?;
+    let block = "
+by repository:
+  github.com/o/q: 0 refreshes, charged REST requests 0, GraphQL points 0; 1 answer (gh 0, cli 0, mcp 1)
+  github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 7; 2 answers (gh 1, cli 1, mcp 0)
+  github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 1; 0 answers (gh 0, cli 0, mcp 0)
+  repository unknown: 2 answers (gh 2)
+by trigger:
+  trigger unknown: 3 refreshes, charged REST requests 7, GraphQL points 8
+
+07:00 UTC";
+    assert!(text.contains(block), "{text}");
+
+    let report = state.json(DAY)?;
+    let schema: Value = serde_json::from_str(SCHEMA)?;
+    validate(&report, &schema, &schema, "$")?;
+    let used = |repo: Option<&str>, cost: [u64; 3], [gh, cli, mcp]: [u64; 3]| {
+        json!({"repo": repo, "refreshes": cost[0], "rest_charged": cost[1],
+               "graphql_points": cost[2],
+               "answers": {"gh": gh, "cli": cli, "mcp": mcp, "total": gh + cli + mcp}})
+    };
+    assert_eq!(
+        report["repositories"],
+        json!([
+            used(Some("github.com/o/q"), [0, 0, 0], [0, 0, 1]),
+            used(Some("github.com/o/r"), [2, 5, 7], [1, 1, 0]),
+            used(Some("github.com/o/s"), [1, 2, 1], [0, 0, 0]),
+            used(None, [0, 0, 0], [2, 0, 0]),
+        ])
+    );
+    // The `gh` lines of the query log add nothing to the totals.
+    assert_eq!(
+        report["answers"],
+        json!({"gh": 3, "cli": 1, "mcp": 1, "total": 5})
+    );
+    Ok(())
+}
+
 /// The UTC day `ago` days before today.
 fn day_before_today(ago: u64) -> Result<String, Box<dyn Error>> {
     // Days since 1970-01-01, turned into a date by counting.
@@ -847,8 +990,13 @@ fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
     assert!(
         text.contains(
             "mirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6
-charged REST requests: issues 0, events 0, comments 0, milestones 0, blockers 0; unknown for 3 refreshes
+charged REST requests: issues 0, events 0, comments 0, milestones 0, labels 0, blockers 0; unknown for 3 refreshes
 mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6
+by repository:
+  github.com/o/r: 2 refreshes, charged REST requests 5, GraphQL points 6; 0 answers (gh 0, cli 0, mcp 0)
+  github.com/o/s: 1 refresh, charged REST requests 2, GraphQL points 0; 0 answers (gh 0, cli 0, mcp 0)
+by trigger:
+  trigger unknown: 3 refreshes, charged REST requests 7, GraphQL points 6
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
 without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)
 

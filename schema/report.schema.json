@@ -10,6 +10,8 @@
     "mirror",
     "windows",
     "answers",
+    "repositories",
+    "triggers",
     "not_mirrored",
     "not_cached",
     "not_marked",
@@ -26,6 +28,16 @@
       "items": { "$ref": "#/$defs/window" }
     },
     "answers": { "$ref": "#/$defs/answers" },
+    "repositories": {
+      "type": "array",
+      "description": "What the refreshes of each repository cost and what its copy answered on the day, by name; the gh answers without a recorded repository last.",
+      "items": { "$ref": "#/$defs/repository" }
+    },
+    "triggers": {
+      "type": "array",
+      "description": "The refreshes of the day by why they ran; those without a known trigger last.",
+      "items": { "$ref": "#/$defs/trigger" }
+    },
     "not_mirrored": { "$ref": "#/$defs/not_mirrored" },
     "not_cached": { "$ref": "#/$defs/not_cached" },
     "not_marked": { "$ref": "#/$defs/not_marked" },
@@ -135,13 +147,14 @@
         "charged": {
           "type": "object",
           "description": "The REST requests GitHub charged, those not answered with 304, by route; a further page of a list counts for its list.",
-          "required": ["issues", "events", "comments", "milestones", "blockers"],
+          "required": ["issues", "events", "comments", "milestones", "labels", "blockers"],
           "additionalProperties": false,
           "properties": {
             "issues": { "$ref": "#/$defs/count", "description": "The list of the issues." },
             "events": { "$ref": "#/$defs/count", "description": "The issue events." },
             "comments": { "$ref": "#/$defs/count", "description": "The list of the issue comments." },
             "milestones": { "$ref": "#/$defs/count" },
+            "labels": { "$ref": "#/$defs/count", "description": "The labels of the repository." },
             "blockers": {
               "$ref": "#/$defs/count",
               "description": "Blockers in other repositories, one request each."
@@ -164,6 +177,51 @@
         "cli": { "$ref": "#/$defs/count", "description": "Queries of the command line." },
         "mcp": { "$ref": "#/$defs/count", "description": "Tool calls of the MCP server." },
         "total": { "$ref": "#/$defs/count" }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "required": ["repo", "refreshes", "rest_charged", "graphql_points", "answers"],
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": ["string", "null"],
+          "description": "<host>/<owner>/<repo>, null for the gh answers whose repository is unknown."
+        },
+        "refreshes": { "$ref": "#/$defs/count" },
+        "rest_charged": {
+          "$ref": "#/$defs/count",
+          "description": "REST requests of the refreshes that were not answered with 304; all of them for the refreshes of an older pinax."
+        },
+        "graphql_points": { "$ref": "#/$defs/count" },
+        "answers": { "$ref": "#/$defs/answers" }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["trigger", "refreshes", "rest_charged", "graphql_points"],
+      "additionalProperties": false,
+      "properties": {
+        "trigger": {
+          "enum": [
+            "max-age",
+            "marked",
+            "forced",
+            "full:first-sync",
+            "full:due",
+            "full:all-marked",
+            "full:incomplete-events",
+            "full:requested",
+            null
+          ],
+          "description": "Why the refreshes ran, the full: ones being full resyncs; null when unknown, as for the refreshes of an older pinax."
+        },
+        "refreshes": { "$ref": "#/$defs/count" },
+        "rest_charged": {
+          "$ref": "#/$defs/count",
+          "description": "REST requests of the refreshes that were not answered with 304; all of them for the refreshes of an older pinax that did not count those."
+        },
+        "graphql_points": { "$ref": "#/$defs/count" }
       }
     },
     "not_mirrored": {
