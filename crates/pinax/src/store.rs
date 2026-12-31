@@ -12,6 +12,8 @@ use rusqlite::{
 };
 use serde::Serialize;
 
+use crate::labels::{StoredLabel, changed_labels};
+
 const DATABASE_FILE: &str = "store.db";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Next to the database; a refresh that asks GitHub holds a lock on it.
@@ -610,6 +612,8 @@ pub(crate) struct Update {
     pub(crate) removed: BTreeSet<u64>,
     /// All there are, or `None` when they did not change.
     pub(crate) milestones: Option<Vec<MilestoneInfo>>,
+    /// All labels of the repository, or `None` when they did not change.
+    pub(crate) labels: Option<Vec<Label>>,
     /// Read with `replace_all` only; `None` keeps the copy.
     pub(crate) repository: Option<RepositoryInfo>,
     /// All there are: every other one is removed.
@@ -1377,11 +1381,20 @@ impl Mirror {
         if let Some(repository) = &update.repository {
             replace_repository(&transaction, repository)?;
         }
+        // What was read last wins. An incremental refresh reads the labels
+        // before the issues, a full resync after them.
+        let labels = update.labels.as_deref().unwrap_or_default();
+        if !update.replace_all {
+            change_labels(&transaction, labels)?;
+        }
         for issue in &update.issues {
             insert_issue(&transaction, &repo, issue)?;
         }
         for pull_request in &update.pull_requests {
             insert_pull_request(&transaction, pull_request)?;
+        }
+        if update.replace_all {
+            change_labels(&transaction, labels)?;
         }
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
@@ -1969,6 +1982,50 @@ fn replace_milestones(transaction: &Transaction<'_>, milestones: &[MilestoneInfo
     Ok(())
 }
 
+/// Gives the labels of the stored issues and pull requests the values of
+/// `listed`: a renamed, recolored or redescribed label does not change the
+/// issues themselves.
+fn change_labels(transaction: &Transaction<'_>, listed: &[Label]) -> Result<()> {
+    for table in ["issue_label", "pull_request_label"] {
+        let stored = transaction
+            .prepare(&format!(
+                "SELECT DISTINCT id, name, color, description FROM {table}"
+            ))?
+            .query_map([], |row| {
+                Ok(StoredLabel {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    description: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The name is part of the key and names may be swapped, so every
+        // changed row is taken out before one is written.
+        let mut rows = Vec::new();
+        for label in changed_labels(listed, &stored) {
+            let numbers = transaction
+                .prepare(&format!(
+                    "DELETE FROM {table} WHERE id = ?1 RETURNING number"
+                ))?
+                .query_map([&label.id], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(numbers.into_iter().map(|number| (number, label)));
+        }
+        for (number, label) in rows {
+            // A row that still has the name is of a label that lost it.
+            transaction.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO {table} (number, name, id, color, description)
+                     VALUES (?1, ?2, ?3, ?4, ?5)"
+                ),
+                params![number, label.name, label.id, label.color, label.description],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn replace_repository(transaction: &Transaction<'_>, repository: &RepositoryInfo) -> Result<()> {
     transaction.execute(
         "INSERT OR REPLACE INTO repository
@@ -2437,6 +2494,7 @@ mod tests {
             comments,
             pull_requests: Vec::new(),
             milestones: None,
+            labels: None,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all,
@@ -3069,6 +3127,7 @@ mod tests {
                         pull_requests,
                         removed,
                         milestones,
+                        labels: None,
                         repository,
                         blockers,
                         replace_all,

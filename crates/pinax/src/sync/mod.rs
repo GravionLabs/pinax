@@ -9,7 +9,7 @@
 //! refresh asks the same URL and its `ETag` still applies. What the list names
 //! again is known by then. It moves with a second page and at a full resync.
 //! Once a day all issues and comments are read again, which also covers what
-//! these requests do not report (deletions, transfers and renamed labels).
+//! these requests do not report (deletions and transfers).
 //! While less than a fifth of the quota is left, that daily read waits, for
 //! 72 hours after the last one at most, and the refresh is incremental.
 //!
@@ -18,13 +18,14 @@
 //! confirmed over REST, and the issues linked to a removed one are read again.
 //!
 //! A full resync reads the issues, the pull requests and the comments at the
-//! same time, after the events. The four lists of an incremental refresh are
+//! same time, after the events. The five lists of an incremental refresh are
 //! asked at the same time, then the changed issues and the changed pull
 //! requests. The blockers in other repositories are asked for up to
 //! `BLOCKER_READS` at once. All these threads end before the refresh does.
 //!
-//! The milestones are a short list, asked for in full by every refresh, with
-//! the `ETag` of each page.
+//! The milestones and the labels are short lists, asked for in full by every
+//! refresh of the lists, with the `ETag` of each page. A changed label is
+//! changed in the stored issues and pull requests: nothing else reports it.
 //!
 //! The pull requests these requests list are read too, with GraphQL queries of
 //! their own; their comments are not.
@@ -72,8 +73,8 @@ use crate::config::{self, Key, Setting};
 use crate::query::ReadyFilter;
 use crate::report::{Charged, Route};
 use crate::store::{
-    self, BlockerState, Comment, Issue, IssueRef, MilestoneInfo, Mirror, ProjectScope, PullRequest,
-    PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
+    self, BlockerState, Comment, Issue, IssueRef, Label, MilestoneInfo, Mirror, ProjectScope,
+    PullRequest, PullRequestState, RefreshLock, RefreshState, Stale, State, SyncState, Update,
 };
 
 /// How long a refresh that ran without the lock waits for another process to
@@ -89,7 +90,8 @@ const CHANGE_PAGE: usize = 30;
 /// More new events than these pages hold, about 1,000, are caught up by a full
 /// resync.
 const EVENT_PAGES: usize = 1000_usize.div_ceil(CHANGE_PAGE);
-const MILESTONE_PAGE: usize = 100;
+/// The page of the milestones and of the labels.
+const SHORT_LIST_PAGE: usize = 100;
 /// The most blockers in other repositories asked for at once.
 const BLOCKER_READS: usize = 4;
 
@@ -590,6 +592,7 @@ impl Mirror {
                 if update.replace_all {
                     let etags = &mut update.state.etags;
                     update.milestones = read_milestones(client, &BTreeMap::new(), 0, etags)?;
+                    update.labels = read_labels(client, &BTreeMap::new(), etags)?;
                 }
                 Ok((outcome, update))
             })
@@ -659,6 +662,7 @@ impl Mirror {
             pull_requests,
             removed,
             milestones: None,
+            labels: None,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
@@ -817,6 +821,7 @@ impl Mirror {
             pull_requests,
             removed,
             milestones: lists.milestones,
+            labels: lists.labels,
             repository: None,
             blockers: BTreeMap::new(),
             replace_all: false,
@@ -999,7 +1004,7 @@ struct Events {
     complete: bool,
 }
 
-/// What the four requests of an incremental refresh answered.
+/// What the five requests of an incremental refresh answered.
 struct Lists {
     events: Events,
     event_etags: BTreeMap<String, String>,
@@ -1008,13 +1013,15 @@ struct Lists {
     comments_since: Option<String>,
     /// `None` when they did not change.
     milestones: Option<Vec<MilestoneInfo>>,
+    /// `None` when they did not change.
+    labels: Option<Vec<Label>>,
     /// Of every list but the events.
     other_etags: BTreeMap<String, String>,
 }
 
-/// Reads the events, the changed issues, the changed comments and the milestones
-/// at the same time. When some fail, all are waited for and the first error in
-/// this order is returned; `client` has the cost of all.
+/// Reads the events, the changed issues, the changed comments, the milestones
+/// and the labels at the same time. When some fail, all are waited for and the
+/// first error in this order is returned; `client` has the cost of all.
 ///
 /// A change made while they run may be in one answer and not in another. None is
 /// lost: each watermark comes from the answer of its own list alone, so what a
@@ -1026,7 +1033,7 @@ fn read_lists(
     known_milestones: usize,
 ) -> Result<Lists> {
     let shared = &*client;
-    let (events, issues, comments, milestones) = thread::scope(|scope| {
+    let (events, issues, comments, milestones, labels) = thread::scope(|scope| {
         let issues =
             scope.spawn(|| ask(shared, |client, etags| read_changed(client, state, etags)));
         let comments = scope.spawn(|| {
@@ -1039,24 +1046,38 @@ fn read_lists(
                 read_milestones(client, &state.etags, known_milestones, etags)
             })
         });
+        let labels = scope.spawn(|| {
+            ask(shared, |client, etags| {
+                read_labels(client, &state.etags, etags)
+            })
+        });
         let events = ask(shared, |client, etags| {
             read_events(client, state, refresh.last_event_id, false, etags)
         });
-        (events, joined(issues), joined(comments), joined(milestones))
+        (
+            events,
+            joined(issues),
+            joined(comments),
+            joined(milestones),
+            joined(labels),
+        )
     });
     // The cost of all counts, also when one of them failed.
     client.join(&events.client);
     client.join(&issues.client);
     client.join(&comments.client);
     client.join(&milestones.client);
+    client.join(&labels.client);
 
     let event_answer = events.answer?;
     let issue_answer = issues.answer?;
     let (comment_answer, comments_since) = comments.answer?;
     let milestone_answer = milestones.answer?;
+    let label_answer = labels.answer?;
     let mut other_etags = issues.etags;
     other_etags.extend(comments.etags);
     other_etags.extend(milestones.etags);
+    other_etags.extend(labels.etags);
     Ok(Lists {
         events: event_answer,
         event_etags: events.etags,
@@ -1064,6 +1085,7 @@ fn read_lists(
         comments: comment_answer,
         comments_since,
         milestones: milestone_answer,
+        labels: label_answer,
         other_etags,
     })
 }
@@ -1191,6 +1213,7 @@ fn fetch_all(
         pull_requests: pull_requests.pull_requests,
         removed: BTreeSet::new(),
         milestones: None,
+        labels: None,
         repository: all.repository,
         blockers: BTreeMap::new(),
         replace_all: true,
@@ -1381,25 +1404,67 @@ fn read_milestones(
     known: usize,
     etags: &mut BTreeMap<String, String>,
 ) -> Result<Option<Vec<MilestoneInfo>>> {
+    let url = |client: &Client<'_>, page| {
+        client.repository_url(&format!(
+            "milestones?state=all&per_page={SHORT_LIST_PAGE}&page={page}"
+        ))
+    };
     // A full page is followed by another one, so that one added after it is
     // seen although no earlier page changes.
-    let pages = known / MILESTONE_PAGE + 1;
+    let pages = known / SHORT_LIST_PAGE + 1;
+    let items = read_short_list(client, Route::Milestones, url, stored, pages, etags)?;
+    items
+        .map(|items| items.iter().map(github::milestone).collect())
+        .transpose()
+}
+
+/// All labels of the repository, or `None` when every page is unchanged since
+/// the `ETag`s `stored`. The store has no list of them, so the `ETag`s say how
+/// many pages there were.
+fn read_labels(
+    client: &mut Client<'_>,
+    stored: &BTreeMap<String, String>,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<Label>>> {
+    let url = |client: &Client<'_>, page| {
+        client.repository_url(&format!("labels?per_page={SHORT_LIST_PAGE}&page={page}"))
+    };
+    let pages = (1..=stored.len())
+        .take_while(|&page| stored.contains_key(&url(client, page)))
+        .count();
+    let items = read_short_list(client, Route::Labels, url, stored, pages, etags)?;
+    items
+        .map(|items| items.iter().map(github::listed_label).collect())
+        .transpose()
+}
+
+/// Every item of a list without a watermark, whose page `n` has the address
+/// `url(n)`, or `None` when its `pages` pages are unchanged since the `ETag`s
+/// `stored`. It ends with a page that is not full, maybe an empty one.
+fn read_short_list<'a>(
+    client: &mut Client<'a>,
+    route: Route,
+    url: impl Fn(&Client<'a>, usize) -> String,
+    stored: &BTreeMap<String, String>,
+    pages: usize,
+    etags: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<Value>>> {
     let mut conditional = true;
     let mut items = Vec::new();
+    // The `ETag` of each page, `None` for a page that came without one.
+    let mut answered = BTreeMap::new();
     let mut page = 1;
-    loop {
-        let url = client.repository_url(&format!(
-            "milestones?state=all&per_page={MILESTONE_PAGE}&page={page}"
-        ));
+    let changed = loop {
+        let url = url(client, page);
         let etag = stored.get(&url).filter(|_| conditional);
-        match client.get(Route::Milestones, &url, etag.map(String::as_str))? {
+        match client.get(route, &url, etag.map(String::as_str))? {
             Page::NotModified => {
                 let Some(etag) = etag else {
                     return Err(Error::Response(format!("{url} answered 304 unasked")));
                 };
-                etags.insert(url, etag.clone());
+                answered.insert(url, Some(etag.clone()));
                 if page >= pages {
-                    return Ok(None);
+                    break None;
                 }
             }
             // The unchanged pages before this one are needed too.
@@ -1412,17 +1477,24 @@ fn read_milestones(
                 items: more, etag, ..
             } => {
                 conditional = false;
-                etags.extend(etag.map(|etag| (url, etag)));
-                let last = more.len() < MILESTONE_PAGE;
+                answered.insert(url, etag);
+                let last = more.len() < SHORT_LIST_PAGE;
                 items.extend(more);
                 if last {
-                    let milestones = items.iter().map(github::milestone).collect::<Result<_>>();
-                    return milestones.map(Some);
+                    break Some(items);
                 }
             }
         }
         page += 1;
-    }
+    };
+    // All or none: a page without one would not be asked for again while the
+    // pages before it are unchanged.
+    let answered: Option<BTreeMap<_, _>> = answered
+        .into_iter()
+        .map(|(url, etag)| Some((url, etag?)))
+        .collect();
+    etags.extend(answered.into_iter().flatten());
+    Ok(changed)
 }
 
 /// All comments of the issues, and the watermark for the next refresh.

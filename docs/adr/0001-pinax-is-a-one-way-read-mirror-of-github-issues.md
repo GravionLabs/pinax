@@ -52,7 +52,7 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
 - Reads are cheap and can be up to 30 s old. A caller that cannot accept that reads live.
 - There is nothing to install, keep running or expose to the network.
 - A change that only shows in events must be picked up from `issues/events`: the `since=` list alone misses sub-issue and blocked-by changes.
-- Renaming a label or a milestone shows in neither request, so the copy can hold the old name until the next full resync (see Open points).
+- Renaming a label or a milestone shows in neither request, so a refresh also reads the lists of both (see Open points).
 - Deletions and transfers of comments stay visible in the copy until the next full resync, and so do those of issues whose number no refresh asks for. A number a refresh asks for, that the copy holds and GraphQL does not know, is confirmed with `GET /repos/{owner}/{repo}/issues/{number}`; `410` and `301` remove it (#243).
 - The store holds the comment text of private repositories; its files are readable by their owner only.
 - Several processes share one store, so the store must handle concurrent access.
@@ -167,7 +167,7 @@ gh project delete $PROJECT --owner GravionLabs
 
 Found while writing; each has a recommendation and is not yet decided unless it says that it is decided or implemented.
 
-1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them. **Implemented:** every refresh reads the milestones (`read_milestones` in `crates/pinax/src/sync/mod.rs`); a renamed label is picked up by the daily full resync.
+1. **Label and milestone renames reach neither request.** Recommendation: store labels and milestones by id, and also list the repository's labels and milestones with an ETag on each refresh. Until then the daily full resync covers them. **Implemented:** every refresh that asks for the lists reads the milestones (`read_milestones` in `crates/pinax/src/sync/mod.rs`) and the labels (`read_labels`, #322), each page with its ETag. A renamed, recolored or redescribed label is matched by its id and changed in the stored issues and pull requests; there is no table of the labels.
 2. **`issues/events` has no `since=`.** Recommendation: read pages newest first down to the last event id seen; if it is not within a fixed number of pages, run a full resync. **Implemented:** `read_events` in `crates/pinax/src/sync/mod.rs`, with the bound `EVENT_PAGES`.
 3. **An ETag belongs to one URL, and `since=` is part of it.** Recommendation: move the watermark only when a response holds changes, to the newest `updated_at` received. **Implemented:** `read_changed` in `crates/pinax/src/sync/mod.rs`; [Refresh and freshness](https://gravionlabs.github.io/pinax/refresh) has the current rule.
 4. **A check fails (offline, rate limit).** Recommendation: a normal read answers from the copy and reports its age; a live read fails. **Decided by #108:** during an outage (GitHub cannot be reached, a server error or a spent quota) a query of the CLI and the MCP server answers from the copy by default, marked with `stale` in the JSON and a line on stderr. Any other failure stays an error, and so does a repository never refreshed.

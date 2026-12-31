@@ -135,13 +135,14 @@
         "charged": {
           "type": "object",
           "description": "The REST requests GitHub charged, those not answered with 304, by route; a further page of a list counts for its list.",
-          "required": ["issues", "events", "comments", "milestones", "blockers"],
+          "required": ["issues", "events", "comments", "milestones", "labels", "blockers"],
           "additionalProperties": false,
           "properties": {
             "issues": { "$ref": "#/$defs/count", "description": "The list of the issues." },
             "events": { "$ref": "#/$defs/count", "description": "The issue events." },
             "comments": { "$ref": "#/$defs/count", "description": "The list of the issue comments." },
             "milestones": { "$ref": "#/$defs/count" },
+            "labels": { "$ref": "#/$defs/count", "description": "The labels of the repository." },
             "blockers": {
               "$ref": "#/$defs/count",
               "description": "Blockers in other repositories, one request each."

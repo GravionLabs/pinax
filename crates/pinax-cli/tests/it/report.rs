@@ -520,7 +520,7 @@ fn sums_refresh_lines_of_four_and_five_columns() -> TestResult {
 
 /// The counts of a report whose refreshes name no request.
 fn no_charged() -> Value {
-    json!({"issues": 0, "events": 0, "comments": 0, "milestones": 0, "blockers": 0})
+    json!({"issues": 0, "events": 0, "comments": 0, "milestones": 0, "labels": 0, "blockers": 0})
 }
 
 /// The sixth column, the charged requests by route, is not in the lines of an
@@ -531,7 +531,7 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     let log = "2026-12-19T07:00:00Z\tgithub.com/o/r\t6\t0\t1\tissues:2,events:1,blockers:2
 2026-12-19T07:01:00Z\tgithub.com/o/r\t4\t0\t4\t-
 2026-12-19T07:02:00Z\tgithub.com/o/r\t5\t2
-2026-12-19T08:00:00Z\tgithub.com/o/s\t3\t0\t0\tissues:1,comments:1,milestones:1
+2026-12-19T08:00:00Z\tgithub.com/o/s\t5\t0\t0\tissues:1,comments:1,milestones:1,labels:2
 2026-12-19T08:01:00Z\tgithub.com/o/r\t2\t0\t1
 2026-12-19T08:02:00Z\tgithub.com/o/r\t9\t0\t0\tpulls:9
 2026-12-19T08:03:00Z\tgithub.com/o/r\t9\t0\t0\tissues:many
@@ -540,9 +540,9 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     fs::write(state.refreshes(DAY), log)?;
 
     let text = state.text(DAY)?;
-    let expected = "\nmirror refreshes: 5, REST calls 20 (6 free), GraphQL points 2\n\
+    let expected = "\nmirror refreshes: 5, REST calls 22 (6 free), GraphQL points 2\n\
                     charged REST requests: issues 3, events 1, comments 1, milestones 1, \
-                    blockers 2; unknown for 2 refreshes\n";
+                    labels 2, blockers 2; unknown for 2 refreshes\n";
     assert!(text.contains(expected), "{expected:?} not in {text}");
     assert_eq!(text.matches("charged REST requests").count(), 1, "{text}");
 
@@ -551,7 +551,7 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     validate(&report, &schema, &schema, "$")?;
     assert_eq!(
         report["mirror"]["charged"],
-        json!({"issues": 3, "events": 1, "comments": 1, "milestones": 1, "blockers": 2})
+        json!({"issues": 3, "events": 1, "comments": 1, "milestones": 1, "labels": 2, "blockers": 2})
     );
     assert_eq!(report["mirror"]["charged_unknown"], 2);
     assert_eq!(report["hours"][1]["mirror"]["charged"]["comments"], 1);
@@ -560,7 +560,10 @@ fn sums_the_charged_requests_per_route_and_counts_the_unknown_refreshes() -> Tes
     let known = "2026-12-19T07:00:00Z\tgithub.com/o/r\t1\t0\t0\tevents:1\n";
     fs::write(state.refreshes(DAY), known)?;
     let text = state.text(DAY)?;
-    assert!(text.contains("milestones 0, blockers 0\n"), "{text}");
+    assert!(
+        text.contains("milestones 0, labels 0, blockers 0\n"),
+        "{text}"
+    );
     Ok(())
 }
 
@@ -637,7 +640,7 @@ fn mirror_refreshes_are_their_own_row_and_leave_the_call_numbers() -> TestResult
         .replacen(
             "revalidated 0)\n\n07:00",
             "revalidated 0)\nmirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6\n\
-             charged REST requests: issues 0, events 0, comments 0, milestones 0, blockers 0; unknown for 3 refreshes\n\
+             charged REST requests: issues 0, events 0, comments 0, milestones 0, labels 0, blockers 0; unknown for 3 refreshes\n\
              mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6\n\n07:00",
             1,
         )
@@ -847,7 +850,7 @@ fn names_the_reasons_and_the_repositories_without_a_mirror() -> TestResult {
     assert!(
         text.contains(
             "mirror refreshes: 3, REST calls 7 (0 free), GraphQL points 6
-charged REST requests: issues 0, events 0, comments 0, milestones 0, blockers 0; unknown for 3 refreshes
+charged REST requests: issues 0, events 0, comments 0, milestones 0, labels 0, blockers 0; unknown for 3 refreshes
 mirror: 0 answers (gh 0, cli 0, mcp 0) for REST calls 7 (0 free), GraphQL points 6
 not from the mirror: 8 calls: no-store 4, no-json 2, field:comments 1, tty 1
 without a mirror: o/c 2, o/a 1, o/b 1 (pinax refresh --repo <owner/repo> creates one, pinax refresh --missing those with 5 calls or more)

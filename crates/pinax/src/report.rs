@@ -165,16 +165,18 @@ pub(crate) enum Route {
     Events,
     Comments,
     Milestones,
+    Labels,
     Blockers,
 }
 
 impl Route {
     /// In the order of the column of the refresh log.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Issues,
         Self::Events,
         Self::Comments,
         Self::Milestones,
+        Self::Labels,
         Self::Blockers,
     ];
 
@@ -184,6 +186,7 @@ impl Route {
             Self::Events => "events",
             Self::Comments => "comments",
             Self::Milestones => "milestones",
+            Self::Labels => "labels",
             Self::Blockers => "blockers",
         }
     }
@@ -200,6 +203,8 @@ pub struct Charged {
     /// The list of the issue comments.
     pub comments: u64,
     pub milestones: u64,
+    /// The labels of the repository.
+    pub labels: u64,
     /// Blockers in other repositories, one request each.
     pub blockers: u64,
 }
@@ -211,6 +216,7 @@ impl Charged {
             Route::Events => self.events,
             Route::Comments => self.comments,
             Route::Milestones => self.milestones,
+            Route::Labels => self.labels,
             Route::Blockers => self.blockers,
         }
     }
@@ -221,6 +227,7 @@ impl Charged {
             Route::Events => &mut self.events,
             Route::Comments => &mut self.comments,
             Route::Milestones => &mut self.milestones,
+            Route::Labels => &mut self.labels,
             Route::Blockers => &mut self.blockers,
         }
     }

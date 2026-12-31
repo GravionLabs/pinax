@@ -46,6 +46,7 @@ fn store(root: &Path, repo: &str, refreshed: Option<u64>, issues: Vec<Issue>) ->
     let mut mirror = Mirror::open_in(root, "github.com", "GravionLabs", repo)?;
     mirror.apply(&Update {
         milestones: None,
+        labels: None,
         repository: None,
         issues,
         comments: Vec::new(),
@@ -317,6 +318,7 @@ fn the_newer_of_the_read_state_and_the_other_store_wins() -> TestResult {
     };
     mirror.apply(&Update {
         milestones: None,
+        labels: None,
         repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
@@ -477,6 +479,7 @@ fn milestones_are_listed_by_title_with_the_numbers_read_as_numbers() -> TestResu
     let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
     mirror.apply(&Update {
         // The numbers run against the order of the titles.
+        labels: None,
         milestones: Some(
             (1..)
                 .zip(ordered.iter().rev())
@@ -811,6 +814,7 @@ fn pull_requests_are_filtered_by_state_and_listed_newest_first() -> TestResult {
     let mut mirror = store(&root.0, "pinax", Some(NOW), Vec::new())?;
     mirror.apply(&Update {
         milestones: None,
+        labels: None,
         repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
@@ -959,6 +963,7 @@ fn the_limit_counts_the_pull_requests_the_filters_leave() -> TestResult {
     let newer = pull_request(1, PullRequestState::Open, "2026-12-04T00:00:00Z");
     mirror.apply(&Update {
         milestones: None,
+        labels: None,
         repository: None,
         issues: Vec::new(),
         comments: Vec::new(),
