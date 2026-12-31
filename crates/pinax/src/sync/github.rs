@@ -7,7 +7,9 @@
 //! without the scope for them costs one more query per refresh that reads issues.
 //! Pull requests are asked in queries of their own, with two connections each:
 //! a page of the full sync and a batch of changed ones about 2 points each.
+//! A page of the daily check, 100 numbers of each kind, costs 1 point.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -610,6 +612,56 @@ impl<'a> Client<'a> {
                 });
             }
         }
+    }
+
+    /// The numbers of all issues and pull requests, with one query per 100 of
+    /// each. A page that lacks anything is an error: a number left out of the
+    /// answer would look like a removed one.
+    pub(super) fn listed_numbers(&mut self) -> Result<BTreeSet<u64>> {
+        let mut numbers = BTreeSet::new();
+        // The lists with a page left, and the cursor before it.
+        let mut left: Vec<(&str, Option<String>)> = vec![("issues", None), ("pullRequests", None)];
+        while !left.is_empty() {
+            let mut parameters = String::new();
+            let mut lists = String::new();
+            let mut variables = json!({ "owner": self.owner, "repo": self.repo });
+            for (name, after) in &left {
+                // Writing to a String cannot fail.
+                let _ = write!(parameters, ", ${name}: String");
+                let _ = writeln!(
+                    lists,
+                    "{name}(first: 100, after: ${name}, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+                      nodes {{ number }} pageInfo {{ hasNextPage endCursor }}
+                    }}"
+                );
+                variables[*name] = json!(after);
+            }
+            let query = format!(
+                "query($owner: String!, $repo: String!{parameters}) {{
+                  rateLimit {{ cost }}
+                  repository(owner: $owner, name: $repo) {{ {lists} }}
+                }}"
+            );
+            let (data, errors) = self.graphql(&query, &variables)?;
+            if !errors.is_empty() {
+                return Err(self.graphql_error(&errors));
+            }
+            let mut further = Vec::new();
+            for (name, _) in left {
+                let incomplete =
+                    || Error::Response(format!("GraphQL: the list of the {name} is incomplete"));
+                let list = &data["repository"][name];
+                for node in nodes(list)? {
+                    numbers.insert(node["number"].as_u64().ok_or_else(incomplete)?);
+                }
+                if list["pageInfo"]["hasNextPage"] != false {
+                    let cursor = next_cursor(list).ok_or_else(incomplete)?;
+                    further.push((name, Some(cursor)));
+                }
+            }
+            left = further;
+        }
+        Ok(numbers)
     }
 
     /// Whether GitHub says that the repository no longer has the issue or pull

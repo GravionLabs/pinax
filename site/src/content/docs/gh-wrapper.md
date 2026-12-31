@@ -125,7 +125,7 @@ The log line of an answered call has the cache result `hit` (`304`) or `miss`.
 
 - The repository is the one named, `<owner>/<repo>` or `<host>/<owner>/<repo>`, else the git remote `gh` takes. As in `gh`, this command does not read `GH_REPO` and has no `-R`.
 - The only other flag is `--jq` (`jq` must be on `PATH`). Any other field (`description`, `isPrivate`, …) or flag (`--web`, `--branch`, `--template`), a URL and a name without its owner run `gh`.
-- The copy reads the repository with each [full resync](/refresh#full-resync), so a renamed repository or default branch is seen after the next one; `GITHUB_QUOTA_CACHE=off` reads live. A copy of an older pinax runs `gh` until its next refresh.
+- The copy reads the repository with each [full resync](/refresh#full-resync), so a renamed repository or default branch is seen after the next one, which can take 7 days; `GITHUB_QUOTA_CACHE=off` reads live. A copy of an older pinax runs `gh` until its next refresh.
 - `defaultBranchRef` runs `gh` when the copy has no default branch: the repository has no branch, or the token of the refresh could not read it (a private repository and a token without `Contents: read`).
 
 The log line of an answered call has the cache result `mirror`.

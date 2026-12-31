@@ -1,6 +1,6 @@
 # ADR 0001: pinax is a one-way read mirror of GitHub issues
 
-- Status: Accepted; amended 2026-12-31 (decided, not yet implemented): see [Amendment: daily check and weekly full resync](#amendment-2026-12-31-daily-check-and-weekly-full-resync)
+- Status: Accepted; amended 2026-12-31 (implemented but for deleted comments): see [Amendment: daily check and weekly full resync](#amendment-2026-12-31-daily-check-and-weekly-full-resync)
 - Date: 2026-12-20
 - Issues: #3, #270
 
@@ -60,7 +60,7 @@ A read that decides a write (a claim, a milestone assignment, a ready mark) read
 
 ## Amendment 2026-12-31: daily check and weekly full resync
 
-- Status: decided on 2026-12-31 by the owner (option C of #270); **not yet implemented**. Until the implementation lands, the text above (a full resync once a day, waiting at most 72 hours under #180) still describes the code.
+- Status: decided on 2026-12-31 by the owner (option C of #270); **implemented** by #324, except that the daily check does not find deleted comments yet: it lists the numbers alone, and deleted comments stay until the next full read. Where the text above names a full resync once a day or a wait of 72 hours (#180), this amendment holds.
 - Scope: this amends the full resync in "Change detection by pull" and "Refresh on demand only", and the Consequences that name the daily full resync. It does not change the rest of the decision.
 
 ### Decision
@@ -89,7 +89,7 @@ One GraphQL point reads 100 issues and 100 pull requests, comment counts include
 - Full read: every 7 days.
 - Waiting for quota: no longer than 9 days after the last full read.
 
-A deleted or transferred item stays in the copy for at most 24 hours. A missed event or a renamed user stays until the next full read, at most 7 days (9 days while the quota is low).
+A deleted or transferred item stays in the copy for at most 24 hours, unless GitHub answers `404` for it: that one is kept until the next full read. A missed event or a renamed user stays until the next full read, at most 7 days (9 days while the quota is low).
 
 ## Alternatives
 

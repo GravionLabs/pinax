@@ -13,6 +13,8 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 When the marks are all that makes a refresh due (the copy is younger than `--max-age`, no full resync is due, and only numbers are marked), it reads the marked issues and pull requests with GraphQL and asks for [none of the lists](#what-a-refresh-reads), so that several writes of one agent do not pay for the lists each time. The issues a marked, merged pull request closes are read too, and the [blockers in other repositories](#blockers-in-other-repositories) of the issues it read.
 
+A due [check for removed issues](#the-daily-check) does not make it read the lists; the next refresh of the lists does that check.
+
 Such a read does not move the time of the last refresh (`as_of` of a query stays), the watermarks, the `ETag`s or the last event, so the next refresh of the lists sees every change since the last one that asked them. Until then, what only the lists carry is as old as that refresh:
 
 - **comments**, also one just written through the wrapper: `show`, `search` and the MCP tools do not have it yet. `gh issue view --comments` and `--json comments` read [comments live](/gh-wrapper#issue-comments-read-live) and have it,
@@ -127,19 +129,25 @@ A refresh reads the Projects each issue is in, up to the field `Status` of each:
 
 The token needs the scope `read:project`, which the default `gh auth login` token does not have; add it with `gh auth refresh -s read:project`. Without it the refresh still succeeds, the Status stays unknown, `pinax status` says so once in its text and sets `project_scope_missing` in its JSON. Turn the reading off with [`project-status = false`](/configuration#configuration-file).
 
-A change of a Status does not change the `updatedAt` of the issue; a refresh learns of it from the issue events. After the scope is added, the Status of unchanged issues fills in with the next full resync (`pinax refresh --full`).
+A change of a Status does not change the `updatedAt` of the issue; a refresh learns of it from the issue events. After the scope is added, the Status of unchanged issues fills in with the next [full resync](#full-resync), which can take 7 days; `pinax refresh --full` runs it at once.
 
 ## Deleted and transferred issues
 
-A deleted or transferred issue leaves the copy with the first refresh that asks for its number: after `gh issue delete` or `gh issue transfer` through the [wrapper](/gh-wrapper#writes-mark-the-mirror-stale), which mark it, or when an issue event or the list of the changed issues names it. The same holds for a pull request the copy has.
+A deleted or transferred issue leaves the copy with the first refresh that asks for its number: after `gh issue delete` or `gh issue transfer` through the [wrapper](/gh-wrapper#writes-mark-the-mirror-stale), which mark it, or when an issue event or the list of the changed issues names it. Otherwise the [daily check](#the-daily-check) finds it. The same holds for a pull request the copy has.
 
 GraphQL does not know such a number, and neither does it know a new one for a moment. So for a number the copy holds, the refresh asks `GET /repos/{owner}/{repo}/issues/{number}`: `410` (deleted) and `301` (transferred) remove it, with its comments, its links and its entry in the search index. The issues that were linked to it are read again. Every other answer keeps it, or fails the refresh as for any request. `404` keeps it too: GitHub answers that for a number it does not know, and also for an issue that was moved to, or deleted from, a repository the token cannot read.
 
-An issue no refresh asks for, and one that answered `404`, leaves with the next [full resync](#full-resync).
+One that answered `404` leaves with the next [full resync](#full-resync).
+
+### The daily check
+
+24 hours after the last check or full resync, the next refresh of the lists also lists the numbers of all issues and pull requests, with one GraphQL query per 100 issues and 100 pull requests (1 point each). A number the copy held before and GitHub does not list is asked for over REST as above, and removed only when the answer is `410` or `301`; one that still answers is kept. The check runs also while [the quota is low](#the-quota-reserve).
+
+When a page of the listing fails or lacks anything, the refresh fails like for any other request: nothing is removed, and the next refresh checks again. The time of the last check is in the file `last-check` beside `store.db`. The check does not see deleted comments.
 
 ## Full resync
 
-All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), once a day (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), every 7 days (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 
@@ -149,9 +157,9 @@ A failed refresh leaves the copy unchanged.
 
 ### The quota reserve
 
-A full resync is the most expensive refresh. When it is due only because a day has passed, the refresh first asks `GET /rate_limit`, which GitHub does not count against the quota and which is not in the cost. No other refresh asks it. When less than 20 % of the limit of `core` or of `graphql` remains, the refresh is incremental and the full resync stays due: it runs with the first refresh after both are at 20 % or more again. A full resync more than 72 hours after the last one runs whatever is left. There is no setting for either value.
+A full resync is the most expensive refresh. When it is due only because 7 days have passed, the refresh first asks `GET /rate_limit`, which GitHub does not count against the quota and which is not in the cost. No other refresh asks it. When less than 20 % of the limit of `core` or of `graphql` remains, the refresh is incremental and the full resync stays due: it runs with the first refresh after both are at 20 % or more again. A full resync more than 9 days after the last one runs whatever is left. There is no setting for either value.
 
-Until it runs, deleted comments stay in the copy, and so do the [deleted and transferred issues](#deleted-and-transferred-issues) no refresh asked for. [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 24 hours after the last full resync.
+Until it runs, deleted comments stay in the copy, and so does [what else only a full resync finds](#how-long-a-change-can-stay-unseen). [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 7 days after the last full resync.
 
 The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
 
@@ -177,6 +185,24 @@ A refresh also reads the state of each blocker that an open issue has in another
 Each query answers with `as_of`, the time of the last refresh of the oldest copy it read (`null`: never refreshed). This includes the copy of another repository that a link led into; a query does not refresh that one.
 
 A read that decides a write, for example claiming an issue, should read GitHub live.
+
+### How long a change can stay unseen
+
+Nothing runs without a reader, so each time below is that of the first refresh after it. "Next refresh" means one that [reads the lists](#what-a-refresh-reads).
+
+| Change on GitHub | Seen by | Stays in the copy at most |
+| --- | --- | --- |
+| New or edited issue, pull request or comment | next refresh | `max-age` (30 seconds) |
+| Changed parent, sub-issue, blocker or Project Status | next refresh, from the issue events | `max-age` |
+| Renamed, changed or deleted milestone; renamed, recolored or redescribed label | next refresh | `max-age` |
+| Deleted or transferred issue or pull request | next refresh when something [asks for its number](#deleted-and-transferred-issues), else the [daily check](#the-daily-check) | 24 hours |
+| Deleted or transferred issue that answers `404` | [full resync](#full-resync) | 7 days |
+| Deleted comment | full resync | 7 days |
+| A change whose issue event was missed | full resync | 7 days |
+| Project Status of unchanged issues after the scope was added | full resync | 7 days |
+| Renamed user, repository data such as the default branch | full resync | 7 days |
+
+The 7 days are up to 9 while [the quota is low](#the-quota-reserve). `pinax refresh --full` brings all of it at once.
 
 ## Cost
 

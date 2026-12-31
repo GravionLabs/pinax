@@ -8,14 +8,20 @@
 //! A watermark stays while the answer of its list is one page, so that the next
 //! refresh asks the same URL and its `ETag` still applies. What the list names
 //! again is known by then. It moves with a second page and at a full resync.
-//! Once a day all issues and comments are read again, which also covers what
-//! these requests do not report (deletions and transfers).
-//! While less than a fifth of the quota is left, that daily read waits, for
-//! 72 hours after the last one at most, and the refresh is incremental.
+//! Every 7 days all issues and comments are read again, which also covers what
+//! these requests do not report. While less than a fifth of the quota is left,
+//! that full read waits, for 9 days after the last one at most, and the refresh
+//! is incremental.
+//!
+//! In between, an incremental refresh lists the numbers of all issues and pull
+//! requests once a day: one the store holds and GitHub no longer lists may be
+//! deleted or transferred. The time of this check is a file beside the database
+//! (see `check`).
 //!
 //! A deleted or transferred issue leaves the copy earlier when a refresh asks
-//! for its number: what GraphQL does not know of the numbers the store holds is
-//! confirmed over REST, and the issues linked to a removed one are read again.
+//! for its number and GraphQL does not know it. Either way the number is
+//! confirmed over REST before it is removed, and the issues linked to a removed
+//! one are read again.
 //!
 //! A full resync reads the issues, the pull requests and the comments at the
 //! same time, after the events. The five lists of an incremental refresh are
@@ -48,6 +54,7 @@
 //! further such failure doubles.
 
 mod account;
+mod check;
 mod failure;
 mod github;
 mod limit;
@@ -81,9 +88,13 @@ use crate::store::{
 /// finish removing an unfilled store.
 const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
-const FULL_RESYNC_AFTER: Duration = Duration::from_hours(24);
+/// A full resync is due this long after the last one.
+pub const FULL_RESYNC_AFTER: Duration = Duration::from_hours(7 * 24);
 /// A due full resync waits for quota no longer than this after the last one.
-const FULL_RESYNC_LATEST: Duration = Duration::from_hours(72);
+pub const FULL_RESYNC_LATEST: Duration = Duration::from_hours(9 * 24);
+/// A check for removed issues and pull requests is due this long after the last
+/// one, or after the last full resync.
+const CHECK_AFTER: Duration = Duration::from_hours(24);
 /// The page of the events and of the changed issues. With 100 entries they are
 /// the slowest requests of a refresh, also when the answer is `304`.
 const CHANGE_PAGE: usize = 30;
@@ -508,11 +519,12 @@ impl Mirror {
             });
         }
         let alone = self.reads_marked_alone(options, &stale, now)?;
+        let check = !alone && self.needs_check(now)?;
         let mut client = Client::new(api, token.clone(), &owner, &repo, project_status);
         let fetched = if alone {
             self.fetch_marked(&mut client, stale)
         } else {
-            self.fetch(&mut client, options.full, stale, now)
+            self.fetch(&mut client, options.full, check, stale, now)
         };
         let fetched = self.complete(&mut client, fetched);
         // A record that cannot be written changes nothing else.
@@ -560,6 +572,11 @@ impl Mirror {
             }
         };
         failure::remove(self.path());
+        // A full resync has its time in the store. Without the record the next
+        // refresh checks again.
+        if check && outcome == Outcome::Incremental {
+            let _ = check::write(self.path(), now);
+        }
         record.remove_passed(environment.now());
         pause.end();
         // Without the lock, a first refresh that failed may be removing this
@@ -628,6 +645,17 @@ impl Mirror {
         Ok(due.then_some(stale))
     }
 
+    /// Whether a refresh of the lists at `now` looks for removed issues too.
+    fn needs_check(&self, now: SystemTime) -> Result<bool> {
+        let last_full = self.sync_state()?.last_full_resync;
+        let last_check = check::read(self.path());
+        Ok(is_check_due(
+            last_check.as_deref(),
+            last_full.as_deref(),
+            now,
+        ))
+    }
+
     /// Whether a refresh at `now` reads the marked numbers alone: the marks
     /// are all that makes it due, and they name numbers. A copy that is young
     /// got its lists short enough ago.
@@ -655,7 +683,7 @@ impl Mirror {
             issues,
             pull_requests,
             removed,
-        } = self.read_with_closed(client, &changed, &marks)?;
+        } = self.read_with_closed(client, &changed, &marks, &BTreeSet::new())?;
         let update = Update {
             issues,
             comments: Vec::new(),
@@ -693,12 +721,14 @@ impl Mirror {
     /// marked pull request that is merged closes: the merge of one the store
     /// did not have marks its number alone, the issues it closed are known just
     /// now, and an event may not name them yet. Also finds what GitHub no
-    /// longer has of them, and reads the issues linked to that.
+    /// longer has of them and of the `unlisted` numbers, and reads the issues
+    /// linked to that.
     fn read_with_closed(
         &self,
         client: &mut Client<'_>,
         changed: &Changed,
         marks: &Stale,
+        unlisted: &BTreeSet<u64>,
     ) -> Result<Read> {
         let (mut issues, pull_requests) = read_listed(client, changed)?;
         let (_, _, repo) = self.names();
@@ -718,6 +748,7 @@ impl Mirror {
         let mut asked: BTreeSet<u64> = closed;
         asked.extend(&changed.issues);
         asked.extend(&changed.pull_requests);
+        asked.extend(unlisted);
         let read: BTreeSet<u64> = issues
             .iter()
             .map(|issue| issue.number)
@@ -735,9 +766,9 @@ impl Mirror {
         })
     }
 
-    /// Which of the `unread` numbers, which GraphQL did not know, the store
-    /// holds and GitHub no longer has. A number the store does not hold may be
-    /// a new one, and is not asked for.
+    /// Which of the `unread` numbers, which GraphQL did not know or not list,
+    /// the store holds and GitHub no longer has. A number the store does not hold
+    /// may be a new one, and is not asked for.
     fn find_removed<'a>(
         &self,
         client: &mut Client<'_>,
@@ -754,11 +785,20 @@ impl Mirror {
         Ok(removed)
     }
 
-    /// Reads what changed; writes nothing.
+    /// The numbers the store holds and GitHub does not list.
+    fn find_unlisted(&self, client: &mut Client<'_>) -> Result<BTreeSet<u64>> {
+        // Before the listing: a number stored meanwhile may be newer than it.
+        let held = self.numbers()?;
+        Ok(unlisted(&held, &client.listed_numbers()?))
+    }
+
+    /// Reads what changed, and with `check` also looks for what was removed
+    /// unless everything is read; writes nothing.
     fn fetch(
         &self,
         client: &mut Client<'_>,
         full: bool,
+        check: bool,
         marks: Stale,
         now: SystemTime,
     ) -> Result<(Outcome, Update)> {
@@ -790,6 +830,11 @@ impl Mirror {
             );
         }
 
+        let unlisted = if check {
+            self.find_unlisted(client)?
+        } else {
+            BTreeSet::new()
+        };
         let mut changed = lists.events.changed;
         self.add_differing(&lists.issues.items, &mut changed)?;
         // A marked number is read even when neither request names it.
@@ -798,7 +843,7 @@ impl Mirror {
             issues,
             pull_requests,
             removed,
-        } = self.read_with_closed(client, &changed, &marks)?;
+        } = self.read_with_closed(client, &changed, &marks, &unlisted)?;
         let mut etags = lists.event_etags;
         etags.extend(lists.other_etags);
         // GraphQL may answer with an older state than the list had, or not
@@ -1594,6 +1639,24 @@ fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
     last <= before(now, FULL_RESYNC_AFTER).as_str() || last > rfc3339(now).as_str()
 }
 
+/// Whether a check for removed issues and pull requests is due: neither the
+/// last check nor the last full resync, which finds them too, is younger than
+/// [`CHECK_AFTER`]. A time in the future is a clock that was set back.
+fn is_check_due(last_check: Option<&str>, last_full: Option<&str>, now: SystemTime) -> bool {
+    let (oldest, newest) = (before(now, CHECK_AFTER), rfc3339(now));
+    // Timestamps of one format sort as text.
+    !last_check
+        .into_iter()
+        .chain(last_full)
+        .any(|last| last > oldest.as_str() && last <= newest.as_str())
+}
+
+/// The numbers of the copy, `held` before GitHub was asked, that are not among
+/// those it `listed`: the candidates for a removal.
+fn unlisted(held: &BTreeSet<u64>, listed: &BTreeSet<u64>) -> BTreeSet<u64> {
+    held.difference(listed).copied().collect()
+}
+
 /// Whether a due full resync may wait for quota. Not the first one, not the one
 /// a migration forces (both have no `last`), not after the clock was set back,
 /// and not when the last one is more than [`FULL_RESYNC_LATEST`] old.
@@ -1656,5 +1719,60 @@ mod tests {
         assert_eq!(at(0), "1970-01-01T00:00:00Z");
         assert_eq!(at(951_827_696), "2000-02-29T12:34:56Z");
         assert_eq!(at(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
+
+    /// 2026-12-20T12:00:00Z
+    fn noon() -> SystemTime {
+        UNIX_EPOCH + Duration::from_hours(499_380)
+    }
+
+    #[test]
+    fn a_full_resync_is_due_after_7_days_and_waits_until_9() {
+        for (last, due, waits) in [
+            (None, true, false),
+            (Some("2026-12-20T12:00:00Z"), false, true),
+            (Some("2026-12-13T12:00:01Z"), false, true),
+            (Some("2026-12-13T12:00:00Z"), true, true),
+            (Some("2026-12-11T12:00:00Z"), true, true),
+            (Some("2026-12-11T11:59:59Z"), true, false),
+            // A clock that was set back.
+            (Some("2026-12-20T12:00:01Z"), true, false),
+        ] {
+            assert_eq!(is_full_resync_due(last, noon()), due, "{last:?}");
+            assert_eq!(may_wait(last, noon()), waits, "{last:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_is_due_24_hours_after_the_last_check_or_full_resync() {
+        let old = Some("2026-12-15T00:00:00Z");
+        let day = Some("2026-12-19T12:00:00Z");
+        let young = Some("2026-12-19T12:00:01Z");
+        let future = Some("2026-12-20T12:00:01Z");
+        for (check, full, due) in [
+            (None, None, true),
+            (None, young, false),
+            (None, day, true),
+            (young, old, false),
+            (day, old, true),
+            (old, young, false),
+            (future, old, true),
+            (future, young, false),
+            // A damaged record.
+            (Some(""), old, true),
+            (Some("not a time"), old, true),
+        ] {
+            assert_eq!(is_check_due(check, full, noon()), due, "{check:?} {full:?}");
+        }
+    }
+
+    #[test]
+    fn only_held_numbers_that_are_not_listed_are_candidates() {
+        let set = |numbers: &[u64]| numbers.iter().copied().collect::<BTreeSet<_>>();
+
+        assert_eq!(unlisted(&set(&[1, 2, 3]), &set(&[1, 3, 9])), set(&[2]));
+        assert_eq!(unlisted(&set(&[1, 2]), &set(&[1, 2])), set(&[]));
+        assert_eq!(unlisted(&set(&[]), &set(&[1])), set(&[]));
+        assert_eq!(unlisted(&set(&[1, 2]), &set(&[])), set(&[1, 2]));
     }
 }

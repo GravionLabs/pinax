@@ -135,6 +135,9 @@ struct Request {
     body: String,
 }
 
+/// A change of an answer.
+type Change = fn(&mut Value);
+
 #[derive(Default)]
 struct Data {
     /// The only token with access to the repository.
@@ -149,6 +152,12 @@ struct Data {
     /// Numbers that the queries by number do not know, although the lists have
     /// them.
     unknown: BTreeSet<u64>,
+    /// Numbers the list of all numbers leaves out, although GitHub has them.
+    unlisted: BTreeSet<u64>,
+    /// How many numbers of each kind a page of that list has; all when `0`.
+    listing_page: usize,
+    /// Changes the answer with a page of that list.
+    listing_change: Option<Change>,
     /// The status of `GET /repos/o/r/issues/n` for a number GitHub no longer
     /// has: `410` deleted, `301` transferred.
     gone: BTreeMap<u64, u16>,
@@ -802,6 +811,15 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
             "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository" }],
         });
     }
+    if query.contains(LISTING_QUERY) {
+        let mut answer = json!({
+            "data": { "rateLimit": rate_limit, "repository": listing_page(data, query, variables) },
+        });
+        if let Some(change) = data.listing_change {
+            change(&mut answer);
+        }
+        return answer;
+    }
     let refusal = data
         .projects_refused
         .filter(|_| query.contains("projectItems("));
@@ -859,6 +877,42 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
         Value::Object(repository)
     };
     json!({ "data": { "rateLimit": rate_limit, "repository": repository }, "errors": errors })
+}
+
+/// What only the query for the numbers of all issues and pull requests has.
+const LISTING_QUERY: &str = "nodes { number }";
+
+/// A page of the numbers of each kind the query asks for.
+fn listing_page(data: &Data, query: &str, variables: &Value) -> Value {
+    let mut repository = serde_json::Map::new();
+    let issues: Vec<u64> = data.issues.keys().copied().collect();
+    let pull_requests: Vec<u64> = data.pull_requests.keys().copied().collect();
+    for (name, numbers) in [("issues", issues), ("pullRequests", pull_requests)] {
+        if !query.contains(&format!("{name}(first: 100")) {
+            continue;
+        }
+        let numbers: Vec<_> = numbers
+            .into_iter()
+            .filter(|number| !data.unlisted.contains(number))
+            .collect();
+        let start: usize = variables[name]
+            .as_str()
+            .and_then(|after| after.parse().ok())
+            .unwrap_or(0);
+        let size = if data.listing_page == 0 {
+            100
+        } else {
+            data.listing_page
+        };
+        let end = numbers.len().min(start + size);
+        let nodes: Vec<_> = numbers[start..end]
+            .iter()
+            .map(|number| json!({ "number": number }))
+            .collect();
+        let page = json!({ "hasNextPage": end < numbers.len(), "endCursor": end.to_string() });
+        repository.insert(name.to_owned(), json!({ "nodes": nodes, "pageInfo": page }));
+    }
+    Value::Object(repository)
 }
 
 /// The newest `updatedAt` of an issue, as the queries of a full sync ask it.
@@ -1530,7 +1584,7 @@ fn a_label_renamed_during_a_full_resync_is_stored_with_its_new_name() -> TestRes
     fixture.server.data().after_pull_requests = Some(|data| {
         data.label_changes = [("a", json!({ "name": "z" }))].into();
     });
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
@@ -1622,7 +1676,7 @@ fn a_full_resync_stores_the_repository_and_an_incremental_refresh_keeps_it() -> 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
     assert_eq!(fixture.mirror()?.repository()?, main);
 
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
     let trunk = Some(repository_info(Some("trunk")));
     assert_eq!(fixture.mirror()?.repository()?, trunk);
@@ -1641,7 +1695,7 @@ fn a_repository_without_a_branch_is_stored_and_an_incomplete_answer_is_not() -> 
     assert!(fixture.mirror()?.issue(1)?.is_some());
 
     fixture.server.data().repository = Some(fake_repository(None));
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
     fixture.refresh()?;
     assert_eq!(fixture.mirror()?.repository()?, Some(repository_info(None)));
     Ok(())
@@ -2437,11 +2491,11 @@ fn a_full_resync_removes_an_issue_the_server_no_longer_returns() -> TestResult {
 }
 
 #[test]
-fn a_full_resync_runs_once_a_day() -> TestResult {
+fn a_full_resync_runs_every_7_days() -> TestResult {
     let fixture = Fixture::synced()?;
     fixture.server.data().issues.remove(&2);
 
-    fixture.environment.wait(23 * 60 * 60);
+    fixture.environment.wait((7 * 24 - 1) * 60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
     fixture.environment.wait(60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
@@ -3957,7 +4011,7 @@ fn a_full_resync_reads_all_pull_requests_and_removes_one_github_no_longer_has() 
     );
 
     fixture.server.data().pull_requests.remove(&4);
-    fixture.environment.wait(24 * 60 * 60);
+    fixture.environment.wait(7 * 24 * 60 * 60);
     assert_eq!(fixture.refresh()?.outcome, Outcome::Full);
 
     assert_eq!(pull_requests(&fixture)?, [(5, PullRequestState::Closed)]);
@@ -5811,7 +5865,8 @@ fn asks_the_quota(requests: &[Request]) -> usize {
 }
 
 /// A synced copy whose full resync is `hours` old at the next refresh, with
-/// issue 2 gone on GitHub, which only a full resync notices.
+/// issue 2 gone on GitHub, which answers `404` for it: only a full resync removes
+/// it then.
 fn aged_resync(hours: u64) -> Result<Fixture, Box<dyn Error + Send + Sync>> {
     let fixture = Fixture::synced()?;
     let last = fixture
@@ -5831,15 +5886,16 @@ fn aged_resync(hours: u64) -> Result<Fixture, Box<dyn Error + Send + Sync>> {
 fn a_due_full_resync_waits_while_a_quota_is_below_a_fifth() -> TestResult {
     for (core, graphql) in [(999, 5000), (5000, 999), (0, 0)] {
         let case = format!("core {core}, graphql {graphql}");
-        let fixture = aged_resync(24)?;
+        let fixture = aged_resync(7 * 24)?;
         fixture.server.data().rate_limit = Some(quota(core, graphql));
         let before = fixture.mirror()?.sync_state()?.last_full_resync;
 
         let refresh = fixture.refresh()?;
 
         assert_eq!(refresh.outcome, Outcome::Incremental, "{case}");
-        // The five lists; the question for the quota is free.
-        assert_eq!(refresh.cost.rest_calls, 5, "{case}");
+        // The five lists and the confirmation of issue 2, which the check that
+        // is due too does not find; the question for the quota is free.
+        assert_eq!(refresh.cost.rest_calls, 6, "{case}");
         assert_eq!(asks_the_quota(&fixture.server.take_requests()), 1, "{case}");
         let mirror = fixture.mirror()?;
         assert!(mirror.issue(2)?.is_some(), "{case}");
@@ -5854,9 +5910,9 @@ fn a_due_full_resync_waits_while_a_quota_is_below_a_fifth() -> TestResult {
 }
 
 #[test]
-fn a_full_resync_more_than_72_hours_old_runs_whatever_is_left() -> TestResult {
+fn a_full_resync_more_than_9_days_old_runs_whatever_is_left() -> TestResult {
     for (seconds_more, expected) in [(0, Outcome::Incremental), (1, Outcome::Full)] {
-        let fixture = aged_resync(72)?;
+        let fixture = aged_resync(9 * 24)?;
         fixture.environment.wait(seconds_more);
         fixture.server.data().rate_limit = Some(quota(0, 0));
 
@@ -5874,7 +5930,7 @@ fn an_answer_without_the_quota_does_not_hold_the_full_resync_back() -> TestResul
         Some(json!("no quota")),
     ] {
         let case = format!("{answer:?}");
-        let fixture = aged_resync(24)?;
+        let fixture = aged_resync(7 * 24)?;
         fixture.server.data().rate_limit = answer;
 
         let refresh = fixture.refresh()?;
@@ -5887,7 +5943,7 @@ fn an_answer_without_the_quota_does_not_hold_the_full_resync_back() -> TestResul
 
 #[test]
 fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> TestResult {
-    let fixture = aged_resync(24)?;
+    let fixture = aged_resync(7 * 24)?;
     fixture.server.data().refusals = vec![Refused::new("/rate_limit", 429, "", "too many")];
 
     assert!(fixture.refresh().is_err());
@@ -5895,8 +5951,8 @@ fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> Tes
     assert_eq!(fixture.server.take_requests().len(), 1);
     assert_eq!(records(&fixture, "github.com")?.len(), 1);
     let (at, reason) = last_failure(&fixture)?;
-    // 24 hours and 31 s after the start of the first day.
-    assert_eq!(at.as_deref(), Some("2026-12-21T00:00:31Z"));
+    // 7 days and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-27T00:00:31Z"));
     let reason = reason.ok_or("no reason")?;
     assert!(reason.contains("429 too many"), "{reason}");
     Ok(())
@@ -5904,7 +5960,7 @@ fn a_refused_question_for_the_quota_fails_the_refresh_and_sends_no_more() -> Tes
 
 #[test]
 fn a_due_full_resync_that_cannot_ask_for_the_quota_is_recorded() -> TestResult {
-    let mut fixture = aged_resync(25)?;
+    let mut fixture = aged_resync(7 * 24 + 1)?;
     // Nothing listens there once the listener is dropped.
     let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     fixture
@@ -5915,8 +5971,8 @@ fn a_due_full_resync_that_cannot_ask_for_the_quota_is_recorded() -> TestResult {
     assert!(fixture.refresh().is_err());
 
     let (at, reason) = last_failure(&fixture)?;
-    // 25 hours and 31 s after the start of the first day.
-    assert_eq!(at.as_deref(), Some("2026-12-21T01:00:31Z"));
+    // 7 days, an hour and 31 s after the start of the first day.
+    assert_eq!(at.as_deref(), Some("2026-12-27T01:00:31Z"));
     let reason = reason.ok_or("no reason")?;
     assert!(reason.contains("/rate_limit"), "{reason}");
     Ok(())
@@ -5940,7 +5996,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
     // `--full`, a whole-repository mark and a migration, which all leave the
     // age aside.
     for case in ["--full", "mark", "migration"] {
-        let fixture = aged_resync(24)?;
+        let fixture = aged_resync(7 * 24)?;
         low(&fixture);
         fixture.environment.wait(31);
         let mut mirror = fixture.mirror()?;
@@ -5960,7 +6016,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
     }
 
     // The events no longer reach the last one seen.
-    let fixture = aged_resync(24)?;
+    let fixture = aged_resync(7 * 24)?;
     low(&fixture);
     {
         let mut data = fixture.server.data();
@@ -5974,7 +6030,7 @@ fn a_full_resync_that_was_not_due_by_age_alone_does_not_wait_for_quota() -> Test
 
 #[test]
 fn a_refresh_without_a_due_full_resync_does_not_ask_for_the_quota() -> TestResult {
-    let fixture = aged_resync(23)?;
+    let fixture = aged_resync(7 * 24 - 1)?;
 
     assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
 
@@ -6482,5 +6538,211 @@ fn a_stored_pull_request_github_no_longer_has_leaves_the_copy() -> TestResult {
     assert!(fixture.mirror()?.stale()?.is_empty());
     let requests = fixture.server.take_requests();
     assert_eq!(confirmations(&requests, 4), 1);
+    Ok(())
+}
+
+/// How many queries listed the numbers of all issues and pull requests.
+fn listings(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.body.contains(LISTING_QUERY))
+        .count()
+}
+
+/// The seconds of `hours`, less the 31 that [`Fixture::refresh`] waits.
+fn until_refresh_after(hours: u64) -> u64 {
+    hours * 60 * 60 - 31
+}
+
+#[test]
+fn an_issue_that_was_deleted_or_transferred_is_gone_after_the_next_check() -> TestResult {
+    for status in [410, 301] {
+        let fixture = linked_issue()?;
+        remove_issue_2(&mut fixture.server.data(), status);
+        fixture.refresh()?;
+        assert!(fixture.mirror()?.issue(2)?.is_some(), "no check is due");
+        assert_eq!(listings(&fixture.server.take_requests()), 0);
+        fixture.environment.wait(until_refresh_after(24));
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+        assert_issue_2_is_gone(&fixture)?;
+        assert!(fixture.mirror()?.issue(1)?.is_some());
+        let requests = fixture.server.take_requests();
+        assert_eq!(listings(&requests), 1, "{status}");
+        assert_eq!(confirmations(&requests, 2), 1, "{status}");
+        // By REST only the five lists of every refresh and the confirmation.
+        let gets = requests.iter().filter(|request| request.method == "GET");
+        assert_eq!(gets.count(), 6, "{status}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_github_no_longer_has_is_gone_after_the_next_check() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        data.pull_requests.remove(&4);
+        data.gone.insert(4, 410);
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(pull_requests(&fixture)?, []);
+    assert!(fixture.mirror()?.issue(2)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_number_that_is_only_missing_from_the_list_is_kept() -> TestResult {
+    let fixture = linked_issue()?;
+    fixture.server.data().unlisted = BTreeSet::from([2, 4]);
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(fixture.mirror()?.comments(2)?.len(), 1);
+    assert!(fixture.mirror()?.issue(2)?.is_some());
+    assert_eq!(pull_requests(&fixture)?, [(4, PullRequestState::Open)]);
+    let requests = fixture.server.take_requests();
+    assert_eq!(confirmations(&requests, 2), 1);
+    assert_eq!(confirmations(&requests, 4), 1);
+    Ok(())
+}
+
+#[test]
+fn a_check_reads_every_page_and_a_list_that_ended_is_not_asked_again() -> TestResult {
+    let fixture = linked_issue()?;
+    {
+        let mut data = fixture.server.data();
+        // Issues 1 to 3 and pull request 4.
+        data.listing_page = 1;
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    let refresh = fixture.refresh()?;
+
+    let requests = fixture.server.take_requests();
+    let asked: Vec<bool> = requests
+        .iter()
+        .filter(|request| request.body.contains(LISTING_QUERY))
+        .map(|request| request.body.contains("pullRequests("))
+        .collect();
+    assert_eq!(asked, [true, false, false]);
+    assert_eq!(refresh.cost.graphql_points, 3);
+    for number in 1..=4 {
+        assert_eq!(confirmations(&requests, number), 0, "{number}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_check_that_finds_nothing_runs_again_after_24_hours_only() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(until_refresh_after(24));
+    for (hours, expected) in [(0, 1), (0, 0), (23, 0), (1, 1), (0, 0)] {
+        fixture.environment.wait(hours * 60 * 60);
+
+        assert_eq!(fixture.refresh()?.outcome, Outcome::Incremental);
+
+        let requests = fixture.server.take_requests();
+        assert_eq!(listings(&requests), expected, "{hours}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_full_resync_counts_as_a_check() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(until_refresh_after(24));
+    full_refresh(&fixture)?;
+    assert_eq!(listings(&fixture.server.take_requests()), 0);
+
+    fixture.refresh()?;
+
+    assert_eq!(listings(&fixture.server.take_requests()), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_or_partial_listing_removes_nothing_and_the_check_stays_due() -> TestResult {
+    let refused = |status| Refused::new(LISTING_QUERY, status, "", "down");
+    let changes: [(&str, Change); 6] = [
+        ("an error beside the data", |answer| {
+            answer["errors"] = json!([{ "type": "INTERNAL", "message": "timeout" }]);
+        }),
+        ("a node without a number", |answer| {
+            answer["data"]["repository"]["issues"]["nodes"][0] = Value::Null;
+        }),
+        ("no list of pull requests", |answer| {
+            answer["data"]["repository"]["pullRequests"] = Value::Null;
+        }),
+        ("no nodes", |answer| {
+            answer["data"]["repository"]["issues"]["nodes"] = Value::Null;
+        }),
+        ("a further page without a cursor", |answer| {
+            answer["data"]["repository"]["issues"]["pageInfo"] = json!({ "hasNextPage": true });
+        }),
+        ("no word on a further page", |answer| {
+            answer["data"]["repository"]["issues"]["pageInfo"] = Value::Null;
+        }),
+    ];
+    let failures = [("500", Some(refused(500)), None)]
+        .into_iter()
+        .chain(changes.map(|(case, change)| (case, None, Some(change))));
+    for (case, refusal, change) in failures {
+        let fixture = linked_issue()?;
+        remove_issue_2(&mut fixture.server.data(), 410);
+        {
+            let mut data = fixture.server.data();
+            data.refusals = refusal.into_iter().collect();
+            data.listing_change = change;
+        }
+        fixture.environment.wait(until_refresh_after(24));
+
+        assert!(fixture.refresh().is_err(), "{case}");
+
+        assert!(fixture.mirror()?.issue(2)?.is_some(), "{case}");
+        let requests = fixture.server.take_requests();
+        assert_eq!(confirmations(&requests, 2), 0, "{case}");
+
+        {
+            let mut data = fixture.server.data();
+            data.refusals.clear();
+            data.listing_change = None;
+        }
+        forced(&fixture, &fixture.environment, "r")?;
+        assert_issue_2_is_gone(&fixture)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_young_copy_with_marked_numbers_leaves_a_due_check_to_the_next_refresh() -> TestResult {
+    let fixture = Fixture::synced()?;
+    fixture.environment.wait(until_refresh_after(24) - 10);
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    // The copy is 11 s old and the last full resync 24 hours and more.
+    fixture.environment.wait(11);
+    fixture.mirror()?.mark_stale(&[2])?;
+    let last_check = fixture.root.0.join("github.com/o/r/last-check");
+    // As if the refresh before had not checked.
+    fs::remove_file(&last_check)?;
+
+    young_refresh(&fixture)?;
+
+    let requests = fixture.server.take_requests();
+    assert_eq!(asked(&requests, 2), (true, false));
+    assert_eq!(listings(&requests), 0);
+    assert!(requests.iter().all(|request| list(&request.path).is_none()));
+    assert!(!last_check.exists());
+
+    fixture.refresh()?;
+
+    assert_eq!(listings(&fixture.server.take_requests()), 1);
+    assert_eq!(fs::read_to_string(&last_check)?.len(), 20);
     Ok(())
 }
