@@ -77,7 +77,7 @@ A refresh runs two kinds of read:
    - renamed users;
    - repository data.
 
-A due full read waits while less than 20 % of the quota is left, for 9 days after it became due at most (replacing the 72 hours of #180).
+A due full read waits while less than 20 % of the quota is left, for 9 days after the last one at most (replacing the 72 hours of #180).
 
 ### Cost measured
 
@@ -87,7 +87,7 @@ One GraphQL point reads 100 issues and 100 pull requests, comment counts include
 
 - Daily check: every 24 hours.
 - Full read: every 7 days.
-- Waiting for quota: no longer than 9 days.
+- Waiting for quota: no longer than 9 days after the last full read.
 
 A deleted or transferred item stays in the copy for at most 24 hours. A missed event or a renamed user stays until the next full read, at most 7 days (9 days while the quota is low).
 
