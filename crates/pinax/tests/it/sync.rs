@@ -575,7 +575,7 @@ fn route(
         let (body, header) = paged(base, path, events(data, path));
         extra = header;
         (200, body)
-    } else if path.contains("/issues/comments") {
+    } else if path.contains("/issues/comments") || commented_issue(path).is_some() {
         let (body, header) = paged(base, path, comments(data, path));
         extra = header;
         (200, body)
@@ -713,6 +713,14 @@ fn page_size(path: &str, limit: usize) -> usize {
         .map_or(limit, |size: usize| size.min(limit))
 }
 
+/// The issue whose comments alone `path` asks for.
+fn commented_issue(path: &str) -> Option<u64> {
+    let (number, _) = path
+        .strip_prefix("/repos/o/r/issues/")?
+        .split_once("/comments?")?;
+    number.parse().ok()
+}
+
 fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
     let page: usize = parameter(path, "page")
         .and_then(|page| page.parse().ok())
@@ -723,6 +731,7 @@ fn comments(data: &Data, path: &str) -> (Value, Option<usize>) {
         .iter()
         .rev()
         .filter(|(_, comment)| comment.updated_at.as_str() >= since)
+        .filter(|(_, comment)| commented_issue(path).is_none_or(|issue| comment.issue == issue))
         .collect();
     if parameter(path, "sort") == Some("updated") {
         comments.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
@@ -880,7 +889,7 @@ fn graphql(data: &Data, access: bool, body: &[u8]) -> Value {
 }
 
 /// What only the query for the numbers of all issues and pull requests has.
-const LISTING_QUERY: &str = "nodes { number }";
+const LISTING_QUERY: &str = "number } pageInfo";
 
 /// A page of the numbers of each kind the query asks for.
 fn listing_page(data: &Data, query: &str, variables: &Value) -> Value {
@@ -907,7 +916,15 @@ fn listing_page(data: &Data, query: &str, variables: &Value) -> Value {
         let end = numbers.len().min(start + size);
         let nodes: Vec<_> = numbers[start..end]
             .iter()
-            .map(|number| json!({ "number": number }))
+            .map(|number| {
+                let mut node = json!({ "number": number });
+                if name == "issues" && query.contains("comments { totalCount }") {
+                    let comments = data.comments.values();
+                    let count = comments.filter(|comment| comment.issue == *number).count();
+                    node["comments"] = json!({ "totalCount": count });
+                }
+                node
+            })
             .collect();
         let page = json!({ "hasNextPage": end < numbers.len(), "endCursor": end.to_string() });
         repository.insert(name.to_owned(), json!({ "nodes": nodes, "pageInfo": page }));
@@ -5525,6 +5542,8 @@ fn a_refused_refresh_sends_no_further_page() -> TestResult {
         for number in 1..=3 {
             update_issue(&mut data, number, "2026-12-10T00:00:01Z");
         }
+        // The first page is asked for before the refusal, and answered after it.
+        data.pace = Some(Pace::new(Order::Together));
         data.slow = Some(("issues", Duration::from_millis(500)));
         data.refusals = vec![Refused::new("/issues/comments", 429, "", "too many")];
     }
@@ -6578,6 +6597,174 @@ fn an_issue_that_was_deleted_or_transferred_is_gone_after_the_next_check() -> Te
     Ok(())
 }
 
+/// How many requests asked for the comments of issue `number` alone.
+fn comment_reads(requests: &[Request], number: u64) -> usize {
+    requests
+        .iter()
+        .filter(|request| commented_issue(&request.path) == Some(number))
+        .count()
+}
+
+/// The issues found by the words `text`.
+fn found(fixture: &Fixture, text: &str) -> Result<Vec<u64>, Box<dyn Error + Send + Sync>> {
+    let found = fixture.mirror()?.search(text, &SearchFilter::default())?;
+    Ok(found.result.iter().map(|issue| issue.number).collect())
+}
+
+/// A copy with the comments 20 to 22 of issue 2 and 30 of issue 3, all issues
+/// open: a search finds only those.
+fn commented() -> Result<Fixture, Box<dyn Error + Send + Sync>> {
+    let fixture = Fixture::new()?;
+    {
+        let mut data = fixture.server.data();
+        for issue in data.issues.values_mut() {
+            issue.open = true;
+        }
+        data.comments.extend([
+            (20, fake_comment(2, 20)),
+            (21, fake_comment(2, 21)),
+            (22, fake_comment(2, 22)),
+            (30, fake_comment(3, 30)),
+        ]);
+    }
+    fixture.refresh()?;
+    fixture.refresh()?;
+    fixture.server.take_requests();
+    Ok(fixture)
+}
+
+#[test]
+fn a_deleted_comment_is_gone_after_the_next_check_also_from_the_search() -> TestResult {
+    let fixture = commented()?;
+    assert_eq!(found(&fixture, "\"comment 21\"")?, [2]);
+    fixture.server.data().comments.remove(&21);
+    fixture.refresh()?;
+    assert_eq!(bodies(&fixture, 2)?.len(), 3, "no check is due");
+    fixture.server.take_requests();
+    fixture.environment.wait(until_refresh_after(24));
+
+    let refresh = fixture.refresh()?;
+
+    assert_eq!(refresh.outcome, Outcome::Incremental);
+    assert_eq!(bodies(&fixture, 2)?, ["comment 20", "comment 22"]);
+    assert_eq!(found(&fixture, "\"comment 21\"")?, [0; 0]);
+    assert_eq!(found(&fixture, "\"comment 22\"")?, [2]);
+    assert_eq!(refresh.cost.graphql_points, 1);
+    let requests = fixture.server.take_requests();
+    assert_eq!(comment_reads(&requests, 2), 1);
+    // The number of comments of issue 3 is unchanged.
+    assert_eq!(comment_reads(&requests, 3), 0);
+    assert_eq!(bodies(&fixture, 3)?, ["comment 30"]);
+    Ok(())
+}
+
+#[test]
+fn the_only_comment_of_an_issue_is_gone_after_the_next_check() -> TestResult {
+    let fixture = commented()?;
+    assert_eq!(found(&fixture, "\"comment 30\"")?, [3]);
+    fixture.server.data().comments.remove(&30);
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(bodies(&fixture, 3)?.len(), 0);
+    assert_eq!(found(&fixture, "\"comment 30\"")?, [0; 0]);
+    assert!(fixture.mirror()?.issue(3)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_check_with_the_same_numbers_of_comments_reads_none_again() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        // The comments of a pull request are not in the copy and not compared.
+        let pull_request = fake_pull_request("2026-12-01T00:00:00Z");
+        data.pull_requests.insert(4, pull_request);
+        let of_pull_request = FakeComment {
+            pull_request: true,
+            ..fake_comment(4, 40)
+        };
+        data.comments.insert(40, of_pull_request);
+        // A new comment comes with the list of the changed ones.
+        let new = FakeComment {
+            updated_at: "2026-12-10T00:00:02Z".to_owned(),
+            ..fake_comment(3, 31)
+        };
+        data.comments.insert(31, new);
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(bodies(&fixture, 3)?, ["comment 30", "comment 31"]);
+    let requests = fixture.server.take_requests();
+    assert_eq!(listings(&requests), 1);
+    for number in 1..=4 {
+        assert_eq!(comment_reads(&requests, number), 0, "{number}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deleted_comment_is_found_although_a_new_one_makes_up_the_number() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments.remove(&21);
+        let new = FakeComment {
+            updated_at: "2026-12-10T00:00:02Z".to_owned(),
+            ..fake_comment(2, 23)
+        };
+        data.comments.insert(23, new);
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(
+        bodies(&fixture, 2)?,
+        ["comment 20", "comment 22", "comment 23"]
+    );
+    Ok(())
+}
+
+#[test]
+fn every_page_of_the_comments_of_an_issue_is_read() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments.remove(&20);
+        data.comments_per_page = 1;
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    fixture.refresh()?;
+
+    assert_eq!(bodies(&fixture, 2)?, ["comment 21", "comment 22"]);
+    assert_eq!(comment_reads(&fixture.server.take_requests(), 2), 2);
+    Ok(())
+}
+
+#[test]
+fn a_failed_read_of_the_comments_removes_none_and_the_check_stays_due() -> TestResult {
+    let fixture = commented()?;
+    {
+        let mut data = fixture.server.data();
+        data.comments.remove(&21);
+        data.refusals = vec![Refused::new("/issues/2/comments", 500, "", "down")];
+    }
+    fixture.environment.wait(until_refresh_after(24));
+
+    assert!(fixture.refresh().is_err());
+
+    assert_eq!(bodies(&fixture, 2)?.len(), 3);
+    fixture.server.data().refusals.clear();
+    forced(&fixture, &fixture.environment, "r")?;
+    assert_eq!(bodies(&fixture, 2)?, ["comment 20", "comment 22"]);
+    Ok(())
+}
+
 #[test]
 fn a_pull_request_github_no_longer_has_is_gone_after_the_next_check() -> TestResult {
     let fixture = linked_issue()?;
@@ -6669,12 +6856,15 @@ fn a_full_resync_counts_as_a_check() -> TestResult {
 #[test]
 fn a_failed_or_partial_listing_removes_nothing_and_the_check_stays_due() -> TestResult {
     let refused = |status| Refused::new(LISTING_QUERY, status, "", "down");
-    let changes: [(&str, Change); 6] = [
+    let changes: [(&str, Change); 7] = [
         ("an error beside the data", |answer| {
             answer["errors"] = json!([{ "type": "INTERNAL", "message": "timeout" }]);
         }),
         ("a node without a number", |answer| {
             answer["data"]["repository"]["issues"]["nodes"][0] = Value::Null;
+        }),
+        ("an issue without its number of comments", |answer| {
+            answer["data"]["repository"]["issues"]["nodes"][0]["comments"] = Value::Null;
         }),
         ("no list of pull requests", |answer| {
             answer["data"]["repository"]["pullRequests"] = Value::Null;

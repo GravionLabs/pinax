@@ -15,8 +15,9 @@
 //!
 //! In between, an incremental refresh lists the numbers of all issues and pull
 //! requests once a day: one the store holds and GitHub no longer lists may be
-//! deleted or transferred. The time of this check is a file beside the database
-//! (see `check`).
+//! deleted or transferred. The comments of an issue are read again when GitHub
+//! counts more or fewer than the store holds: one may be deleted. The
+//! time of this check is a file beside the database (see `check`).
 //!
 //! A deleted or transferred issue leaves the copy earlier when a refresh asks
 //! for its number and GraphQL does not know it. Either way the number is
@@ -92,8 +93,8 @@ const DEFAULT_MIN_AGE: Duration = Duration::from_secs(30);
 pub const FULL_RESYNC_AFTER: Duration = Duration::from_hours(7 * 24);
 /// A due full resync waits for quota no longer than this after the last one.
 pub const FULL_RESYNC_LATEST: Duration = Duration::from_hours(9 * 24);
-/// A check for removed issues and pull requests is due this long after the last
-/// one, or after the last full resync.
+/// A check for removed issues, pull requests and comments is due this long after
+/// the last one, or after the last full resync.
 const CHECK_AFTER: Duration = Duration::from_hours(24);
 /// The page of the events and of the changed issues. With 100 entries they are
 /// the slowest requests of a refresh, also when the answer is `304`.
@@ -645,7 +646,8 @@ impl Mirror {
         Ok(due.then_some(stale))
     }
 
-    /// Whether a refresh of the lists at `now` looks for removed issues too.
+    /// Whether a refresh of the lists at `now` looks for removed issues and
+    /// comments too.
     fn needs_check(&self, now: SystemTime) -> Result<bool> {
         let last_full = self.sync_state()?.last_full_resync;
         let last_check = check::read(self.path());
@@ -688,6 +690,7 @@ impl Mirror {
             issues,
             comments: Vec::new(),
             pull_requests,
+            recounted: BTreeSet::new(),
             removed,
             milestones: None,
             labels: None,
@@ -785,15 +788,21 @@ impl Mirror {
         Ok(removed)
     }
 
-    /// The numbers the store holds and GitHub does not list.
-    fn find_unlisted(&self, client: &mut Client<'_>) -> Result<BTreeSet<u64>> {
+    /// Compares the store, with the `changed` comments this refresh will add to
+    /// it, with what GitHub lists.
+    fn check(&self, client: &mut Client<'_>, changed: &[Comment]) -> Result<Differences> {
         // Before the listing: a number stored meanwhile may be newer than it.
         let held = self.numbers()?;
-        Ok(unlisted(&held, &client.listed_numbers()?))
+        let comments = self.comment_issues()?;
+        let listing = client.listing()?;
+        Ok(Differences {
+            unlisted: unlisted(&held, &listing.numbers),
+            recounted: recounted(comments, changed, &listing.comments),
+        })
     }
 
-    /// Reads what changed, and with `check` also looks for what was removed
-    /// unless everything is read; writes nothing.
+    /// Reads what changed, and with `check` also looks for removed issues, pull
+    /// requests and comments unless everything is read; writes nothing.
     fn fetch(
         &self,
         client: &mut Client<'_>,
@@ -830,11 +839,21 @@ impl Mirror {
             );
         }
 
-        let unlisted = if check {
-            self.find_unlisted(client)?
+        let mut comments = lists.comments;
+        let Differences {
+            unlisted,
+            recounted,
+        } = if check {
+            self.check(client, &comments)?
         } else {
-            BTreeSet::new()
+            Differences::default()
         };
+        // What the list had of these is older than what is read now, and may
+        // name a comment deleted since.
+        comments.retain(|comment| !recounted.contains(&comment.issue));
+        for &number in &recounted {
+            comments.extend(issue_comments(&client.comments_of(number)?)?);
+        }
         let mut changed = lists.events.changed;
         self.add_differing(&lists.issues.items, &mut changed)?;
         // A marked number is read even when neither request names it.
@@ -862,8 +881,9 @@ impl Mirror {
         }
         let update = Update {
             issues,
-            comments: lists.comments,
+            comments,
             pull_requests,
+            recounted,
             removed,
             milestones: lists.milestones,
             labels: lists.labels,
@@ -1016,6 +1036,15 @@ fn removed() -> crate::store::Error {
 struct Changed {
     issues: BTreeSet<u64>,
     pull_requests: BTreeSet<u64>,
+}
+
+/// How the store differs from what the daily check listed.
+#[derive(Default)]
+struct Differences {
+    /// Numbers the store holds and GitHub does not list.
+    unlisted: BTreeSet<u64>,
+    /// Issues that have another number of comments than the store holds.
+    recounted: BTreeSet<u64>,
 }
 
 /// What [`Mirror::read_with_closed`] found.
@@ -1256,6 +1285,7 @@ fn fetch_all(
         issues: all.issues,
         comments,
         pull_requests: pull_requests.pull_requests,
+        recounted: BTreeSet::new(),
         removed: BTreeSet::new(),
         milestones: None,
         labels: None,
@@ -1639,9 +1669,9 @@ fn is_full_resync_due(last: Option<&str>, now: SystemTime) -> bool {
     last <= before(now, FULL_RESYNC_AFTER).as_str() || last > rfc3339(now).as_str()
 }
 
-/// Whether a check for removed issues and pull requests is due: neither the
-/// last check nor the last full resync, which finds them too, is younger than
-/// [`CHECK_AFTER`]. A time in the future is a clock that was set back.
+/// Whether a check for removed issues, pull requests and comments is due:
+/// neither the last check nor the last full resync, which finds them too, is
+/// younger than [`CHECK_AFTER`]. A time in the future is a clock that was set back.
 fn is_check_due(last_check: Option<&str>, last_full: Option<&str>, now: SystemTime) -> bool {
     let (oldest, newest) = (before(now, CHECK_AFTER), rfc3339(now));
     // Timestamps of one format sort as text.
@@ -1655,6 +1685,26 @@ fn is_check_due(last_check: Option<&str>, last_full: Option<&str>, now: SystemTi
 /// those it `listed`: the candidates for a removal.
 fn unlisted(held: &BTreeSet<u64>, listed: &BTreeSet<u64>) -> BTreeSet<u64> {
     held.difference(listed).copied().collect()
+}
+
+/// The issues that GitHub `listed` with another number of comments than the copy
+/// has once the `changed` ones are in it. `held` has the issue of each stored
+/// comment by the id of the comment.
+fn recounted(
+    mut held: BTreeMap<u64, u64>,
+    changed: &[Comment],
+    listed: &BTreeMap<u64, u64>,
+) -> BTreeSet<u64> {
+    held.extend(changed.iter().map(|comment| (comment.id, comment.issue)));
+    let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+    for issue in held.into_values() {
+        *counts.entry(issue).or_default() += 1;
+    }
+    listed
+        .iter()
+        .filter(|(issue, count)| counts.get(issue).copied().unwrap_or(0) != **count)
+        .map(|(&issue, _)| issue)
+        .collect()
 }
 
 /// Whether a due full resync may wait for quota. Not the first one, not the one
@@ -1774,5 +1824,41 @@ mod tests {
         assert_eq!(unlisted(&set(&[1, 2]), &set(&[1, 2])), set(&[]));
         assert_eq!(unlisted(&set(&[]), &set(&[1])), set(&[]));
         assert_eq!(unlisted(&set(&[1, 2]), &set(&[])), set(&[1, 2]));
+    }
+
+    #[test]
+    fn an_issue_is_recounted_when_its_number_of_comments_differs() {
+        let changed = |id, issue| Comment {
+            id,
+            issue,
+            author: None,
+            author_association: "NONE".to_owned(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            body: String::new(),
+        };
+        // Issue 1 has the comments 10 and 11, issue 2 has 20.
+        let held = [(10, 1), (11, 1), (20, 2)];
+        for (case, changed, listed, expected) in [
+            ("the same", vec![], vec![(1, 2), (2, 1), (3, 0)], vec![]),
+            ("one deleted", vec![], vec![(1, 1), (2, 1)], vec![1]),
+            ("all deleted", vec![], vec![(1, 0), (2, 0)], vec![1, 2]),
+            ("one unseen", vec![], vec![(1, 2), (2, 1), (3, 1)], vec![3]),
+            ("a new one", vec![changed(12, 1)], vec![(1, 3)], vec![]),
+            ("an edited one", vec![changed(11, 1)], vec![(1, 2)], vec![]),
+            (
+                "one deleted and one new",
+                vec![changed(12, 1)],
+                vec![(1, 2)],
+                vec![1],
+            ),
+            ("an issue that is not listed", vec![], vec![(2, 1)], vec![]),
+        ] {
+            assert_eq!(
+                recounted(held.into(), &changed, &listed.into_iter().collect()),
+                expected.into_iter().collect(),
+                "{case}"
+            );
+        }
     }
 }

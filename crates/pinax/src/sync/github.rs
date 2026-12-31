@@ -7,9 +7,10 @@
 //! without the scope for them costs one more query per refresh that reads issues.
 //! Pull requests are asked in queries of their own, with two connections each:
 //! a page of the full sync and a batch of changed ones about 2 points each.
-//! A page of the daily check, 100 numbers of each kind, costs 1 point.
+//! A page of the daily check, 100 numbers of each kind and the number of comments
+//! of each issue, costs 1 point.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -97,6 +98,15 @@ pub(super) struct AllPullRequests {
     /// The newest `updatedAt` of an issue when the first page was answered;
     /// `None` without one.
     pub(super) newest: Option<String>,
+}
+
+/// What the daily check lists.
+#[derive(Default)]
+pub(super) struct Listing {
+    /// Of all issues and pull requests.
+    pub(super) numbers: BTreeSet<u64>,
+    /// How many comments each issue has, by its number.
+    pub(super) comments: BTreeMap<u64, u64>,
 }
 
 /// The answer to [`Client::all_issues`].
@@ -614,11 +624,11 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// The numbers of all issues and pull requests, with one query per 100 of
-    /// each. A page that lacks anything is an error: a number left out of the
-    /// answer would look like a removed one.
-    pub(super) fn listed_numbers(&mut self) -> Result<BTreeSet<u64>> {
-        let mut numbers = BTreeSet::new();
+    /// The numbers of all issues and pull requests and how many comments each
+    /// issue has, with one query per 100 of each. A page that lacks anything is
+    /// an error: a number left out of the answer would look like a removed one.
+    pub(super) fn listing(&mut self) -> Result<Listing> {
+        let mut listing = Listing::default();
         // The lists with a page left, and the cursor before it.
         let mut left: Vec<(&str, Option<String>)> = vec![("issues", None), ("pullRequests", None)];
         while !left.is_empty() {
@@ -626,12 +636,17 @@ impl<'a> Client<'a> {
             let mut lists = String::new();
             let mut variables = json!({ "owner": self.owner, "repo": self.repo });
             for (name, after) in &left {
+                let fields = if *name == "issues" {
+                    "comments { totalCount } number"
+                } else {
+                    "number"
+                };
                 // Writing to a String cannot fail.
                 let _ = write!(parameters, ", ${name}: String");
                 let _ = writeln!(
                     lists,
                     "{name}(first: 100, after: ${name}, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
-                      nodes {{ number }} pageInfo {{ hasNextPage endCursor }}
+                      nodes {{ {fields} }} pageInfo {{ hasNextPage endCursor }}
                     }}"
                 );
                 variables[*name] = json!(after);
@@ -652,7 +667,14 @@ impl<'a> Client<'a> {
                     || Error::Response(format!("GraphQL: the list of the {name} is incomplete"));
                 let list = &data["repository"][name];
                 for node in nodes(list)? {
-                    numbers.insert(node["number"].as_u64().ok_or_else(incomplete)?);
+                    let number = node["number"].as_u64().ok_or_else(incomplete)?;
+                    listing.numbers.insert(number);
+                    if name == "issues" {
+                        let count = node["comments"]["totalCount"].as_u64();
+                        listing
+                            .comments
+                            .insert(number, count.ok_or_else(incomplete)?);
+                    }
                 }
                 if list["pageInfo"]["hasNextPage"] != false {
                     let cursor = next_cursor(list).ok_or_else(incomplete)?;
@@ -661,7 +683,15 @@ impl<'a> Client<'a> {
             }
             left = further;
         }
-        Ok(numbers)
+        Ok(listing)
+    }
+
+    /// The items of all comments of the issue `number`, as REST lists them.
+    pub(super) fn comments_of(&mut self, number: u64) -> Result<Vec<Value>> {
+        let url = self.repository_url(&format!("issues/{number}/comments?per_page=100"));
+        let mut items = Vec::new();
+        self.rest_of(Route::Comments, &mut items, Some(url))?;
+        Ok(items)
     }
 
     /// Whether GitHub says that the repository no longer has the issue or pull

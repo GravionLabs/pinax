@@ -609,6 +609,9 @@ pub(crate) struct Update {
     pub(crate) comments: Vec<Comment>,
     /// With `replace_all` all there are, as `issues`.
     pub(crate) pull_requests: Vec<PullRequest>,
+    /// Issues whose `comments` are all there are: every other stored comment of
+    /// them is removed.
+    pub(crate) recounted: BTreeSet<u64>,
     /// Issues and pull requests GitHub no longer has: their copies are removed,
     /// also what this update holds of them.
     pub(crate) removed: BTreeSet<u64>,
@@ -1306,6 +1309,17 @@ impl Mirror {
         rows.map(|row| Ok(row?.unsigned_abs())).collect()
     }
 
+    /// The issue of every stored comment, by the id of the comment.
+    pub(crate) fn comment_issues(&self) -> Result<BTreeMap<u64, u64>> {
+        let mut statement = self.connection.prepare("SELECT id, issue FROM comment")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)))?;
+        rows.map(|row| {
+            let (id, issue): (i64, i64) = row?;
+            Ok((id.unsigned_abs(), issue.unsigned_abs()))
+        })
+        .collect()
+    }
+
     /// Every stored pull request by number, and the last refresh in seconds
     /// since the Unix epoch, as one point in time.
     pub(crate) fn pull_request_snapshot(
@@ -1407,6 +1421,9 @@ impl Mirror {
         if update.replace_all {
             change_labels(&transaction, labels)?;
         }
+        for &number in &update.recounted {
+            transaction.execute(DELETE_COMMENTS, [sql_number(number)?])?;
+        }
         for comment in &update.comments {
             insert_comment(&transaction, comment)?;
         }
@@ -1424,6 +1441,7 @@ impl Mirror {
                 .iter()
                 .map(|issue| issue.number)
                 .chain(update.comments.iter().map(|comment| comment.issue))
+                .chain(update.recounted.iter().copied())
                 .chain(update.removed.iter().copied())
                 .collect();
             for number in changed {
@@ -2167,6 +2185,9 @@ fn insert_issue(transaction: &Transaction<'_>, repo: &str, issue: &Issue) -> Res
     Ok(())
 }
 
+/// Removes the comments of one issue.
+const DELETE_COMMENTS: &str = "DELETE FROM comment WHERE issue = ?1";
+
 /// Removes the issue or pull request `number` of the repository `repo`, with
 /// its comments and every link from or to it. Its entry in the search index
 /// goes with [`reindex`].
@@ -2176,7 +2197,7 @@ fn remove(transaction: &Transaction<'_>, repo: &str, number: u64) -> Result<()> 
     for delete in [
         "DELETE FROM issue WHERE number = ?1",
         "DELETE FROM pull_request WHERE number = ?1",
-        "DELETE FROM comment WHERE issue = ?1",
+        DELETE_COMMENTS,
     ] {
         transaction.execute(delete, [number])?;
     }
@@ -2530,6 +2551,7 @@ mod tests {
             repository: None,
             blockers: BTreeMap::new(),
             replace_all,
+            recounted: BTreeSet::new(),
             removed: BTreeSet::new(),
             lists: true,
             state: SyncState::default(),
@@ -2637,6 +2659,23 @@ mod tests {
             [
                 entry(1, "one", "edited body", "earlier\nchanged"),
                 entry(2, "two", "", "new comment"),
+                entry(3, "three", "x", "")
+            ]
+        );
+
+        // All comments of an issue: the others of it go, also when none is left.
+        let mut all = update(
+            Vec::new(),
+            vec![comment(10, 1, "2026-12-01T00:00:00Z", "earlier")],
+            false,
+        );
+        all.recounted = BTreeSet::from([1, 2]);
+        mirror.apply(&all)?;
+        assert_eq!(
+            index(&mirror)?,
+            [
+                entry(1, "one", "edited body", "earlier"),
+                entry(2, "two", "", ""),
                 entry(3, "three", "x", "")
             ]
         );
@@ -3129,7 +3168,7 @@ mod tests {
                 vec(issue(), 0..4),
                 vec(any_comment(), 0..5),
                 vec(pull_request(), 0..3),
-                btree_set(number(), 0..3),
+                (btree_set(number(), 0..3), btree_set(number(), 0..3)),
                 option::of(vec(milestone_info(), 0..3)),
                 option::of(repository()),
                 btree_map(issue_ref(), blocker_state(), 0..3),
@@ -3144,7 +3183,7 @@ mod tests {
                         issues,
                         comments,
                         pull_requests,
-                        removed,
+                        (recounted, removed),
                         milestones,
                         repository,
                         blockers,
@@ -3157,6 +3196,7 @@ mod tests {
                         issues,
                         comments,
                         pull_requests,
+                        recounted,
                         removed,
                         milestones,
                         labels: None,
@@ -3206,6 +3246,8 @@ mod tests {
                     self.pull_requests
                         .insert(pull_request.number, stored_pull_request(pull_request));
                 }
+                self.comments
+                    .retain(|_, comment| !update.recounted.contains(&comment.issue));
                 for comment in &update.comments {
                     self.comments.insert(comment.id, comment.clone());
                 }

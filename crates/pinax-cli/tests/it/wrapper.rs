@@ -2824,7 +2824,7 @@ mod issue_view {
             .collect();
         assert_eq!(bodies, ["edited", "comment 12"]);
 
-        // No refresh but a full resync notices a deleted comment.
+        // A deleted comment marks nothing: the daily check finds it.
         mirrored.gh(&["api", "-X", "DELETE", route], &[])?;
         assert_eq!(marked(&mirror)?, None);
         Ok(())
