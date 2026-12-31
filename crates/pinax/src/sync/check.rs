@@ -1,4 +1,5 @@
-//! The record of the last check for removed issues and pull requests of a copy.
+//! The record of the last check for removed issues, pull requests and
+//! comments of a copy.
 //!
 //! It is the file `last-check` next to the database, not a column of it, for
 //! the reason of `failure`: a new schema version would lock out programs that

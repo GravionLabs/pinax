@@ -1,6 +1,6 @@
 //! `gh issue view <n> --comments` and `gh issue view <n> --json …,comments`
 //! read live from the REST API through the `ETag` cache. The copy keeps a
-//! deleted comment until the next full resync and lacks values `gh` prints.
+//! deleted comment until the next daily check and lacks values `gh` prints.
 //! GitHub confirms every answer, and unchanged comments cost no quota. Further
 //! fields come from the mirror, which may confirm them with one more read.
 //!

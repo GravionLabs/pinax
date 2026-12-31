@@ -13,7 +13,7 @@ A query refreshes first when the last refresh is older than `--max-age` seconds 
 
 When the marks are all that makes a refresh due (the copy is younger than `--max-age`, no full resync is due, and only numbers are marked), it reads the marked issues and pull requests with GraphQL and asks for [none of the lists](#what-a-refresh-reads), so that several writes of one agent do not pay for the lists each time. The issues a marked, merged pull request closes are read too, and the [blockers in other repositories](#blockers-in-other-repositories) of the issues it read.
 
-A due [check for removed issues](#the-daily-check) does not make it read the lists; the next refresh of the lists does that check.
+A due [check for removed issues and comments](#the-daily-check) does not make it read the lists; the next refresh of the lists does that check.
 
 Such a read does not move the time of the last refresh (`as_of` of a query stays), the watermarks, the `ETag`s or the last event, so the next refresh of the lists sees every change since the last one that asked them. Until then, what only the lists carry is as old as that refresh:
 
@@ -141,13 +141,17 @@ One that answered `404` leaves with the next [full resync](#full-resync).
 
 ### The daily check
 
-24 hours after the last check or full resync, the next refresh of the lists also lists the numbers of all issues and pull requests, with one GraphQL query per 100 issues and 100 pull requests (1 point each). A number the copy held before and GitHub does not list is asked for over REST as above, and removed only when the answer is `410` or `301`; one that still answers is kept. The check runs also while [the quota is low](#the-quota-reserve).
+24 hours after the last check or full resync, the next refresh of the lists also lists the numbers of all issues and pull requests and the number of comments of each issue, with one GraphQL query per 100 issues and 100 pull requests (1 point each). A number the copy held before and GitHub does not list is asked for over REST as above, and removed only when the answer is `410` or `301`; one that still answers is kept.
 
-When a page of the listing fails or lacks anything, the refresh fails like for any other request: nothing is removed, and the next refresh checks again. The time of the last check is in the file `last-check` beside `store.db`. The check does not see deleted comments.
+When GitHub counts more or fewer comments of an issue than the copy has, all comments of that issue are read again, with one REST request per 100 (`GET /repos/{owner}/{repo}/issues/{number}/comments`), and replace those of the copy. So a deleted comment is gone after the check, also from the search. An issue with the same number of comments is not read again.
+
+The check runs also while [the quota is low](#the-quota-reserve).
+
+When a page of the listing fails or lacks anything, or a read of comments fails, the refresh fails like for any other request: nothing is removed, and the next refresh checks again. The time of the last check is in the file `last-check` beside `store.db`.
 
 ## Full resync
 
-All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), every 7 days (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues (those [an earlier refresh did not remove](#deleted-and-transferred-issues)), deleted comments and pull requests. It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
+All issues, comments and pull requests are read again, [at the same time](#what-a-refresh-reads), every 7 days (later while [the quota is low](#the-quota-reserve)), with `pinax refresh --full`, or when a [write of the wrapper](/gh-wrapper#writes-mark-the-mirror-stale) marked the whole repository. This removes deleted and transferred issues and pull requests (those [an earlier refresh did not remove](#deleted-and-transferred-issues)) and deleted comments (those the [daily check](#the-daily-check) did not find yet). It also reads the repository itself: its names, URL, owner and default branch. A default branch the token cannot read stays unknown; the refresh does not fail for it. A store of an older pinax gets a full resync with its next refresh when the new version keeps more.
 
 Every refresh reads the milestones, also one without issues. A renamed or deleted milestone is changed in the stored issues at once.
 
@@ -159,7 +163,7 @@ A failed refresh leaves the copy unchanged.
 
 A full resync is the most expensive refresh. When it is due only because 7 days have passed, the refresh first asks `GET /rate_limit`, which GitHub does not count against the quota and which is not in the cost. No other refresh asks it. When less than 20 % of the limit of `core` or of `graphql` remains, the refresh is incremental and the full resync stays due: it runs with the first refresh after both are at 20 % or more again. A full resync more than 9 days after the last one runs whatever is left. There is no setting for either value.
 
-Until it runs, deleted comments stay in the copy, and so does [what else only a full resync finds](#how-long-a-change-can-stay-unseen). [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 7 days after the last full resync.
+Until it runs, the copy lacks [what only a full resync finds](#how-long-a-change-can-stay-unseen). [`pinax status`](/commands#refresh-and-status) says that a full resync is deferred when the last refresh is more than 7 days after the last full resync.
 
 The full resync does not wait for the first refresh of a copy, the one a new version of pinax forces, a full read because the issue events no longer reach the last one seen, `pinax refresh --full` or a whole-repository stale mark. Nor does it wait when the answer has no such values, as on a host without rate limits, which answers `404`.
 
@@ -197,7 +201,7 @@ Nothing runs without a reader, so each time below is that of the first refresh a
 | Renamed, changed or deleted milestone; renamed, recolored or redescribed label | next refresh | `max-age` |
 | Deleted or transferred issue or pull request | next refresh when something [asks for its number](#deleted-and-transferred-issues), else the [daily check](#the-daily-check) | 24 hours |
 | Deleted or transferred issue that answers `404` | [full resync](#full-resync) | 7 days |
-| Deleted comment | full resync | 7 days |
+| Deleted comment | [daily check](#the-daily-check) | 24 hours |
 | A change whose issue event was missed | full resync | 7 days |
 | Project Status of unchanged issues after the scope was added | full resync | 7 days |
 | Renamed user, repository data such as the default branch | full resync | 7 days |
@@ -214,7 +218,7 @@ The last column has `<kind>:<count>` for each kind with a charged request, joine
 | --- | --- |
 | `issues` | the list of the issues, and one issue per confirmation of a [deleted or transferred](#deleted-and-transferred-issues) one |
 | `events` | `issues/events` |
-| `comments` | `issues/comments` |
+| `comments` | `issues/comments`, and the comments of one issue in the [daily check](#the-daily-check) |
 | `milestones` | the milestones |
 | `labels` | the labels of the repository |
 | `blockers` | one issue of another repository per [blocker](#blockers-in-other-repositories) |
