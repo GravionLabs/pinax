@@ -28,6 +28,10 @@ bin-dir = "pinax-{ target }/{ bin }{ binary-ext }"
 pkg-url = "{ repo }/releases/download/v{ version }/pinax-{ target }.zip"
 pkg-fmt = "zip"
 
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/pinax-{ target }.zip"
+pkg-fmt = "zip"
+
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true

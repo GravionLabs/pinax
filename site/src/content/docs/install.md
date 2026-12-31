@@ -28,6 +28,7 @@ Download the archive for your system from the [latest release](https://github.co
 | macOS (Apple silicon) | `pinax-aarch64-apple-darwin.tar.gz` |
 | macOS (Intel) | `pinax-x86_64-apple-darwin.tar.gz` |
 | Windows (x86_64) | `pinax-x86_64-pc-windows-msvc.zip` |
+| Windows (arm64) | `pinax-aarch64-pc-windows-msvc.zip` |
 
 On Linux, `ldd --version` prints the version of the glibc. With glibc 2.39 or newer (for example Ubuntu 24.04), either archive runs. Take the `musl` one for an older glibc (for example Ubuntu 22.04, Debian 12 or RHEL 9) and for a system without glibc (for example Alpine): it is statically linked. It still reads the [certificates](/configuration#certificates) of the system, so a minimal container needs its CA bundle.
 
