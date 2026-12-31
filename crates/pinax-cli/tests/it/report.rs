@@ -2,6 +2,7 @@
 //! `github-quota report`.
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -614,17 +615,15 @@ fn shows_the_refreshes_and_their_cost_per_trigger() -> TestResult {
     ];
 
     let text = state.text(DAY)?;
-    let lines: String = used
-        .iter()
-        .map(|&(trigger, refreshes, rest, points)| {
-            let name = trigger.unwrap_or("trigger unknown");
-            let plural = if refreshes == 1 { "" } else { "es" };
-            format!(
-                "  {name}: {refreshes} refresh{plural}, charged REST requests {rest}, GraphQL points {points}\n"
-            )
-        })
-        .collect();
-    let block = format!("by trigger:\n{lines}");
+    let mut block = "by trigger:\n".to_owned();
+    for (trigger, refreshes, rest, points) in used {
+        let name = trigger.unwrap_or("trigger unknown");
+        let plural = if refreshes == 1 { "" } else { "es" };
+        writeln!(
+            block,
+            "  {name}: {refreshes} refresh{plural}, charged REST requests {rest}, GraphQL points {points}"
+        )?;
+    }
     assert!(text.contains(&block), "{text}");
 
     let report = state.json(DAY)?;
