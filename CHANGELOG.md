@@ -5,6 +5,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.27.1] — 2026-12-31
+
+### Documentation
+- Update CHANGELOG.md for v0.27.1 [skip ci]
+
+
 ## [0.27.0] — 2026-12-31
 
 ### Documentation
